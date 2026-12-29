@@ -39,7 +39,7 @@ async function uploadBook(
   await openBtn.click();
   await expect(page.locator('.modal-backdrop')).toHaveCount(0);
   await page.waitForURL(/#\/doc\/.+\/0$/);
-  await page.locator('.topbar .brand').click();
+  await page.click('#close-viewer');
   await expect(page.locator('#upload-button')).toBeVisible();
   await expect(page.locator('.book-card .title').filter({ hasText: meta.title })).toBeVisible();
 }
@@ -127,6 +127,10 @@ test.describe('M1 browser E2E', () => {
     await expect(page).toHaveURL(/#\/settings$/);
     await expect(page.locator('#settings-username')).toHaveText(USERNAME);
     await expect(page.locator('#settings-back')).toBeVisible();
+    const defaultFontSelect = page.locator('#settings-default-text-font');
+    await expect(defaultFontSelect).toBeVisible();
+    await defaultFontSelect.selectOption('serif');
+    expect(await page.evaluate(() => localStorage.getItem('nekono-default-text-font'))).toBe('serif');
     await page.fill('#passkey-label', 'E2E Key');
     await page.click('#register-passkey');
     await expect(page.locator('#passkey-status')).toContainText('追加しました');
@@ -227,22 +231,109 @@ test.describe('M1 browser E2E', () => {
     await expect(hit).toContainText('#/doc/');
     await hit.click();
 
-    // Viewer: page image, text, outline, page navigation.
+    // Viewer: title and close button only, page image, outline, page navigation.
     await page.waitForURL(/#\/doc\/.+\/0$/);
     await waitForPageImage(page, 1);
-    await expect(page.locator('.page-text').first()).toContainText('e2e-searchterm');
+    await expect(page.locator('.topbar .brand')).toHaveCount(0);
+    await expect(page.locator('#settings-button')).toHaveCount(0);
+    await expect(page.locator('#logout')).toHaveCount(0);
+    await expect(page.locator('#close-viewer')).toHaveAttribute('aria-label', '蔵書一覧へ');
+    await expect(page.locator('#close-viewer')).toHaveAttribute('title', '蔵書一覧へ');
+    await expect(page.locator('#open-books-btn')).toBeVisible();
+    await expect(page.locator('#open-books-btn')).toHaveAttribute('aria-haspopup', 'menu');
+    await expect(page.locator('#topbar-title')).toHaveText('E2E スキャン本');
+    await expect(page.locator('body')).toHaveClass(/viewer-mode/);
+    expect(await page.locator('#annot-toolbar').evaluate((el) => getComputedStyle(el).backgroundColor)).not.toBe('rgb(255, 253, 249)');
+    await expect(page.locator('.viewer-toolbar')).toHaveCount(0);
+    await expect(page.locator('#export-btn')).toHaveCount(0);
+    await expect(page.locator('.page-text')).toHaveCount(0);
     await expect(page.locator('.viewer-side [data-page="0"]')).toContainText('第1章 検索対象');
     await expect(page.locator('.viewer-side [data-page="1"]')).toContainText('第2章 次のページ');
 
+    const urlMatch = page.url().match(/#\/doc\/([^/]+)\/(\d+)/);
+    expect(urlMatch).toBeTruthy();
+    const bookId = decodeURIComponent(urlMatch![1]);
+    const currentPage = Number(urlMatch![2]);
+
+    // Compact page navigation lives in the viewer body, not under the outline.
+    await expect(page.locator('.viewer-main .viewer-pagebar')).toBeVisible();
+    await expect(page.locator('.viewer-side #page-input')).toHaveCount(0);
+    await expect(page.locator('.viewer-main #page-input')).toBeVisible();
+    await expect(page.locator('#page-indicator')).toHaveText('1 / 2');
+    await expect(page.locator('#prev-btn')).toBeDisabled();
+    await expect(page.locator('#prev-btn')).toHaveAttribute('aria-label', '前のページ');
+    await expect(page.locator('#next-btn')).toBeEnabled();
+    await expect(page.locator('#next-btn')).toHaveAttribute('aria-label', '次のページ');
+
     await page.click('#next-btn');
     await waitForPageImage(page, 2);
-    await expect(page.locator('.page-text').first()).toContainText('2ページ目の本文');
-
+    await expect(page.locator('#page-indicator')).toHaveText('2 / 2');
+    await expect(page.locator('#next-btn')).toBeDisabled();
+    await expect(page.locator('#prev-btn')).toBeEnabled();
+    await page.click('#prev-btn');
+    await waitForPageImage(page, 1);
+    await expect(page.locator('#page-indicator')).toHaveText('1 / 2');
+    await page.click('#next-btn');
+    await waitForPageImage(page, 2);
     await page.locator('.viewer-side [data-page="0"]').click();
     await waitForPageImage(page, 1);
-    await expect(page.locator('.page-text').first()).toContainText('e2e-searchterm');
 
-    // 4b) Annotation UI: pen, marker, text, reload persistence, eraser, undo/redo.
+    // The outline sidebar stays within the viewport and only its list scrolls.
+    const sidebarMetrics = await page.evaluate(() => {
+      const side = document.getElementById('viewer-side')!;
+      const scroll = document.getElementById('outline-scroll')!;
+      const list = scroll.querySelector('.outline-list')!;
+      const added: HTMLElement[] = [];
+      for (let i = 0; i < 120; i++) {
+        const li = document.createElement('li');
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.textContent = `長い目次 ${i}`;
+        li.appendChild(btn);
+        list.appendChild(li);
+        added.push(li);
+      }
+      const sideRect = side.getBoundingClientRect();
+      const result = {
+        sideHeight: sideRect.height,
+        sideTop: sideRect.top,
+        sideBottom: sideRect.bottom,
+        viewportHeight: window.innerHeight,
+        overflowY: getComputedStyle(scroll).overflowY,
+        flexDirection: getComputedStyle(side).flexDirection,
+        scrollHeight: scroll.scrollHeight,
+        clientHeight: scroll.clientHeight,
+        pagebarTop: document.querySelector('.viewer-pagebar')!.getBoundingClientRect().top,
+      };
+      for (const li of added) li.remove();
+      return result;
+    });
+    expect(sidebarMetrics.flexDirection).toBe('column');
+    expect(sidebarMetrics.overflowY).toBe('auto');
+    expect(sidebarMetrics.scrollHeight).toBeGreaterThan(sidebarMetrics.clientHeight);
+    expect(sidebarMetrics.sideBottom).toBeLessThanOrEqual(sidebarMetrics.viewportHeight + 1);
+    expect(sidebarMetrics.sideTop).toBeGreaterThanOrEqual(60);
+    expect(sidebarMetrics.pagebarTop).toBeLessThan(sidebarMetrics.viewportHeight);
+
+    // Collapsing/expanding the outline persists and resizes the annotation canvas.
+    await expect(page.locator('#outline-toggle')).toHaveAttribute('aria-expanded', 'true');
+    const canvasWidthBefore = await page.locator('#annot-committed').evaluate((c: HTMLCanvasElement) => c.width);
+    await page.click('#outline-toggle');
+    await expect(page.locator('#outline-toggle')).toHaveAttribute('aria-expanded', 'false');
+    await expect(page.locator('#viewer-side')).toBeHidden();
+    expect(await page.evaluate(() => localStorage.getItem('nekono-viewer-outline-collapsed'))).toBe('1');
+    await expect.poll(async () => page.locator('#annot-committed').evaluate((c: HTMLCanvasElement) => c.width)).toBeGreaterThan(canvasWidthBefore);
+    await page.reload();
+    await waitForPageImage(page, 1);
+    await expect(page.locator('#outline-toggle')).toHaveAttribute('aria-expanded', 'false');
+    await expect(page.locator('#viewer-side')).toBeHidden();
+    await page.click('#outline-toggle');
+    await expect(page.locator('#outline-toggle')).toHaveAttribute('aria-expanded', 'true');
+    await expect(page.locator('#viewer-side')).toBeVisible();
+    expect(await page.evaluate(() => localStorage.getItem('nekono-viewer-outline-collapsed'))).toBe('0');
+    await expect.poll(async () => page.locator('#annot-committed').evaluate((c: HTMLCanvasElement) => c.width)).toBeGreaterThanOrEqual(canvasWidthBefore);
+
+    // 4b) Annotation UI: icon toolbar, pen, marker, text, reload persistence, eraser, undo/redo.
     await page.waitForFunction(() => document.getElementById('annot-drawing')?.getAttribute('data-ready') === '1');
     await page.evaluate(() => window.scrollTo(0, 0));
     const canvas = page.locator('#annot-drawing');
@@ -250,15 +341,104 @@ test.describe('M1 browser E2E', () => {
     expect(box).toBeTruthy();
     const b = box!;
 
+    // Toolbar buttons are icons with accessible labels; colors/widths are compact slots.
+    for (const [tool, label] of [['pen', 'ペン'], ['marker', 'マーカー'], ['text', 'テキスト'], ['eraser', '消しゴム'], ['hand', '手のひらモード']] as const) {
+      const btn = page.locator(`[data-tool="${tool}"]`);
+      await expect(btn).toHaveAttribute('aria-label', label);
+      await expect(btn).toHaveAttribute('title', label);
+      await expect(btn.locator('svg')).toHaveCount(1);
+      await expect(btn).toHaveText('');
+    }
+    await expect(page.locator('#annot-undo')).toHaveAttribute('aria-label', '取り消し');
+    await expect(page.locator('#annot-undo')).toHaveAttribute('title', '取り消し');
+    await expect(page.locator('#annot-undo svg')).toHaveCount(1);
+    await expect(page.locator('#annot-redo')).toHaveAttribute('aria-label', 'やり直し');
+    await expect(page.locator('#annot-redo')).toHaveAttribute('title', 'やり直し');
+    await expect(page.locator('#annot-redo svg')).toHaveCount(1);
+    await expect(page.locator('#annot-text-size-control')).toBeHidden();
+    await expect(page.locator('#annot-toolbar')).not.toContainText('色');
+    await expect(page.locator('#annot-toolbar')).not.toContainText('太さ');
+
     await page.click('[data-tool="pen"]');
-    await page.locator('#annot-color').evaluate((el: HTMLInputElement) => {
-      el.value = '#1f4e8c';
+    await expect(page.locator('[data-tool="pen"]')).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.locator('#annot-palette [data-color-slot]')).toHaveCount(3);
+    await expect(page.locator('#annot-palette [data-color-slot="0"]')).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.locator('#annot-width-presets [data-width-slot]')).toHaveCount(3);
+    await expect(page.locator('#annot-width-presets [data-width-slot="1"]')).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.locator('#annot-width-presets [data-width-slot="0"]')).toHaveAttribute('data-width-value', '2');
+    await expect(page.locator('#annot-width-presets [data-width-slot="1"]')).toHaveAttribute('data-width-value', '4');
+    await expect(page.locator('#annot-width-presets [data-width-slot="2"]')).toHaveAttribute('data-width-value', '8');
+    await page.click('#annot-palette [data-color-slot="1"]');
+    await expect(page.locator('#annot-palette [data-color-slot="1"]')).toHaveAttribute('aria-pressed', 'true');
+
+    // Right-click on a width slot opens its slider popover and saves on close.
+    await page.locator('#annot-width-presets [data-width-slot="2"]').click({ button: 'right' });
+    const slotPopover = page.locator('#annot-slot-popover');
+    await expect(slotPopover).toBeVisible();
+    await expect(slotPopover.locator('#slot-width-range')).toBeVisible();
+    await slotPopover.locator('#slot-width-range').evaluate((el: HTMLInputElement) => {
+      el.value = '10';
       el.dispatchEvent(new Event('input', { bubbles: true }));
     });
-    await page.locator('#annot-width').evaluate((el: HTMLInputElement) => {
-      el.value = '3';
+    await expect(slotPopover.locator('#slot-width-value')).toHaveText('10');
+    await expect(page.locator('#annot-width-presets [data-width-slot="2"]')).toHaveAttribute('data-width-value', '10');
+    await page.keyboard.press('Escape');
+    await expect(slotPopover).toBeHidden();
+    expect(await page.evaluate(() => JSON.parse(localStorage.getItem('nekono-annotation-settings') || '{}').widths?.pen?.[2])).toBe(10);
+
+    // Long-press on a color slot opens its color input; short click selects.
+    const colorSlot2 = page.locator('#annot-palette [data-color-slot="2"]');
+    const colorSlot2Box = await colorSlot2.boundingBox();
+    expect(colorSlot2Box).toBeTruthy();
+    const cs = colorSlot2Box!;
+    await page.mouse.move(cs.x + cs.width / 2, cs.y + cs.height / 2);
+    await page.mouse.down();
+    await page.waitForTimeout(550);
+    await page.mouse.up();
+    await expect(slotPopover).toBeVisible();
+    await expect(slotPopover.locator('#slot-color-input')).toBeVisible();
+    await slotPopover.locator('#slot-color-input').evaluate((el: HTMLInputElement) => {
+      el.value = '#7a4b2a';
       el.dispatchEvent(new Event('input', { bubbles: true }));
     });
+    await expect(colorSlot2).toHaveAttribute('data-color', '#7a4b2a');
+    expect(await page.locator('#annot-palette [data-color-slot="1"]').getAttribute('aria-pressed')).toBe('true');
+    await page.keyboard.press('Escape');
+    await expect(slotPopover).toBeHidden();
+    expect(await page.evaluate(() => JSON.parse(localStorage.getItem('nekono-annotation-settings') || '{}').colors?.pen?.[2])).toBe('#7a4b2a');
+
+    // Right-click is prevented and opens the slot editor; outside click closes it.
+    const contextPrevented = await page.locator('#annot-palette [data-color-slot="2"]').evaluate((el) => {
+      const ev = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+      el.dispatchEvent(ev);
+      return ev.defaultPrevented;
+    });
+    expect(contextPrevented).toBe(true);
+    await expect(slotPopover).toBeVisible();
+    await page.locator('#topbar-title').click();
+    await expect(slotPopover).toBeHidden();
+    await page.keyboard.press('Escape');
+    await expect(page.locator('#open-books-menu')).toBeHidden();
+
+    // Brush cursor overlay follows the pointer and uses the effective stroke width.
+    await page.click('#annot-width-presets [data-width-slot="0"]');
+    await page.mouse.move(b.x + b.width * 0.4, b.y + b.height * 0.3);
+    const brushCursor = page.locator('#brush-cursor');
+    await expect(brushCursor).toBeVisible();
+    await expect(brushCursor).toHaveCSS('pointer-events', 'none');
+    await expect(brushCursor).toHaveCSS('border-top-style', 'dashed');
+    await expect(page.locator('#annot-drawing')).toHaveCSS('cursor', 'none');
+    await expect(brushCursor).toHaveCSS('color', 'rgb(31, 78, 140)');
+    const smallCursorWidth = await brushCursor.evaluate((el) => el.getBoundingClientRect().width);
+    await page.click('#annot-width-presets [data-width-slot="2"]');
+    await page.mouse.move(b.x + b.width * 0.42, b.y + b.height * 0.3);
+    await expect(brushCursor).toBeVisible();
+    const largeCursorWidth = await brushCursor.evaluate((el) => el.getBoundingClientRect().width);
+    expect(largeCursorWidth).toBeGreaterThan(smallCursorWidth * 3);
+    await page.click('#annot-width-presets [data-width-slot="1"]');
+    await page.mouse.move(4, 4);
+    await expect(brushCursor).toBeHidden();
+
     let opsPromise = waitOpsResponse(page);
     await page.mouse.move(b.x + b.width * 0.2, b.y + b.height * 0.06);
     await page.mouse.down();
@@ -270,14 +450,31 @@ test.describe('M1 browser E2E', () => {
     await expect(page.locator('#annot-count')).toHaveAttribute('data-count', '1');
 
     await page.click('[data-tool="marker"]');
-    await page.locator('#annot-color').evaluate((el: HTMLInputElement) => {
-      el.value = '#e0a800';
-      el.dispatchEvent(new Event('input', { bubbles: true }));
-    });
-    await page.locator('#annot-width').evaluate((el: HTMLInputElement) => {
-      el.value = '14';
-      el.dispatchEvent(new Event('input', { bubbles: true }));
-    });
+    await expect(page.locator('[data-tool="marker"]')).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.locator('#annot-palette [data-color-slot]')).toHaveCount(5);
+    await expect(page.locator('#annot-palette [data-color-slot="0"]')).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.locator('#annot-palette [data-color-slot="0"]')).toHaveAttribute('data-color', '#ffe45c');
+    await expect(page.locator('#annot-palette [data-color-slot="1"]')).toHaveAttribute('data-color', '#8ddb8d');
+    await expect(page.locator('#annot-palette [data-color-slot="2"]')).toHaveAttribute('data-color', '#79d7e3');
+    await expect(page.locator('#annot-palette [data-color-slot="3"]')).toHaveAttribute('data-color', '#ffb05c');
+    await expect(page.locator('#annot-palette [data-color-slot="4"]')).toHaveAttribute('data-color', '#e78bc4');
+    await expect(page.locator('#annot-width-presets [data-width-slot="1"]')).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.locator('#annot-width-presets [data-width-slot="1"]')).toHaveAttribute('data-width-value', '24');
+    await expect(page.locator('#annot-text-size-control')).toBeHidden();
+    // Per-tool color and width memory: select magenta + thick, then check pen still has blue + medium.
+    await page.click('#annot-palette [data-color-slot="4"]');
+    await page.click('#annot-width-presets [data-width-slot="2"]');
+    await page.click('[data-tool="pen"]');
+    await expect(page.locator('#annot-palette [data-color-slot]')).toHaveCount(3);
+    await expect(page.locator('#annot-palette [data-color-slot="1"]')).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.locator('#annot-width-presets [data-width-slot="1"]')).toHaveAttribute('aria-pressed', 'true');
+    await page.click('[data-tool="marker"]');
+    await expect(page.locator('#annot-palette [data-color-slot="4"]')).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.locator('#annot-width-presets [data-width-slot="2"]')).toHaveAttribute('aria-pressed', 'true');
+    await page.click('#annot-width-presets [data-width-slot="1"]');
+    await page.mouse.move(b.x + b.width * 0.3, b.y + b.height * 0.16);
+    await expect(brushCursor).toBeVisible();
+    await expect(brushCursor).toHaveCSS('color', 'rgb(231, 139, 196)');
     opsPromise = waitOpsResponse(page);
     await page.mouse.move(b.x + b.width * 0.25, b.y + b.height * 0.14);
     await page.mouse.down();
@@ -287,20 +484,131 @@ test.describe('M1 browser E2E', () => {
     await waitAnnotationSaved(page);
     await expect(page.locator('#annot-count')).toHaveAttribute('data-count', '2');
 
-    await page.click('[data-tool="text"]');
-    await page.mouse.click(b.x + b.width * 0.5, b.y + b.height * 0.22);
-    await expect(page.locator('#annot-text-panel')).toBeVisible();
-    await page.fill('#annot-text-content', 'E2E 注釈テキスト');
-    await page.fill('#annot-text-font-size', '18');
-    await page.locator('#annot-text-color').evaluate((el: HTMLInputElement) => {
-      el.value = '#a33a2c';
+    // Markers are single-path, multiply-blended, and remain translucent (alpha 0.5).
+    expect(await page.locator('#annot-committed').evaluate((el) => getComputedStyle(el).mixBlendMode)).toBe('multiply');
+    const markerSample = await page.locator('#annot-committed').evaluate((canvasEl: HTMLCanvasElement) => {
+      const ctx = canvasEl.getContext('2d');
+      if (!ctx) return { painted: 0, maxAlpha: 0 };
+      const x0 = Math.floor(canvasEl.width * 0.39);
+      const x1 = Math.ceil(canvasEl.width * 0.49);
+      const y0 = Math.floor(canvasEl.height * 0.135);
+      const y1 = Math.ceil(canvasEl.height * 0.16);
+      const data = ctx.getImageData(x0, y0, Math.max(1, x1 - x0), Math.max(1, y1 - y0)).data;
+      let painted = 0;
+      let maxAlpha = 0;
+      for (let i = 3; i < data.length; i += 4) {
+        if (data[i] > 0) painted++;
+        if (data[i] > maxAlpha) maxAlpha = data[i];
+      }
+      return { painted, maxAlpha };
     });
+    expect(markerSample.painted).toBeGreaterThan(100);
+    expect(markerSample.maxAlpha).toBeGreaterThan(100);
+    expect(markerSample.maxAlpha).toBeLessThanOrEqual(140);
+
+    const snapshotResp = await page.request.get(`${BASE_URL}/api/v1/books/${bookId}/pages/${currentPage}`);
+    expect(snapshotResp.status()).toBe(200);
+    const snapshot = await snapshotResp.json();
+    const penEl = snapshot.elements.find((el: any) => el.type === 'stroke' && el.tool === 'pen');
+    const markerEl = snapshot.elements.find((el: any) => el.type === 'stroke' && el.tool === 'marker');
+    expect(penEl).toBeTruthy();
+    expect(penEl.color[3]).toBe(1);
+    expect(penEl.color[0]).toBeCloseTo(0x1f / 255, 2);
+    expect(penEl.color[1]).toBeCloseTo(0x4e / 255, 2);
+    expect(penEl.color[2]).toBeCloseTo(0x8c / 255, 2);
+    expect(markerEl).toBeTruthy();
+    expect(markerEl.color[3]).toBeCloseTo(0.5, 3);
+    expect(markerEl.color[0]).toBeCloseTo(0xe7 / 255, 2);
+    expect(markerEl.color[1]).toBeCloseTo(0x8b / 255, 2);
+    expect(markerEl.color[2]).toBeCloseTo(0xc4 / 255, 2);
+
+    await page.click('[data-tool="text"]');
+    await expect(page.locator('#annot-text-size-control')).toBeVisible();
+    await expect(page.locator('#annot-drawing')).toHaveCSS('cursor', 'text');
+    await expect(page.locator('#annot-font-family')).toHaveValue('serif');
+    await page.fill('#annot-font-size', '18');
+    await page.selectOption('#annot-font-align', 'center');
+    await page.locator('#annot-text-toolbar-color').evaluate((el: HTMLInputElement) => {
+      el.value = '#a33a2c';
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await page.mouse.click(b.x + b.width * 0.5, b.y + b.height * 0.22);
+    const inlineEditor = page.locator('#text-inline-editor');
+    await expect(inlineEditor).toBeVisible();
+    await expect(inlineEditor).toBeFocused();
+    expect(await inlineEditor.evaluate((el) => getComputedStyle(el).fontFamily)).toContain('Noto Serif JP');
+    await page.fill('#text-inline-editor', 'E2E 注釈テキスト');
     opsPromise = waitOpsResponse(page);
-    await page.click('#annot-text-save');
+    await page.keyboard.press('Escape');
+    await opsPromise;
+    await waitAnnotationSaved(page);
+    await expect(inlineEditor).toBeHidden();
+    await expect(page.locator('#annot-count')).toHaveAttribute('data-count', '3');
+    expect(await paintedPixels(page)).toBeGreaterThan(100);
+
+    // Selected text shows frame and edit/delete buttons; drag moves it.
+    const selectionBox = page.locator('#text-selection-box');
+    await expect(selectionBox).toBeVisible();
+    await expect(page.locator('#text-edit-btn')).toHaveAttribute('aria-label', 'テキストを編集');
+    await expect(page.locator('#text-delete-btn')).toHaveAttribute('aria-label', 'テキストを削除');
+    const box1 = await selectionBox.boundingBox();
+    expect(box1).toBeTruthy();
+    const sb1 = box1!;
+    opsPromise = waitOpsResponse(page);
+    await page.mouse.move(sb1.x + sb1.width / 2, sb1.y + sb1.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(sb1.x + sb1.width / 2 - 30, sb1.y + sb1.height / 2 + 24, { steps: 5 });
+    await page.mouse.up();
+    await opsPromise;
+    await waitAnnotationSaved(page);
+    const box2 = await selectionBox.boundingBox();
+    expect(box2).toBeTruthy();
+    expect(box2!.x).toBeLessThan(sb1.x - 5);
+    expect(box2!.y).toBeGreaterThan(sb1.y + 5);
+    await expect(page.locator('#annot-count')).toHaveAttribute('data-count', '3');
+
+    // Clicking the selected text again opens inline editing; change font and text, save outside click.
+    await page.mouse.click(box2!.x + box2!.width / 2, box2!.y + box2!.height / 2);
+    await expect(inlineEditor).toBeVisible();
+    await expect(inlineEditor).toHaveValue('E2E 注釈テキスト');
+    await page.selectOption('#annot-font-family', 'sans');
+    await page.fill('#text-inline-editor', 'E2E 注釈テキスト 編集');
+    opsPromise = waitOpsResponse(page);
+    await page.click('#annot-status');
+    await opsPromise;
+    await waitAnnotationSaved(page);
+    await expect(inlineEditor).toBeHidden();
+    await expect(selectionBox).toBeVisible();
+
+    // The edit button opens inline editing too, and the delete button removes with undo.
+    await page.click('#text-edit-btn');
+    await expect(inlineEditor).toBeVisible();
+    await page.click('#annot-status');
+    await expect(inlineEditor).toBeHidden();
+    opsPromise = waitOpsResponse(page);
+    await page.click('#text-delete-btn');
+    await opsPromise;
+    await waitAnnotationSaved(page);
+    await expect(page.locator('#annot-count')).toHaveAttribute('data-count', '2');
+    opsPromise = waitOpsResponse(page);
+    await page.click('#annot-undo');
     await opsPromise;
     await waitAnnotationSaved(page);
     await expect(page.locator('#annot-count')).toHaveAttribute('data-count', '3');
-    expect(await paintedPixels(page)).toBeGreaterThan(100);
+
+    const textResp = await page.request.get(`${BASE_URL}/api/v1/books/${bookId}/pages/${currentPage}`);
+    expect(textResp.status()).toBe(200);
+    const textSnapshot = await textResp.json();
+    const textEl = textSnapshot.elements.find((el: any) => el.type === 'text');
+    expect(textEl).toBeTruthy();
+    expect(textEl.text).toBe('E2E 注釈テキスト 編集');
+    expect(textEl.font).toBe('sans');
+    expect(textEl.font_size).toBe(18);
+    expect(textEl.align).toBe('center');
+    expect(textEl.color[0]).toBeCloseTo(0xa3 / 255, 2);
+    expect(textEl.color[3]).toBe(1);
+    expect(textEl.frame[0]).toBeGreaterThan(0);
+    expect(textEl.frame[1]).toBeGreaterThan(0);
 
     // Reload and confirm annotations are restored from the page snapshot.
     await page.reload();
@@ -310,16 +618,14 @@ test.describe('M1 browser E2E', () => {
     await expect(page.locator('#annot-count')).toHaveAttribute('data-count', '3');
     await page.waitForFunction(() => document.getElementById('annot-drawing')?.getAttribute('data-ready') === '1');
     expect(await paintedPixels(page)).toBeGreaterThan(100);
+    await expect(page.locator('#annot-palette [data-color-slot="1"]')).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.locator('#annot-width-presets [data-width-slot="2"]')).toHaveAttribute('data-width-value', '10');
 
     const boxAfterReload = await page.locator('#annot-drawing').boundingBox();
     expect(boxAfterReload).toBeTruthy();
     const b2 = boxAfterReload!;
 
     // An operation from another device is merged through GET /changes?since=<cursor>.
-    const urlMatch = page.url().match(/#\/doc\/([^/]+)\/(\d+)/);
-    expect(urlMatch).toBeTruthy();
-    const bookId = decodeURIComponent(urlMatch![1]);
-    const currentPage = Number(urlMatch![2]);
     const otherDevice = `e2e-other-${Date.now()}`;
     const devResp = await page.request.post(`${BASE_URL}/api/v1/devices`, {
       data: { id: otherDevice, name: 'Other device' },
@@ -354,6 +660,10 @@ test.describe('M1 browser E2E', () => {
 
     // Eraser deletes an element; undo restores it; redo deletes it again.
     await page.click('[data-tool="eraser"]');
+    await expect(page.locator('#annot-text-size-control')).toBeHidden();
+    await expect(page.locator('[data-tool="eraser"]')).toHaveAttribute('aria-pressed', 'true');
+    await page.mouse.move(b2.x + b2.width * 0.3, b2.y + b2.height * 0.2);
+    await expect(page.locator('#brush-cursor')).toHaveClass(/eraser/);
     opsPromise = waitOpsResponse(page);
     await page.mouse.click(b2.x + b2.width * 0.2, b2.y + b2.height * 0.06);
     await opsPromise;
@@ -378,20 +688,68 @@ test.describe('M1 browser E2E', () => {
     await page.waitForFunction(() => document.getElementById('annot-count')?.getAttribute('data-count') === '3');
     expect(await paintedPixels(page)).toBeGreaterThan(100);
 
-    // 6) Export annotated-free PDF from the viewer and verify the download.
-    const downloadPromise = page.waitForEvent('download', { timeout: 60_000 });
-    await page.click('#export-btn');
-    const download = await downloadPromise;
-    expect(download.suggestedFilename()).toMatch(/\.pdf$/);
-    const downloadedPath = await download.path();
-    expect(downloadedPath).toBeTruthy();
-    const bytes = await fs.readFile(downloadedPath as string);
-    expect(bytes.subarray(0, 5).toString()).toBe('%PDF-');
-    expect(bytes.length).toBeGreaterThan(300);
+    // 5b) Hand/palm mode pans the page without creating annotation elements.
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await page.click('[data-tool="hand"]');
+    await expect(page.locator('[data-tool="hand"]')).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.locator('#annot-drawing')).toHaveCSS('cursor', 'grab');
+    await expect(page.locator('#brush-cursor')).toBeHidden();
+    const handBox = await page.locator('#annot-drawing').boundingBox();
+    expect(handBox).toBeTruthy();
+    const hb = handBox!;
+    const handStartX = hb.x + hb.width / 2;
+    const handStartY = hb.y + Math.min(hb.height / 2, 280);
+    await page.mouse.move(handStartX, handStartY);
+    await page.mouse.down();
+    await page.mouse.move(handStartX, handStartY - 180, { steps: 6 });
+    await page.mouse.up();
+    await expect.poll(() => page.evaluate(() => window.scrollY)).toBeGreaterThan(0);
+    await expect(page.locator('#annot-count')).toHaveAttribute('data-count', '3');
+    await page.evaluate(() => window.scrollTo(0, 0));
+
+    // 6) Open-books dropdown: switch between two books and close items from the list.
+    await page.click('#close-viewer');
+    await page.waitForURL(/#\/$/);
+    await expect(page.locator('#book-grid')).toBeVisible();
+    const pdfCardOpen = page.locator('.book-card').filter({ hasText: 'E2E PDF 本' });
+    await pdfCardOpen.locator('.book-card-link').click();
+    await expect(page.locator('#topbar-title')).toHaveText('E2E PDF 本');
+    await waitForPageImage(page, 1);
+    await page.click('#open-books-btn');
+    await expect(page.locator('#open-books-menu')).toBeVisible();
+    await expect(page.locator('#open-books-menu .open-book-item')).toHaveCount(2);
+    await expect(page.locator('#open-books-menu .open-book-item.active')).toContainText('E2E PDF 本');
+    await expect(page.locator('#open-books-menu .open-book-item').first()).toContainText('E2E PDF 本');
+    expect(await page.evaluate(() => JSON.parse(localStorage.getItem('nekono-open-books') || '[]').map((b: any) => b.title))).toEqual(['E2E PDF 本', 'E2E スキャン本']);
+    await page.keyboard.press('Escape');
+    await expect(page.locator('#open-books-menu')).toBeHidden();
+
+    await page.locator('#open-books-btn').focus();
+    await page.keyboard.press('Enter');
+    await expect(page.locator('#open-books-menu')).toBeVisible();
+    await page.locator('#open-books-menu .open-book-link').filter({ hasText: 'E2E スキャン本' }).click();
+    await page.waitForURL(new RegExp(`#/doc/${bookId}/0$`));
+    await waitForPageImage(page, 1);
+    await expect(page.locator('#topbar-title')).toHaveText('E2E スキャン本');
+    await expect(page.locator('#annot-count')).toHaveAttribute('data-count', '3');
+
+    await page.click('#open-books-btn');
+    await expect(page.locator('#open-books-menu .open-book-item.active')).toContainText('E2E スキャン本');
+    await page.locator('#open-books-menu .open-book-item.active .open-book-close').click();
+    await expect(page.locator('#topbar-title')).toHaveText('E2E PDF 本');
+    await waitForPageImage(page, 1);
+    await page.click('#open-books-btn');
+    await expect(page.locator('#open-books-menu .open-book-item')).toHaveCount(1);
+    await expect(page.locator('#open-books-menu .open-book-item.active')).toContainText('E2E PDF 本');
+    await page.locator('#open-books-menu .open-book-item.active .open-book-close').click();
+    await page.waitForURL(/#\/$/);
+    await expect(page.locator('#book-grid')).toBeVisible();
+    expect(await page.evaluate(() => JSON.parse(localStorage.getItem('nekono-open-books') || '[]'))).toEqual([]);
 
     // 7) Back to the library and use the card context menu to edit metadata.
     await page.goto('/');
     await expect(page.locator('#book-grid')).toBeVisible();
+    await expect(page.locator('body')).not.toHaveClass(/viewer-mode/);
     const pdfCard = page.locator('.book-card').filter({ hasText: 'E2E PDF 本' });
     await expect(pdfCard).toBeVisible();
     const pdfId = await pdfCard.getAttribute('data-book-id');
@@ -472,7 +830,7 @@ test.describe('M1 browser E2E', () => {
     await expect(page.locator('#passkey-list')).not.toContainText('E2E Key');
     await expect(page.locator('#passkey-status')).toContainText('削除しました');
 
-    // 10) Logout from the viewer must tear down annotation polling and listeners.
+    // 10) Viewer topbar has only close + title; logout tears down annotation polling and listeners.
     await page.click('#settings-back');
     await expect(page.locator('.book-card')).toHaveCount(1);
     const scanCard = page.locator('.book-card').filter({ hasText: 'E2E スキャン本' });
@@ -480,11 +838,23 @@ test.describe('M1 browser E2E', () => {
     await page.waitForURL(/#\/doc\/.+\/0$/);
     await waitForPageImage(page, 1);
     await page.waitForFunction(() => document.getElementById('annot-drawing')?.getAttribute('data-ready') === '1');
+    await expect(page.locator('.topbar .brand')).toHaveCount(0);
+    await expect(page.locator('#settings-button')).toHaveCount(0);
+    await expect(page.locator('#logout')).toHaveCount(0);
+    await expect(page.locator('#topbar-title')).toHaveText('E2E スキャン本');
+    await expect(page.locator('#close-viewer')).toHaveAttribute('aria-label', '蔵書一覧へ');
+    await expect(page.locator('#close-viewer')).toHaveAttribute('title', '蔵書一覧へ');
+    await expect(page.locator('#open-books-btn')).toBeVisible();
+    await expect(page.locator('#open-books-btn')).toHaveAttribute('aria-haspopup', 'menu');
     const bookRequests: string[] = [];
     let trackRequests = false;
     page.on('request', (req) => {
       if (trackRequests && req.url().includes('/api/v1/books/')) bookRequests.push(req.url());
     });
+    await page.click('#close-viewer');
+    await page.waitForURL(/#\/$/);
+    await expect(page.locator('.book-card')).toHaveCount(1);
+    await expect(page.locator('#logout')).toBeVisible();
     await page.click('#logout');
     await expect(page.locator('#passkey-login')).toBeVisible();
     trackRequests = true;

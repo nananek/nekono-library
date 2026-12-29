@@ -12,6 +12,102 @@ const RETRY_MAX_MS = 30000;
 const SIMPLIFY_TOLERANCE_PT = 0.75;
 const ERASER_HIT_PADDING_PT = 5;
 const HISTORY_LIMIT = 200;
+const ANNOT_SETTINGS_KEY = 'nekono-annotation-settings';
+const TEXT_FONT_KEY = 'nekono-default-text-font';
+const TEXT_FONT_SANS = '"Noto Sans JP", -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Yu Gothic", sans-serif';
+const TEXT_FONT_SERIF = '"Noto Serif JP", "Hiragino Mincho ProN", "Yu Mincho", serif';
+const MARKER_DEFAULT_COLOR = '#ffff00';
+const MARKER_ALPHA = 0.5;
+const PEN_ALPHA = 1;
+const TOOL_DEFAULT_COLORS = {
+  pen: ['#24221f', '#1f4e8c', '#b23a2b'],
+  marker: ['#ffe45c', '#8ddb8d', '#79d7e3', '#ffb05c', '#e78bc4'],
+};
+const DEFAULT_TOOL_WIDTHS = {
+  pen: [2, 4, 8],
+  marker: [12, 24, 36],
+};
+const WIDTH_SLOT_META = [
+  { id: 'thin', label: '細', title: '細い線' },
+  { id: 'medium', label: '中', title: '中くらいの線' },
+  { id: 'thick', label: '太', title: '太い線' },
+];
+const WIDTH_RANGES = {
+  pen: { min: 0.5, max: 32, step: 0.5 },
+  marker: { min: 2, max: 80, step: 0.5 },
+};
+const LONG_PRESS_MS = 450;
+const LONG_PRESS_MOVE_PX = 8;
+
+function isHexColor(value) {
+  return /^#[0-9a-f]{6}$/i.test(String(value || ''));
+}
+
+function formatWidth(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return '';
+  return Number.isInteger(n) ? String(n) : String(Math.round(n * 10) / 10);
+}
+
+function loadAnnotationSettings() {
+  const defaults = {
+    colors: {
+      pen: [...TOOL_DEFAULT_COLORS.pen],
+      marker: [...TOOL_DEFAULT_COLORS.marker],
+    },
+    widths: {
+      pen: [...DEFAULT_TOOL_WIDTHS.pen],
+      marker: [...DEFAULT_TOOL_WIDTHS.marker],
+    },
+    colorSlots: { pen: 0, marker: 0 },
+    widthSlots: { pen: 1, marker: 1 },
+  };
+  try {
+    const raw = localStorage.getItem(ANNOT_SETTINGS_KEY);
+    if (!raw) return defaults;
+    const data = JSON.parse(raw);
+    const colors = { pen: [...defaults.colors.pen], marker: [...defaults.colors.marker] };
+    const widths = { pen: [...defaults.widths.pen], marker: [...defaults.widths.marker] };
+    const colorSlots = { ...defaults.colorSlots };
+    const widthSlots = { ...defaults.widthSlots };
+    for (const tool of ['pen', 'marker']) {
+      if (Array.isArray(data?.colors?.[tool])) {
+        for (let i = 0; i < colors[tool].length; i++) {
+          if (isHexColor(data.colors[tool][i])) colors[tool][i] = String(data.colors[tool][i]).toLowerCase();
+        }
+      }
+      if (Array.isArray(data?.widths?.[tool])) {
+        for (let i = 0; i < 3; i++) {
+          const w = Number(data.widths[tool][i]);
+          if (Number.isFinite(w) && w > 0) widths[tool][i] = w;
+        }
+      }
+      const ci = Number(data?.colorSlots?.[tool]);
+      if (Number.isInteger(ci) && ci >= 0 && ci < colors[tool].length) colorSlots[tool] = ci;
+      const wi = Number(data?.widthSlots?.[tool]);
+      if (Number.isInteger(wi) && wi >= 0 && wi < 3) widthSlots[tool] = wi;
+    }
+    return { colors, widths, colorSlots, widthSlots };
+  } catch {
+    return defaults;
+  }
+}
+
+function saveAnnotationSettings(settings) {
+  try { localStorage.setItem(ANNOT_SETTINGS_KEY, JSON.stringify(settings)); } catch { /* storage can be unavailable */ }
+}
+
+function normalizeTextFont(font) {
+  return font === 'serif' ? 'serif' : 'sans';
+}
+
+function textFontStack(font) {
+  return normalizeTextFont(font) === 'serif' ? TEXT_FONT_SERIF : TEXT_FONT_SANS;
+}
+
+function loadDefaultTextFont() {
+  try { return localStorage.getItem(TEXT_FONT_KEY) === 'serif' ? 'serif' : 'sans'; } catch { return 'sans'; }
+}
 
 export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements }) {
   const $ = (id) => document.getElementById(id);
@@ -24,22 +120,19 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements 
   const statusEl = $('annot-status');
   const undoBtn = $('annot-undo');
   const redoBtn = $('annot-redo');
-  const colorInput = $('annot-color');
-  const widthInput = $('annot-width');
-  const widthValue = $('annot-width-value');
+  const paletteEl = $('annot-palette');
+  const widthPresetsEl = $('annot-width-presets');
+  const slotPopover = $('annot-slot-popover');
+  const fontFamilyInput = $('annot-font-family');
   const fontSizeInput = $('annot-font-size');
-  const textPanel = $('annot-text-panel');
-  const textContent = $('annot-text-content');
-  const textFontSize = $('annot-text-font-size');
-  const textColor = $('annot-text-color');
-  const textX = $('annot-text-x');
-  const textY = $('annot-text-y');
-  const textW = $('annot-text-w');
-  const textH = $('annot-text-h');
-  const textAlign = $('annot-text-align');
-  const textSave = $('annot-text-save');
-  const textCancel = $('annot-text-cancel');
-  const textDelete = $('annot-text-delete');
+  const textToolbarColor = $('annot-text-toolbar-color');
+  const fontAlignInput = $('annot-font-align');
+  const textSizeControl = $('annot-text-size-control');
+  const brushCursor = $('brush-cursor');
+  const textSelectionBox = $('text-selection-box');
+  const textEditBtn = $('text-edit-btn');
+  const textDeleteBtn = $('text-delete-btn');
+  const textInlineEditor = $('text-inline-editor');
 
   if (!committedCanvas || !drawingCanvas || !wrap) {
     return { destroy() {} };
@@ -54,12 +147,29 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements 
   const pageWidth = Number(pageData?.width_pt) > 0 ? Number(pageData.width_pt) : 595;
   const pageHeight = Number(pageData?.height_pt) > 0 ? Number(pageData.height_pt) : 842;
 
+  const savedAnnotationSettings = loadAnnotationSettings();
   const editor = {
     elements: new Map((elements || []).filter((el) => el && el.id).map((el) => [el.id, el])),
     tool: 'pen',
-    color: colorInput?.value || '#24221f',
-    width: 2,
+    color: savedAnnotationSettings.colors.pen[savedAnnotationSettings.colorSlots.pen],
+    toolColors: {
+      pen: [...savedAnnotationSettings.colors.pen],
+      marker: [...savedAnnotationSettings.colors.marker],
+    },
+    toolColorSlots: { ...savedAnnotationSettings.colorSlots },
+    toolWidths: {
+      pen: [...savedAnnotationSettings.widths.pen],
+      marker: [...savedAnnotationSettings.widths.marker],
+    },
+    toolWidthSlots: { ...savedAnnotationSettings.widthSlots },
+    lastDrawTool: 'pen',
+    width: savedAnnotationSettings.widths.pen[savedAnnotationSettings.widthSlots.pen],
     fontSize: 16,
+    textFont: loadDefaultTextFont(),
+    textColor: '#24221f',
+    textAlign: 'left',
+    selectedTextId: null,
+    consumeNextTextPointer: false,
     deviceId: getOrCreateDeviceId(),
     devicePromise: null,
     deviceRegistered: false,
@@ -84,6 +194,7 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements 
     pollTimer: 0,
     resizeObserver: null,
     lastSize: { w: 0, h: 0 },
+    pointer: { clientX: 0, clientY: 0, pointerType: 'mouse', inside: false },
     counter: Date.now() * 1000,
     destroyed: false,
   };
@@ -190,6 +301,251 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements 
     statusEl.dataset.failed = String(editor.failedOps.length);
   }
 
+  function activeColorTool() {
+    if (editor.tool === 'marker') return 'marker';
+    if (editor.tool === 'pen') return 'pen';
+    return editor.lastDrawTool === 'marker' ? 'marker' : 'pen';
+  }
+
+  function normalizeHex(value) {
+    const hex = String(value || '').trim().toLowerCase();
+    return /^#[0-9a-f]{6}$/.test(hex) ? hex : '';
+  }
+
+  function toolColor(tool, index = editor.toolColorSlots[tool]) {
+    const colors = editor.toolColors[tool] || TOOL_DEFAULT_COLORS[tool] || TOOL_DEFAULT_COLORS.pen;
+    return colors[clamp(Number(index) || 0, 0, colors.length - 1)] || colors[0];
+  }
+
+  function toolWidth(tool, index = editor.toolWidthSlots[tool]) {
+    const widths = editor.toolWidths[tool] || DEFAULT_TOOL_WIDTHS[tool] || DEFAULT_TOOL_WIDTHS.pen;
+    return Number(widths[clamp(Number(index) || 0, 0, widths.length - 1)]) || 4;
+  }
+
+  function persistSettings() {
+    saveAnnotationSettings({
+      colors: {
+        pen: [...editor.toolColors.pen],
+        marker: [...editor.toolColors.marker],
+      },
+      widths: {
+        pen: [...editor.toolWidths.pen],
+        marker: [...editor.toolWidths.marker],
+      },
+      colorSlots: { ...editor.toolColorSlots },
+      widthSlots: { ...editor.toolWidthSlots },
+    });
+  }
+
+  function syncColorUI() {
+    const tool = activeColorTool();
+    const colors = editor.toolColors[tool] || TOOL_DEFAULT_COLORS[tool] || TOOL_DEFAULT_COLORS.pen;
+    const selected = clamp(Number(editor.toolColorSlots[tool]) || 0, 0, colors.length - 1);
+    const color = colors[selected] || TOOL_DEFAULT_COLORS[tool]?.[0] || TOOL_DEFAULT_COLORS.pen[0];
+    editor.color = color;
+    if (paletteEl) {
+      const key = `${tool}:${colors.join(',')}:${selected}`;
+      if (paletteEl.dataset.key !== key) {
+        paletteEl.dataset.key = key;
+        paletteEl.innerHTML = colors.map((c, i) => `
+          <button type="button" class="annot-palette-btn${i === selected ? ' active' : ''}" data-color-slot="${i}" data-color="${c}" style="background:${c}" aria-label="色スロット ${i + 1} ${c}" title="色 ${i + 1}（長押し/右クリックで変更）" aria-pressed="${i === selected ? 'true' : 'false'}"></button>`).join('');
+      }
+    }
+  }
+
+  function syncWidthUI() {
+    const tool = activeColorTool();
+    const widths = editor.toolWidths[tool] || DEFAULT_TOOL_WIDTHS[tool] || DEFAULT_TOOL_WIDTHS.pen;
+    const selected = clamp(Number(editor.toolWidthSlots[tool]) || 0, 0, widths.length - 1);
+    editor.width = Number(widths[selected]) || editor.width;
+    if (widthPresetsEl) {
+      const key = `${tool}:${widths.join(',')}:${selected}`;
+      if (widthPresetsEl.dataset.key !== key) {
+        widthPresetsEl.dataset.key = key;
+        const maxWidth = Math.max(...widths.map((w) => Number(w) || 1), 1);
+        widthPresetsEl.innerHTML = widths.map((w, i) => {
+          const meta = WIDTH_SLOT_META[i] || WIDTH_SLOT_META[1];
+          const value = Number(w) || 1;
+          const strokeWidth = clamp(1.2 + (value / maxWidth) * 4.8, 1, 6);
+          return `
+            <button type="button" class="annot-width-btn${i === selected ? ' active' : ''}" data-width-slot="${i}" data-width-value="${value}" aria-label="${meta.title} ${formatWidth(value)} pt" title="${meta.title} ${formatWidth(value)} pt（長押し/右クリックで調整）" aria-pressed="${i === selected ? 'true' : 'false'}">
+              <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><line class="width-line width-${meta.id}" x1="4" y1="12" x2="20" y2="12" style="stroke-width:${strokeWidth.toFixed(2)}"></line></svg>
+            </button>`;
+        }).join('');
+      }
+    }
+  }
+
+  function selectColorSlot(index) {
+    const tool = activeColorTool();
+    const colors = editor.toolColors[tool] || TOOL_DEFAULT_COLORS.pen;
+    if (!Number.isInteger(index) || index < 0 || index >= colors.length) return;
+    editor.toolColorSlots[tool] = index;
+    editor.color = toolColor(tool, index);
+    persistSettings();
+    syncColorUI();
+    renderBrushCursor();
+  }
+
+  function selectWidthSlot(index) {
+    const tool = activeColorTool();
+    const widths = editor.toolWidths[tool] || DEFAULT_TOOL_WIDTHS.pen;
+    if (!Number.isInteger(index) || index < 0 || index >= widths.length) return;
+    editor.toolWidthSlots[tool] = index;
+    editor.width = toolWidth(tool, index);
+    persistSettings();
+    syncWidthUI();
+    updateUI();
+  }
+
+  let slotEdit = null;
+
+  function positionSlotPopover(popover, anchor) {
+    const r = anchor.getBoundingClientRect();
+    const pr = popover.getBoundingClientRect();
+    const margin = 8;
+    const left = clamp(r.left + r.width / 2 - pr.width / 2, margin, Math.max(margin, window.innerWidth - pr.width - margin));
+    let top = r.bottom + 8;
+    if (top + pr.height > window.innerHeight - margin) top = Math.max(margin, r.top - pr.height - 8);
+    popover.style.left = `${Math.round(left)}px`;
+    popover.style.top = `${Math.round(top)}px`;
+  }
+
+  function closeSlotPopover() {
+    if (!slotPopover || slotPopover.classList.contains('hidden')) {
+      slotEdit = null;
+      return;
+    }
+    slotPopover.classList.add('hidden');
+    slotPopover.innerHTML = '';
+    delete slotPopover.dataset.slotKind;
+    delete slotPopover.dataset.slotIndex;
+    slotEdit = null;
+    persistSettings();
+  }
+
+  function openWidthSlotEditor(anchor, index) {
+    if (!slotPopover) return;
+    closeSlotPopover();
+    const tool = activeColorTool();
+    const widths = editor.toolWidths[tool] || DEFAULT_TOOL_WIDTHS.pen;
+    const value = Number(widths[index]) || toolWidth(tool, index);
+    const range = WIDTH_RANGES[tool] || WIDTH_RANGES.pen;
+    slotPopover.innerHTML = `
+      <div class="slot-popover-head">太さ <span id="slot-width-value">${formatWidth(value)}</span> pt</div>
+      <div class="slot-width-preview" aria-hidden="true"><span id="slot-width-preview-line"></span></div>
+      <input type="range" id="slot-width-range" min="${range.min}" max="${range.max}" step="${range.step}" value="${value}" aria-label="スロットの太さ">
+    `;
+    slotPopover.dataset.slotKind = 'width';
+    slotPopover.dataset.slotIndex = String(index);
+    slotPopover.classList.remove('hidden');
+    slotEdit = { kind: 'width', tool, index };
+    const rangeInput = slotPopover.querySelector('#slot-width-range');
+    const valueEl = slotPopover.querySelector('#slot-width-value');
+    const previewLine = slotPopover.querySelector('#slot-width-preview-line');
+    const updatePreview = (next) => {
+      const px = 1 + (clamp(next, range.min, range.max) / range.max) * 7;
+      if (previewLine) previewLine.style.height = `${px.toFixed(2)}px`;
+      if (valueEl) valueEl.textContent = formatWidth(next);
+    };
+    updatePreview(value);
+    rangeInput?.addEventListener('input', () => {
+      const next = Number(rangeInput.value);
+      if (!Number.isFinite(next) || next <= 0) return;
+      editor.toolWidths[tool][index] = next;
+      if (editor.toolWidthSlots[tool] === index) editor.width = next;
+      updatePreview(next);
+      syncWidthUI();
+      renderBrushCursor();
+    });
+    positionSlotPopover(slotPopover, anchor);
+    rangeInput?.focus({ preventScroll: true });
+  }
+
+  function openColorSlotEditor(anchor, index) {
+    if (!slotPopover) return;
+    closeSlotPopover();
+    const tool = activeColorTool();
+    const colors = editor.toolColors[tool] || TOOL_DEFAULT_COLORS.pen;
+    const value = colors[index] || TOOL_DEFAULT_COLORS[tool]?.[0] || '#24221f';
+    slotPopover.innerHTML = `
+      <div class="slot-popover-head">色スロット ${index + 1}</div>
+      <input type="color" id="slot-color-input" value="${value}" aria-label="スロットの色">
+    `;
+    slotPopover.dataset.slotKind = 'color';
+    slotPopover.dataset.slotIndex = String(index);
+    slotPopover.classList.remove('hidden');
+    slotEdit = { kind: 'color', tool, index };
+    const input = slotPopover.querySelector('#slot-color-input');
+    input?.addEventListener('input', () => {
+      const hex = normalizeHex(input.value);
+      if (!hex) return;
+      editor.toolColors[tool][index] = hex;
+      if (editor.toolColorSlots[tool] === index) editor.color = hex;
+      syncColorUI();
+      renderBrushCursor();
+    });
+    positionSlotPopover(slotPopover, anchor);
+    input?.focus({ preventScroll: true });
+  }
+
+  function openSlotEditorFromButton(btn) {
+    if (btn.hasAttribute('data-width-slot')) {
+      openWidthSlotEditor(btn, Number(btn.dataset.widthSlot));
+    } else if (btn.hasAttribute('data-color-slot')) {
+      openColorSlotEditor(btn, Number(btn.dataset.colorSlot));
+    }
+  }
+
+  function brushToolActive() {
+    return editor.tool === 'pen' || editor.tool === 'marker' || editor.tool === 'eraser';
+  }
+
+  function renderBrushCursor() {
+    if (drawingCanvas) {
+      if (editor.tool === 'text') drawingCanvas.style.cursor = 'text';
+      else if (editor.tool === 'hand') drawingCanvas.style.cursor = editor.active?.mode === 'pan' ? 'grabbing' : 'grab';
+      else if (brushToolActive()) drawingCanvas.style.cursor = 'none';
+      else drawingCanvas.style.cursor = 'cell';
+    }
+    if (!brushCursor || !wrap) return;
+    if (!brushToolActive() || !editor.pointer.inside || editor.pointer.pointerType === 'touch') {
+      brushCursor.classList.add('hidden');
+      return;
+    }
+    const rect = wrap.getBoundingClientRect();
+    if (rect.width < 1 || rect.height < 1) {
+      brushCursor.classList.add('hidden');
+      return;
+    }
+    const inside = editor.pointer.clientX >= rect.left && editor.pointer.clientX <= rect.right &&
+      editor.pointer.clientY >= rect.top && editor.pointer.clientY <= rect.bottom;
+    if (!inside) {
+      brushCursor.classList.add('hidden');
+      return;
+    }
+    const scale = rect.width / pageWidth;
+    const diameter = Math.max(2, Math.max(0.1, Number(editor.width) || 2) * scale);
+    const cursorColor = editor.tool === 'eraser' ? '#a33a2c'
+      : editor.tool === 'marker' ? toolColor('marker') : toolColor('pen');
+    brushCursor.classList.remove('hidden');
+    brushCursor.classList.toggle('eraser', editor.tool === 'eraser');
+    brushCursor.style.color = cursorColor;
+    brushCursor.style.borderColor = cursorColor;
+    brushCursor.style.left = `${editor.pointer.clientX - rect.left}px`;
+    brushCursor.style.top = `${editor.pointer.clientY - rect.top}px`;
+    brushCursor.style.width = `${diameter}px`;
+    brushCursor.style.height = `${diameter}px`;
+  }
+
+  function trackCursor(ev) {
+    editor.pointer.clientX = ev.clientX;
+    editor.pointer.clientY = ev.clientY;
+    editor.pointer.pointerType = ev.pointerType || 'mouse';
+    editor.pointer.inside = editor.pointer.pointerType !== 'touch';
+    renderBrushCursor();
+  }
+
   function updateUI() {
     if (countEl) {
       countEl.textContent = `${editor.elements.size} 件`;
@@ -201,14 +557,16 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements 
     }
     if (undoBtn) undoBtn.disabled = editor.undoStack.length === 0;
     if (redoBtn) redoBtn.disabled = editor.redoStack.length === 0;
-    if (widthValue) widthValue.textContent = `${editor.width}`;
+    if (textSizeControl) textSizeControl.classList.toggle('hidden', editor.tool !== 'text');
     toolbar?.querySelectorAll('[data-tool]').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.tool === editor.tool);
       btn.setAttribute('aria-pressed', btn.dataset.tool === editor.tool ? 'true' : 'false');
     });
     wrap.classList.toggle('tool-text', editor.tool === 'text');
     wrap.classList.toggle('tool-eraser', editor.tool === 'eraser');
-    drawingCanvas.style.cursor = editor.tool === 'text' ? 'text' : editor.tool === 'eraser' ? 'cell' : 'crosshair';
+    wrap.classList.toggle('tool-hand', editor.tool === 'hand');
+    updateTextSelectionOverlay();
+    renderBrushCursor();
   }
 
   function normalizePoint(p) {
@@ -244,28 +602,56 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements 
     const color = Array.isArray(el.color) ? el.color : [0, 0, 0, 1];
     const isMarker = el.tool === 'marker';
     const baseWidth = Math.max(0.1, Number(el.width) || 1);
-    const baseAlpha = Number(color[3] ?? 1);
-
-    const tiltAt = (p) => Math.min(1, Math.hypot((p.tiltX || 0) / 90, (p.tiltY || 0) / 90));
-    const widthAt = (p) => {
-      const pressure = clamp01(p.pressure);
-      const factor = isMarker ? 0.8 + 0.2 * pressure : 0.4 + 0.6 * pressure;
-      const tiltFactor = 1 + (isMarker ? 0.08 : 0.25) * tiltAt(p);
-      return Math.max(0.1, baseWidth * factor * tiltFactor);
-    };
-    const alphaAt = (p) => {
-      if (!isMarker) return baseAlpha;
-      return baseAlpha * (0.5 + 0.5 * clamp01(p.pressure));
-    };
 
     ctx.save();
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
+
+    if (isMarker) {
+      const alpha = clamp(Number(color[3] ?? MARKER_ALPHA), 0, 1);
+      if (points.length === 1) {
+        const p = points[0];
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, Math.max(0.15, baseWidth / 2), 0, Math.PI * 2);
+        ctx.fillStyle = rgba(color, alpha);
+        ctx.fill();
+        ctx.restore();
+        return;
+      }
+      const path = new Path2D();
+      path.moveTo(points[0].x, points[0].y);
+      if (points.length === 2) {
+        path.lineTo(points[1].x, points[1].y);
+      } else {
+        for (let i = 1; i < points.length - 1; i++) {
+          const next = points[i + 1];
+          path.quadraticCurveTo(points[i].x, points[i].y, (points[i].x + next.x) / 2, (points[i].y + next.y) / 2);
+        }
+        const last = points[points.length - 1];
+        const ctrl = points[points.length - 2];
+        path.quadraticCurveTo(ctrl.x, ctrl.y, last.x, last.y);
+      }
+      ctx.strokeStyle = rgba(color, alpha);
+      ctx.lineWidth = baseWidth;
+      ctx.stroke(path);
+      ctx.restore();
+      return;
+    }
+
+    const baseAlpha = clamp(Number(color[3] ?? PEN_ALPHA), 0, 1);
+    const tiltAt = (p) => Math.min(1, Math.hypot((p.tiltX || 0) / 90, (p.tiltY || 0) / 90));
+    const widthAt = (p) => {
+      const pressure = clamp01(p.pressure);
+      const factor = 0.4 + 0.6 * pressure;
+      const tiltFactor = 1 + 0.25 * tiltAt(p);
+      return Math.max(0.1, baseWidth * factor * tiltFactor);
+    };
+
     if (points.length === 1) {
       const p = points[0];
       ctx.beginPath();
       ctx.arc(p.x, p.y, Math.max(0.15, widthAt(p) / 2), 0, Math.PI * 2);
-      ctx.fillStyle = rgba(color, alphaAt(p));
+      ctx.fillStyle = rgba(color, baseAlpha);
       ctx.fill();
       ctx.restore();
       return;
@@ -275,7 +661,7 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements 
       ctx.beginPath();
       ctx.moveTo(a.x, a.y);
       ctx.quadraticCurveTo(ctrl.x, ctrl.y, b.x, b.y);
-      ctx.strokeStyle = rgba(color, alphaAt(p));
+      ctx.strokeStyle = rgba(color, baseAlpha);
       ctx.lineWidth = widthAt(p);
       ctx.stroke();
     };
@@ -326,7 +712,7 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements 
     ctx.beginPath();
     ctx.rect(x, y, w, h);
     ctx.clip();
-    ctx.font = `${size}px -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Noto Sans JP", "Yu Gothic", sans-serif`;
+    ctx.font = `${size}px ${textFontStack(el.font)}`;
     ctx.textBaseline = 'top';
     ctx.fillStyle = rgba(color, color[3] ?? 1);
     const lines = wrapText(ctx, el.text, w);
@@ -377,6 +763,7 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements 
     for (const el of editor.elements.values()) {
       drawElement(committedCtx, el);
     }
+    updateTextSelectionOverlay();
   }
 
   function renderDrawing() {
@@ -411,6 +798,9 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements 
     }
     redrawCommitted();
     renderDrawing();
+    renderBrushCursor();
+    updateTextSelectionOverlay();
+    positionInlineEditor();
   }
 
   function setupCanvas() {
@@ -500,6 +890,7 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements 
         type: 'text',
         frame: el.frame.map((v) => Number(v) || 0),
         text: String(el.text ?? ''),
+        font: normalizeTextFont(el.font),
         font_size: Math.max(0.1, Number(el.font_size) || 12),
         color: el.color.map((v) => clamp01(Number(v) || 0)),
         align: el.align === 'center' || el.align === 'right' ? el.align : 'left',
@@ -833,6 +1224,7 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements 
   function commitDelete(elemId, before) {
     const prior = before || editor.elements.get(elemId);
     if (!prior) return;
+    if (editor.selectedTextId === elemId) editor.selectedTextId = null;
     editor.elements.delete(elemId);
     pushHistory({ elemId, before: clone(prior), after: null });
     redrawCommitted();
@@ -915,87 +1307,236 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements 
     return null;
   }
 
-  function openTextEditor(existing, point) {
-    if (!textPanel) return;
-    editor.textEditing = { id: existing?.id || newUuid(), existing: existing ? clone(existing) : null };
-    if (existing) {
-      const [x, y, w, h] = existing.frame.map(Number);
-      textContent.value = existing.text ?? '';
-      textFontSize.value = String(existing.font_size ?? editor.fontSize);
-      textColor.value = rgbToHex(existing.color);
-      textX.value = String(Math.round(x * 10) / 10);
-      textY.value = String(Math.round(y * 10) / 10);
-      textW.value = String(Math.round(w * 10) / 10);
-      textH.value = String(Math.round(h * 10) / 10);
-      textAlign.value = existing.align || 'left';
-      textDelete.classList.remove('hidden');
-    } else {
-      const x = clamp(point?.x ?? 0, 0, Math.max(0, pageWidth - 20));
-      const y = clamp(point?.y ?? 0, 0, Math.max(0, pageHeight - 20));
-      const size = editor.fontSize;
-      const w = Math.min(Math.max(120, size * 8), Math.max(20, pageWidth - x));
-      const h = Math.min(Math.max(40, size * 2), Math.max(20, pageHeight - y));
-      textContent.value = '';
-      textFontSize.value = String(size);
-      textColor.value = editor.color;
-      textX.value = String(Math.round(x * 10) / 10);
-      textY.value = String(Math.round(y * 10) / 10);
-      textW.value = String(Math.round(w * 10) / 10);
-      textH.value = String(Math.round(h * 10) / 10);
-      textAlign.value = 'left';
-      textDelete.classList.add('hidden');
-    }
-    textPanel.classList.remove('hidden');
-    textContent.focus();
+  function selectedTextEl() {
+    if (!editor.selectedTextId) return null;
+    const el = editor.elements.get(editor.selectedTextId);
+    return el && el.type === 'text' ? el : null;
   }
 
-  function closeTextEditor() {
-    editor.textEditing = null;
-    textPanel?.classList.add('hidden');
-  }
-
-  function saveTextEditor() {
-    const editing = editor.textEditing;
-    if (!editing) return;
-    const text = textContent.value;
-    if (!text.trim()) {
-      setStatus('テキストを入力してください');
-      textContent.focus();
+  function updateTextSelectionOverlay() {
+    if (!textSelectionBox) return;
+    const el = selectedTextEl();
+    if (!el || editor.tool !== 'text' || editor.textEditing) {
+      textSelectionBox.classList.add('hidden');
       return;
     }
-    const x = Number(textX.value);
-    const y = Number(textY.value);
-    const w = Number(textW.value);
-    const h = Number(textH.value);
-    const size = Number(textFontSize.value);
-    if (![x, y, w, h, size].every(Number.isFinite) || w <= 0 || h <= 0 || size <= 0) {
-      setStatus('位置・サイズ・文字サイズを確認してください');
+    const rect = wrap.getBoundingClientRect();
+    if (rect.width < 1 || rect.height < 1) {
+      textSelectionBox.classList.add('hidden');
+      return;
+    }
+    const sx = rect.width / pageWidth;
+    const sy = rect.height / pageHeight;
+    const [x, y, w, h] = el.frame.map(Number);
+    textSelectionBox.style.left = `${x * sx}px`;
+    textSelectionBox.style.top = `${y * sy}px`;
+    textSelectionBox.style.width = `${Math.max(1, w * sx)}px`;
+    textSelectionBox.style.height = `${Math.max(1, h * sy)}px`;
+    textSelectionBox.classList.remove('hidden');
+  }
+
+  function syncTextToolbarControls() {
+    const source = editor.textEditing || selectedTextEl();
+    const font = normalizeTextFont(source?.font ?? editor.textFont);
+    const size = Number(source?.font_size ?? editor.fontSize) || 16;
+    const align = ['left', 'center', 'right'].includes(source?.align) ? source.align : (editor.textAlign || 'left');
+    const color = Array.isArray(source?.color) ? source.color : [...hexToRgb(editor.textColor), 1];
+    if (fontFamilyInput) fontFamilyInput.value = font;
+    if (fontSizeInput) fontSizeInput.value = String(Math.round(size * 10) / 10);
+    if (fontAlignInput) fontAlignInput.value = align;
+    if (textToolbarColor) textToolbarColor.value = rgbToHex(color);
+  }
+
+  function positionInlineEditor() {
+    if (!textInlineEditor || !editor.textEditing) return;
+    const rect = wrap.getBoundingClientRect();
+    if (rect.width < 1 || rect.height < 1) return;
+    const sx = rect.width / pageWidth;
+    const sy = rect.height / pageHeight;
+    const editing = editor.textEditing;
+    const [x, y, w, h] = editing.frame;
+    const color = Array.isArray(editing.color) ? editing.color : [0, 0, 0, 1];
+    textInlineEditor.style.left = `${x * sx}px`;
+    textInlineEditor.style.top = `${y * sy}px`;
+    textInlineEditor.style.width = `${Math.max(8, w * sx)}px`;
+    textInlineEditor.style.height = `${Math.max(16, h * sy)}px`;
+    textInlineEditor.style.fontFamily = textFontStack(editing.font);
+    textInlineEditor.style.fontSize = `${Math.max(1, (Number(editing.font_size) || 12) * sy)}px`;
+    textInlineEditor.style.lineHeight = '1.25';
+    textInlineEditor.style.color = rgba(color, color[3] ?? 1);
+    textInlineEditor.style.caretColor = rgba(color, color[3] ?? 1);
+    textInlineEditor.style.textAlign = ['left', 'center', 'right'].includes(editing.align) ? editing.align : 'left';
+  }
+
+  function selectText(id) {
+    const next = id && editor.elements.get(id)?.type === 'text' ? id : null;
+    editor.selectedTextId = next;
+    if (next) syncTextToolbarControls();
+    updateTextSelectionOverlay();
+  }
+
+  function clearTextSelection() {
+    editor.selectedTextId = null;
+    updateTextSelectionOverlay();
+    syncTextToolbarControls();
+  }
+
+  function openInlineEditor(existing, point) {
+    if (!textInlineEditor) return;
+    if (editor.textEditing) finishInlineEditing();
+    let id;
+    let frame;
+    let text;
+    let font;
+    let fontSize;
+    let color;
+    let align;
+    if (existing) {
+      id = existing.id;
+      frame = existing.frame.map(Number);
+      text = existing.text ?? '';
+      font = normalizeTextFont(existing.font);
+      fontSize = Number(existing.font_size) || editor.fontSize;
+      color = Array.isArray(existing.color) ? [...existing.color] : [...hexToRgb(editor.textColor), 1];
+      align = existing.align === 'center' || existing.align === 'right' ? existing.align : 'left';
+    } else {
+      id = newUuid();
+      const size = Number(editor.fontSize) || 16;
+      const x = clamp(point?.x ?? 0, 0, Math.max(0, pageWidth - 10));
+      const y = clamp(point?.y ?? 0, 0, Math.max(0, pageHeight - 10));
+      const w = Math.min(Math.max(140, size * 8), Math.max(20, pageWidth - x));
+      const h = Math.min(Math.max(60, size * 2.5), Math.max(20, pageHeight - y));
+      frame = [x, y, w, h];
+      text = '';
+      font = normalizeTextFont(editor.textFont);
+      fontSize = size;
+      color = [...hexToRgb(editor.textColor), 1];
+      align = ['left', 'center', 'right'].includes(editor.textAlign) ? editor.textAlign : 'left';
+    }
+    editor.textEditing = {
+      id,
+      existing: existing ? clone(existing) : null,
+      frame,
+      font,
+      font_size: fontSize,
+      color,
+      align,
+    };
+    editor.selectedTextId = existing ? existing.id : null;
+    textInlineEditor.value = text;
+    textInlineEditor.classList.remove('hidden');
+    positionInlineEditor();
+    updateTextSelectionOverlay();
+    syncTextToolbarControls();
+    textInlineEditor.focus({ preventScroll: true });
+    try { textInlineEditor.setSelectionRange(text.length, text.length); } catch { /* ignore */ }
+  }
+
+  function finishInlineEditing({ cancel = false } = {}) {
+    const editing = editor.textEditing;
+    if (!editing) return;
+    const rawText = textInlineEditor ? textInlineEditor.value : '';
+    editor.textEditing = null;
+    if (textInlineEditor) {
+      textInlineEditor.classList.add('hidden');
+      textInlineEditor.value = '';
+    }
+    if (cancel) {
+      syncTextToolbarControls();
+      updateTextSelectionOverlay();
+      return;
+    }
+    if (!rawText.trim()) {
+      editor.selectedTextId = null;
+      if (editing.existing) commitDelete(editing.id, editing.existing);
+      syncTextToolbarControls();
+      updateTextSelectionOverlay();
       return;
     }
     const element = elementForStorage({
       id: editing.id,
       type: 'text',
-      frame: [x, y, w, h],
-      text,
-      font_size: size,
-      color: [...hexToRgb(textColor.value), 1],
-      align: textAlign.value,
+      frame: editing.frame,
+      text: rawText,
+      font: normalizeTextFont(editing.font),
+      font_size: editing.font_size,
+      color: editing.color,
+      align: editing.align,
     });
     const before = editing.existing;
     if (before && stableStringify(before) === stableStringify(element)) {
-      closeTextEditor();
+      editor.selectedTextId = editing.id;
+      syncTextToolbarControls();
+      updateTextSelectionOverlay();
       return;
     }
-    closeTextEditor();
+    editor.selectedTextId = editing.id;
     commitUpsert(element, before);
+    syncTextToolbarControls();
+    updateTextSelectionOverlay();
   }
 
-  function deleteTextEditor() {
+  function applyTextStyleChange(field, value) {
     const editing = editor.textEditing;
-    if (!editing?.existing) return;
-    const before = editing.existing;
-    closeTextEditor();
-    commitDelete(editing.id, before);
+    if (editing) {
+      if (field === 'font') editing.font = normalizeTextFont(value);
+      else if (field === 'font_size') {
+        const n = Number(value);
+        if (!Number.isFinite(n) || n <= 0) return;
+        editing.font_size = n;
+        editor.fontSize = n;
+      } else if (field === 'align') {
+        editing.align = ['left', 'center', 'right'].includes(value) ? value : 'left';
+        editor.textAlign = editing.align;
+      } else if (field === 'color') {
+        const hex = normalizeHex(value);
+        if (!hex) return;
+        editing.color = [...hexToRgb(hex), 1];
+        editor.textColor = hex;
+      }
+      positionInlineEditor();
+      syncTextToolbarControls();
+      return;
+    }
+    const selected = selectedTextEl();
+    if (selected) {
+      const before = clone(selected);
+      const updated = clone(selected);
+      if (field === 'font') updated.font = normalizeTextFont(value);
+      else if (field === 'font_size') {
+        const n = Number(value);
+        if (!Number.isFinite(n) || n <= 0) return;
+        updated.font_size = n;
+        editor.fontSize = n;
+      } else if (field === 'align') {
+        updated.align = ['left', 'center', 'right'].includes(value) ? value : 'left';
+        editor.textAlign = updated.align;
+      } else if (field === 'color') {
+        const hex = normalizeHex(value);
+        if (!hex) return;
+        updated.color = [...hexToRgb(hex), 1];
+        editor.textColor = hex;
+      }
+      if (stableStringify(elementForStorage(updated)) !== stableStringify(elementForStorage(before))) {
+        commitUpsert(elementForStorage(updated), before);
+      }
+      syncTextToolbarControls();
+      updateTextSelectionOverlay();
+      return;
+    }
+    if (field === 'font') editor.textFont = normalizeTextFont(value);
+    else if (field === 'font_size') {
+      const n = Number(value);
+      if (!Number.isFinite(n) || n <= 0) return;
+      editor.fontSize = n;
+    } else if (field === 'align') {
+      editor.textAlign = ['left', 'center', 'right'].includes(value) ? value : 'left';
+    } else if (field === 'color') {
+      const hex = normalizeHex(value);
+      if (!hex) return;
+      editor.textColor = hex;
+    }
+    syncTextToolbarControls();
   }
 
   function abortActivePointer() {
@@ -1004,6 +1545,11 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements 
     editor.active = null;
     editor.penDown = false;
     if (active.mode === 'erasing') editor.erasing = null;
+    if (active.mode === 'text-move' && active.original) {
+      editor.elements.set(active.id, clone(active.original));
+      redrawCommitted();
+    }
+    wrap.classList.remove('panning');
     if (editor.raf) {
       cancelAnimationFrame(editor.raf);
       editor.raf = 0;
@@ -1027,6 +1573,7 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements 
 
   function onPointerDown(ev) {
     if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+    trackCursor(ev);
     const isPen = ev.pointerType === 'pen';
     if (isPen) {
       if (editor.active && editor.active.pointerId !== ev.pointerId && editor.active.pointerType === 'touch') {
@@ -1042,10 +1589,55 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements 
     const rect = drawingCanvas.getBoundingClientRect();
     const pt = pointFromEvent(ev, rect);
 
+    if (editor.tool === 'hand') {
+      ev.preventDefault();
+      try { drawingCanvas.setPointerCapture(ev.pointerId); } catch { /* ignore */ }
+      wrap.classList.add('panning');
+      editor.active = {
+        mode: 'pan',
+        pointerId: ev.pointerId,
+        pointerType: ev.pointerType,
+        startX: ev.clientX,
+        startY: ev.clientY,
+        scrollX: window.scrollX,
+        scrollY: window.scrollY,
+      };
+      renderBrushCursor();
+      return;
+    }
+
     if (editor.tool === 'text') {
       ev.preventDefault();
+      if (editor.consumeNextTextPointer) {
+        editor.consumeNextTextPointer = false;
+        return;
+      }
+      if (editor.textEditing) {
+        finishInlineEditing();
+        return;
+      }
       const hit = hitTest(pt, 'text');
-      openTextEditor(hit || null, pt);
+      if (hit) {
+        if (editor.selectedTextId === hit.id) {
+          try { drawingCanvas.setPointerCapture(ev.pointerId); } catch { /* ignore */ }
+          editor.active = {
+            mode: 'text-move',
+            pointerId: ev.pointerId,
+            pointerType: ev.pointerType,
+            id: hit.id,
+            startClientX: ev.clientX,
+            startClientY: ev.clientY,
+            frame: hit.frame.map(Number),
+            original: clone(hit),
+            moved: false,
+          };
+        } else {
+          selectText(hit.id);
+        }
+        return;
+      }
+      selectText(null);
+      openInlineEditor(null, pt);
       return;
     }
 
@@ -1061,7 +1653,7 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements 
       return;
     }
 
-    const color = [...hexToRgb(editor.color), editor.tool === 'marker' ? 0.35 : 1];
+    const color = [...hexToRgb(editor.color), editor.tool === 'marker' ? MARKER_ALPHA : PEN_ALPHA];
     const stroke = {
       id: newUuid(),
       type: 'stroke',
@@ -1084,10 +1676,41 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements 
 
   function onPointerMove(ev) {
     if (ev.pointerType === 'pen') editor.lastPenAt = performance.now();
+    trackCursor(ev);
     const active = editor.active;
     if (!active || active.pointerId !== ev.pointerId) return;
     ev.preventDefault();
     const rect = drawingCanvas.getBoundingClientRect();
+
+    if (active.mode === 'pan') {
+      ev.preventDefault();
+      const dx = ev.clientX - active.startX;
+      const dy = ev.clientY - active.startY;
+      window.scrollTo(active.scrollX - dx, active.scrollY - dy);
+      return;
+    }
+
+    if (active.mode === 'text-move') {
+      ev.preventDefault();
+      const dx = ev.clientX - active.startClientX;
+      const dy = ev.clientY - active.startClientY;
+      if (!active.moved && Math.hypot(dx, dy) < 4) return;
+      active.moved = true;
+      const dxPt = (dx / Math.max(1, rect.width)) * pageWidth;
+      const dyPt = (dy / Math.max(1, rect.height)) * pageHeight;
+      const el = editor.elements.get(active.id);
+      if (el) {
+        el.frame = [
+          clamp(active.frame[0] + dxPt, 0, Math.max(0, pageWidth - active.frame[2])),
+          clamp(active.frame[1] + dyPt, 0, Math.max(0, pageHeight - active.frame[3])),
+          active.frame[2],
+          active.frame[3],
+        ];
+        redrawCommitted();
+        updateTextSelectionOverlay();
+      }
+      return;
+    }
 
     if (active.mode === 'erasing') {
       const pt = pointFromEvent(ev, rect);
@@ -1135,6 +1758,29 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements 
     const active = editor.active;
     if (!active || active.pointerId !== ev.pointerId) return;
     ev.preventDefault();
+    if (active.mode === 'pan') {
+      abortActivePointer();
+      return;
+    }
+    if (active.mode === 'text-move') {
+      const state = active;
+      editor.active = null;
+      try {
+        if (drawingCanvas.hasPointerCapture?.(state.pointerId)) drawingCanvas.releasePointerCapture(state.pointerId);
+      } catch { /* ignore */ }
+      updateUI();
+      if (state.moved) {
+        const el = editor.elements.get(state.id);
+        if (el) {
+          editor.selectedTextId = state.id;
+          commitUpsert(elementForStorage(clone(el)), state.original);
+        }
+        updateTextSelectionOverlay();
+      } else {
+        openInlineEditor(state.original, null);
+      }
+      return;
+    }
     if (active.mode === 'erasing') {
       abortActivePointer();
       return;
@@ -1149,41 +1795,182 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements 
   }
 
   function setTool(tool) {
-    if (!['pen', 'marker', 'text', 'eraser'].includes(tool)) return;
-    if (editor.tool === 'text' && tool !== 'text') closeTextEditor();
+    if (!['pen', 'marker', 'text', 'eraser', 'hand'].includes(tool)) return;
+    if (tool !== 'text') {
+      if (editor.textEditing) finishInlineEditing();
+      editor.selectedTextId = null;
+    }
     editor.tool = tool;
+    if (tool === 'pen' || tool === 'marker') {
+      editor.lastDrawTool = tool;
+      editor.color = toolColor(tool);
+      editor.width = toolWidth(tool);
+    }
+    closeSlotPopover();
+    syncColorUI();
+    syncWidthUI();
+    syncTextToolbarControls();
     updateUI();
   }
 
   // --- event bindings ---
+  let suppressSlotClick = false;
+  let suppressSlotClickTimer = 0;
+  let longPressState = null;
+
+  function consumeSuppressedSlotClick() {
+    if (!suppressSlotClick) return false;
+    suppressSlotClick = false;
+    if (suppressSlotClickTimer) {
+      clearTimeout(suppressSlotClickTimer);
+      suppressSlotClickTimer = 0;
+    }
+    return true;
+  }
+
+  function clearLongPress() {
+    if (longPressState?.timer) clearTimeout(longPressState.timer);
+    longPressState = null;
+  }
+
+  function slotButtonFromEvent(ev) {
+    return ev.target?.closest?.('[data-width-slot], [data-color-slot]');
+  }
+
   toolbar?.addEventListener('click', (ev) => {
     const toolBtn = ev.target.closest?.('[data-tool]');
     if (toolBtn) {
       setTool(toolBtn.dataset.tool);
       return;
     }
+    const colorSlotBtn = ev.target.closest?.('[data-color-slot]');
+    if (colorSlotBtn) {
+      if (consumeSuppressedSlotClick()) return;
+      selectColorSlot(Number(colorSlotBtn.dataset.colorSlot));
+      return;
+    }
+    const widthSlotBtn = ev.target.closest?.('[data-width-slot]');
+    if (widthSlotBtn) {
+      if (consumeSuppressedSlotClick()) return;
+      selectWidthSlot(Number(widthSlotBtn.dataset.widthSlot));
+      return;
+    }
     if (ev.target.closest?.('#annot-undo')) undo();
     if (ev.target.closest?.('#annot-redo')) redo();
   }, { signal });
 
-  colorInput?.addEventListener('input', () => {
-    editor.color = colorInput.value;
+  toolbar?.addEventListener('pointerdown', (ev) => {
+    const slotBtn = slotButtonFromEvent(ev);
+    if (!slotBtn) return;
+    if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+    if (suppressSlotClickTimer) {
+      clearTimeout(suppressSlotClickTimer);
+      suppressSlotClickTimer = 0;
+    }
+    suppressSlotClick = false;
+    clearLongPress();
+    const state = {
+      btn: slotBtn,
+      pointerId: ev.pointerId,
+      x: ev.clientX,
+      y: ev.clientY,
+      fired: false,
+      timer: 0,
+    };
+    state.timer = window.setTimeout(() => {
+      if (state.fired) return;
+      state.fired = true;
+      suppressSlotClick = true;
+      if (longPressState === state) longPressState = null;
+      openSlotEditorFromButton(slotBtn);
+    }, LONG_PRESS_MS);
+    longPressState = state;
   }, { signal });
 
-  widthInput?.addEventListener('input', () => {
-    const w = Number(widthInput.value);
-    if (Number.isFinite(w) && w > 0) editor.width = w;
-    updateUI();
+  toolbar?.addEventListener('pointermove', (ev) => {
+    if (!longPressState || longPressState.pointerId !== ev.pointerId || longPressState.fired) return;
+    if (Math.hypot(ev.clientX - longPressState.x, ev.clientY - longPressState.y) > LONG_PRESS_MOVE_PX) {
+      clearLongPress();
+    }
   }, { signal });
 
-  fontSizeInput?.addEventListener('input', () => {
-    const s = Number(fontSizeInput.value);
-    if (Number.isFinite(s) && s > 0) editor.fontSize = s;
+  const endSlotPress = (ev) => {
+    if (!longPressState) return;
+    if (ev.pointerId != null && longPressState.pointerId !== ev.pointerId) return;
+    const state = longPressState;
+    clearLongPress();
+    if (state.fired) {
+      suppressSlotClick = true;
+      suppressSlotClickTimer = window.setTimeout(() => {
+        suppressSlotClick = false;
+        suppressSlotClickTimer = 0;
+      }, 0);
+    }
+  };
+  toolbar?.addEventListener('pointerup', endSlotPress, { signal });
+  toolbar?.addEventListener('pointercancel', endSlotPress, { signal });
+  toolbar?.addEventListener('contextmenu', (ev) => {
+    const slotBtn = slotButtonFromEvent(ev);
+    if (!slotBtn) return;
+    ev.preventDefault();
+    clearLongPress();
+    suppressSlotClick = false;
+    openSlotEditorFromButton(slotBtn);
   }, { signal });
 
-  textSave?.addEventListener('click', saveTextEditor, { signal });
-  textCancel?.addEventListener('click', closeTextEditor, { signal });
-  textDelete?.addEventListener('click', deleteTextEditor, { signal });
+  document.addEventListener('pointerdown', (ev) => {
+    if (!slotPopover || slotPopover.classList.contains('hidden')) return;
+    if (slotPopover.contains(ev.target)) return;
+    closeSlotPopover();
+  }, { signal });
+
+  fontFamilyInput?.addEventListener('change', () => applyTextStyleChange('font', fontFamilyInput.value), { signal });
+  fontSizeInput?.addEventListener('input', () => applyTextStyleChange('font_size', fontSizeInput.value), { signal });
+  textToolbarColor?.addEventListener('input', () => applyTextStyleChange('color', textToolbarColor.value), { signal });
+  fontAlignInput?.addEventListener('change', () => applyTextStyleChange('align', fontAlignInput.value), { signal });
+
+  textEditBtn?.addEventListener('click', (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    const el = selectedTextEl();
+    if (el) openInlineEditor(el, null);
+  }, { signal });
+  textDeleteBtn?.addEventListener('click', (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    const el = selectedTextEl();
+    if (!el) return;
+    const before = clone(el);
+    editor.selectedTextId = null;
+    updateTextSelectionOverlay();
+    commitDelete(el.id, before);
+  }, { signal });
+
+  document.addEventListener('pointerdown', (ev) => {
+    if (!editor.textEditing) return;
+    const target = ev.target;
+    if (target === textInlineEditor || textInlineEditor?.contains?.(target)) return;
+    if (target?.closest?.('#annot-text-size-control') || target?.closest?.('.text-selection-box')) return;
+    finishInlineEditing();
+    if (target === drawingCanvas) editor.consumeNextTextPointer = true;
+  }, { capture: true, signal });
+
+  textInlineEditor?.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') {
+      ev.preventDefault();
+      ev.stopPropagation();
+      finishInlineEditing();
+    } else if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') {
+      ev.preventDefault();
+      finishInlineEditing();
+    }
+  }, { signal });
+  textInlineEditor?.addEventListener('blur', (ev) => {
+    if (!editor.textEditing) return;
+    const next = ev.relatedTarget;
+    if (next?.closest?.('#annot-text-size-control') || next?.closest?.('.text-selection-box') || next === textInlineEditor) return;
+    finishInlineEditing();
+  }, { signal });
 
   drawingCanvas.addEventListener('pointerdown', onPointerDown, { signal });
   drawingCanvas.addEventListener('pointermove', onPointerMove, { signal });
@@ -1193,6 +1980,10 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements 
     if (editor.active?.pointerId === ev.pointerId) abortActivePointer();
   }, { signal });
   drawingCanvas.addEventListener('contextmenu', (ev) => ev.preventDefault(), { signal });
+  drawingCanvas.addEventListener('pointerleave', () => {
+    editor.pointer.inside = false;
+    renderBrushCursor();
+  }, { signal });
 
   img?.addEventListener('load', setupCanvas, { signal });
   window.addEventListener('resize', () => {
@@ -1205,6 +1996,16 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements 
     if (document.visibilityState === 'visible') syncNow();
   }, { signal });
   window.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && editor.textEditing) {
+      ev.preventDefault();
+      finishInlineEditing();
+      return;
+    }
+    if (ev.key === 'Escape' && slotPopover && !slotPopover.classList.contains('hidden')) {
+      ev.preventDefault();
+      closeSlotPopover();
+      return;
+    }
     if (!(ev.ctrlKey || ev.metaKey) || ev.altKey) return;
     const tag = document.activeElement?.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
@@ -1218,8 +2019,24 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements 
   }, { signal });
 
   // --- initialize ---
-  editor.color = colorInput?.value || editor.color;
-  if (widthValue) widthValue.textContent = String(editor.width);
+  editor.color = toolColor('pen');
+  editor.width = toolWidth('pen');
+  syncColorUI();
+  syncWidthUI();
+  syncTextToolbarControls();
+  if (document.fonts?.load) {
+    Promise.allSettled([
+      document.fonts.load('16px "Noto Sans JP"'),
+      document.fonts.load('16px "Noto Serif JP"'),
+    ]).then(() => {
+      if (editor.destroyed) return;
+      redrawCommitted();
+      positionInlineEditor();
+    });
+    document.fonts.addEventListener?.('loadingdone', () => {
+      if (!editor.destroyed) redrawCommitted();
+    }, { signal });
+  }
   ensureDevice().catch((e) => {
     if (!editor.destroyed) {
       scheduleRetry(`端末登録に失敗しました（${e?.message || e}）`);
@@ -1238,6 +2055,10 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements 
     destroy() {
       editor.destroyed = true;
       ac.abort();
+      clearLongPress();
+      if (suppressSlotClickTimer) clearTimeout(suppressSlotClickTimer);
+      closeSlotPopover();
+      if (editor.textEditing) finishInlineEditing({ cancel: true });
       if (editor.raf) cancelAnimationFrame(editor.raf);
       if (editor.pollTimer) clearInterval(editor.pollTimer);
       clearRetryTimer();

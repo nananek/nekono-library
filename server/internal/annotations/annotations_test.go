@@ -62,8 +62,13 @@ func TestValidateElementTextAndImage(t *testing.T) {
 	if err != nil || kind != "text" {
 		t.Fatalf("text kind=%q err=%v", kind, err)
 	}
-	if !strings.Contains(string(canonical), `"align":"left"`) {
+	if !strings.Contains(string(canonical), `"align":"left"`) || !strings.Contains(string(canonical), `"font":"sans"`) {
 		t.Fatalf("text canonical=%s", canonical)
+	}
+	serifText := json.RawMessage(`{"id":"` + textID + `","type":"text","frame":[10,20,100,30],"text":"本文","font":"serif","font_size":10,"color":[0,0,0,1],"align":"center"}`)
+	kind, canonical, err = ValidateElement(serifText, textID)
+	if err != nil || kind != "text" || !strings.Contains(string(canonical), `"font":"serif"`) {
+		t.Fatalf("serif text kind=%q err=%v canonical=%s", kind, err, canonical)
 	}
 
 	imgID := uuid.NewString()
@@ -96,6 +101,7 @@ func TestValidateElementRejectsInvalid(t *testing.T) {
 		"bad tilt y":       `{"id":"` + id + `","type":"stroke","tool":"pen","color":[0,0,0,1],"width":2,"points":[[0,0,1,0,-91]]}`,
 		"frame zero width": `{"id":"` + id + `","type":"text","frame":[0,0,0,10],"text":"x","font_size":10,"color":[0,0,0,1]}`,
 		"bad align":        `{"id":"` + id + `","type":"text","frame":[0,0,10,10],"text":"x","font_size":10,"color":[0,0,0,1],"align":"justify"}`,
+		"bad font":         `{"id":"` + id + `","type":"text","frame":[0,0,10,10],"text":"x","font":"mono","font_size":10,"color":[0,0,0,1]}`,
 		"null text":        `{"id":"` + id + `","type":"text","frame":[0,0,10,10],"text":null,"font_size":10,"color":[0,0,0,1]}`,
 		"bad attachment":   `{"id":"` + id + `","type":"image","attachment":"abc","frame":[0,0,10,10]}`,
 		"unknown field":    `{"id":"` + id + `","type":"image","attachment":"` + strings.Repeat("a", 64) + `","frame":[0,0,10,10],"extra":1}`,
