@@ -1,6 +1,6 @@
 # nekono-library 設計書
 
-- 状態: 初版
+- 状態: 第2版（2026-12-29）
 - 対象: 電子書籍ライブラリアプリ `nekono-library`
 
 ## 1. 概要
@@ -11,6 +11,8 @@ nekono-library は、PDF と GoodNotes 6 の `.goodnotes` を同じ蔵書とし�
 
 - サーバーは Go。Python などの別プロセスは置かない。
 - DB は PostgreSQL、日本語全文検索は PGroonga を使う。
+- オブジェクトストレージは VersityGW の POSIX バックエンド（普通のファイル＋xattr）に置く。
+- コンテナ間の通信は Unix ドメインソケット（UDS）に統一する。外部ネットワークを持つのは `tailscale` と、そのネットワーク名前空間を共有する Caddy だけにする。`app`、`db`、`storage` は `network_mode: none` にする。
 - 書き出しは PDF のみとする。`.goodnotes` への書き出しは対象外。
 - PDF 処理は UniPDF を使う。ライセンスは AGPL-3.0 とし、リポジトリ全体を AGPL-3.0 で公開する。
 - フロントエンドは Web/PWA と Flutter（Android スマートフォン、Linux）の2つ。
@@ -21,8 +23,10 @@ nekono-library は、PDF と GoodNotes 6 の `.goodnotes` を同じ蔵書とし�
 
 | 要件 | 設計 |
 |---|---|
-| 蔵書の集中管理 | Go の `app` と PostgreSQL の `db` を Docker Compose で動かす |
-| Tailscale サイドカー | `tailscale` コンテナと `app` がネットワーク名前空間を共有し、tailscale serve で 443 → `127.0.0.1:8080` |
+| 蔵書の集中管理 | Go の `app`、PostgreSQL の `db`、オブジェクトストレージの `storage` を Docker Compose で動かす |
+| 原本と書き出しの保存 | VersityGW（POSIX + xattr）を UDS 経由で使い、`app` から S3 API で読み書きする |
+| コンテナ間通信 | 共有ボリューム上の UDS。`app`、`db`、`storage` は `network_mode: none`。`tailscale` のみがネットワークを持つ |
+| Tailscale サイドカー | tailscale serve が 443 を TLS 終端し、UDS の `app.sock` へ転送する。Caddy を `network_mode: service:tailscale` で動かし、80 → 443 のリダイレクトを担う |
 | `.goodnotes` / `.pdf` 読み込み | 取込パイプラインで解析し、書誌・ページ・注釈・本文を DB に格納。原本は blob として保存 |
 | 階層とタグ | `folders` のツリーと `tags` の多対多。検索の絞り込みに使う |
 | 全文検索 | PGroonga でページ本文を索引。手書き認識とテキストボックスも対象にする |
@@ -36,25 +40,30 @@ nekono-library は、PDF と GoodNotes 6 の `.goodnotes` を同じ蔵書とし�
 
 ```
  [Web UI / iPad PWA]   [Flutter (Android / Linux)]   [AI エージェント (MCP)]
-          │ HTTPS (tailnet) + Bearer トークン
+          │ HTTPS / HTTP (tailnet)
           ▼
- ┌─ tailscale サイドカー (hostname: library) ─────────────┐
- │  TLS 終端 → 127.0.0.1:8080                            │
- └───────────────┬──────────────────────────────────────┘
+ ┌─ tailscale (hostname: library) ────────────────────────────┐
+ │  443: TLS 終端 → unix:/run/library/app.sock                │
+ │  Caddy（この netns で 80 を待受）→ https:// へリダイレクト  │
+ └───────────────┬───────────────────────────────────────────┘
+                 │ UDS（run-edge ボリューム）
                  ▼
-   app: Go 単一バイナリ（API / SSE / MCP / PWA 埋め込み / ジョブ実行）
-                 │  pgx + SQL
-                 ▼
-   db: PostgreSQL + PGroonga（Docker 内部ネットワークのみ）
-       メタデータ・注釈・操作ログ・ジョブ・日本語全文検索
+   app: Go 単一バイナリ（network_mode: none）
+        API / SSE / MCP / PWA 埋め込み / ジョブ実行
+        │ UDS                            │ UDS
+        ▼                                ▼
+   db: PostgreSQL + PGroonga      storage: VersityGW（POSIX + xattr）
+   /var/run/postgresql            /run/storage/s3.sock
+   （network_mode: none）          （network_mode: none）
 
-   ボリューム: blobs/sha256/（原本）、derived/（ページ画像）、exports/
+   ローカルボリューム: app-cache/（ページ画像などの派生キャッシュ、再生成可）
 ```
 
-- コンテナは `app`、`db`、`tailscale` の3つです。ジョブは `app` 内の goroutine ワーカーが `jobs` 表を `FOR UPDATE SKIP LOCKED` で取得して処理します。負荷が増えた場合はワーカーを別コンテナへ分けられます。
+- コンテナは `app`、`db`、`storage`、`caddy`、`tailscale` の5つです。`caddy` だけが `network_mode: service:tailscale` で tailscale のネットワーク名前空間を共有し、80 番で待ち受けます。`app`、`db`、`storage` は `network_mode: none` で、共有ボリューム上の UDS だけで通信します。
+- ジョブは `app` 内の goroutine ワーカーが `jobs` 表を `FOR UPDATE SKIP LOCKED` で取得して処理します。負荷が増えた場合はワーカーを別コンテナへ分けられます。
 - 通信は HTTP/1.1 上の JSON REST、Server-Sent Events（進捗通知）、バイナリ配信で構成します。gRPC と WebSocket は使いません。
 - 認証は Bearer トークンで、人間用とエージェント用の2種に分けます。tailnet 内限定なので、ユーザー管理と OAuth は置きません。Web/PWA は初回に人間用トークンを入力して保存します。詳細は 12.3 に書きます。
-- ページ画像は要求された幅で Go が UniPDF により描画し、`derived/` にキャッシュします。返すのは背景だけで、注釈はクライアントがベクターで重ねます。
+- ページ画像は要求された幅で Go が UniPDF により描画し、`app-cache` に置きます。返すのは背景だけで、注釈はクライアントがベクターで重ねます。
 
 ## 4. 技術選定
 
@@ -64,7 +73,8 @@ nekono-library は、PDF と GoodNotes 6 の `.goodnotes` を同じ蔵書とし�
 | PDF | UniPDF（AGPL-3.0） | 描画、座標付きテキスト抽出、しおり、パスと文字の描画、ページ結合を1つのライブラリで扱える |
 | DB | PostgreSQL | 日本語検索の拡張、トランザクション、将来のワーカー分離に耐える |
 | 全文検索 | PGroonga | 日本語を形態素解析なしで索引でき、フレーズ検索、ハイライト、スニペット、類義語辞書を DB 側で持てる |
-| DB ドライバ | `pgx/v5` | PostgreSQL の機能を素直に使える |
+| DB ドライバ | `pgx/v5` | PostgreSQL の機能を素直に使える。UDS 接続に対応する |
+| オブジェクトストレージ | VersityGW v1.12.0（Apache-2.0） | 普通のファイルシステムを S3 にする。オブジェクトはキーと同じパスのファイル、メタデータは xattr。ファイルとして直接読め、既存のバックアップ手段を使える。UDS 待受に対応する |
 | MCP | 公式 Go SDK | Streamable HTTP のサーバー実装を自力で書かずに済む |
 | スキーマ管理 | 埋め込み SQL のマイグレーション | 起動時に適用し、外部ツールを要らないようにする |
 
@@ -124,13 +134,28 @@ ID は UUID、時刻は `timestamptz`、構造化データは `jsonb` で持つ�
 - クライアントは `GET /changes?since=<cursor>` で差分を取り、`POST /ops` で操作を送ります。`op_id` により再送しても二重登録しません。
 - 消しゴムは要素ごとの `delete` です。ストロークの部分消しは v1 では扱いません。
 
+### 5.4 オブジェクトストレージ
+
+原本、添付、書き出しは S3 互換のオブジェクトストレージに置き、DB にはオブジェクトキーだけを持ちます。
+
+- バケットは `library` の1つです。キーは `src/<sha256>`（原本）、`assets/<sha256>`（`.goodnotes` の添付画像など）、`exports/<job-id>.pdf`（書き出し）です。キーは ASCII の固定形だけを使い、`..` や末尾スラッシュを含めません。
+- アプリは `BlobStore` インターフェース越しに操作します。本番は S3 実装、開発とテストはローカルディレクトリ実装を使います。
+- S3 クライアントは `http://storage` を宛先にし、HTTP トランスポートの DialContext で `/run/storage/s3.sock` に接続します。TCP は使いません。
+- ページ画像などの派生ファイルはオブジェクトストレージに置かず、再生成できるローカルキャッシュ（`app-cache` ボリューム）に書きます。
+- 書き出しは `exports/` に置き、7日を過ぎたものをアプリの定期ジョブで削除します。ストレージのライフサイクル API には頼りません。
+- ストレージのファイルシステムはユーザー xattr に対応している必要があります。XFS か Btrfs、または `ea_inode` を有効にした ext4 を使います。
+- `VGW_FSYNC=true` を設定し、書き込みを fsync してから応答させます。
+- マルチパートのパート情報も xattr に入るため、1パートを 16MB 程度にしてパート数を抑えます。
+- バックアップは xattr を保持する形で取ります。`rsync -aX`、`tar --xattrs`、ファイルシステムのスナップショットのいずれかを使い、復元テストで ETag や Content-Type が残ることを確かめます。
+- ファイルシステムに直接書き込まず、読み書きは S3 経由に統一します。直接変更すると ETag などの xattr が古くなります。
+
 ## 6. 取り込み
 
 1. `app` が監視フォルダを走査し、`.pdf` と `.goodnotes` を拾います。直近数秒に更新されたファイルは書き込み中とみなして次回に回します。
 2. SHA-256 を計算し、取込済みなら既存の書誌を返します。
-3. 原本を `blobs/sha256/<hash>` に保存します。原本は書き換えません。
+3. 原本をオブジェクトストレージの `src/<sha256>` に保存します（S3 PUT）。原本は書き換えません。
 4. ファイル種別ごとに解析し、書誌、ページ、本文、注釈、目次を DB へ入れます。
-5. 表紙とページ画像は要求時に描画して `derived/` にキャッシュします。
+5. 表紙とページ画像は要求時に描画して `app-cache` に保存します。
 
 ### 6.1 PDF
 
@@ -185,6 +210,7 @@ iPad PWA での Apple Pencil のマーキングを快適にすることを目標
 - **PDF（注釈なし）**: PDF 原本はそのまま返します。`.goodnotes` 原本は、ページごとの背景 PDF を順に結合して1冊の PDF を作ります。
 - **PDF（注釈あり）**: 背景の上に注釈をベクターで描きます。ストロークは線、マーカーは透明度付きの線、テキストは埋め込みフォント（Noto Sans JP）で描きます。
 - **しおり**: DB の目次ツリーを PDF の TOC として書き込みます。
+- **置き場所**: 書き出しファイルはオブジェクトストレージの `exports/<job-id>.pdf` に置き、7日を過ぎたら定期ジョブで削除します。
 - **`.goodnotes` 書き出し**: 行いません。
 
 ## 10. アウトライン
@@ -312,48 +338,134 @@ services:
     volumes:
       - ./tailscale_state:/var/lib/tailscale
       - ./serve.json:/config/serve.json:ro
+      - run-edge:/run/library
       - /dev/net/tun:/dev/net/tun
+
+  caddy:
+    image: caddy:2-alpine   # 実装時にタグを固定する
+    network_mode: service:tailscale
+    depends_on: [tailscale]
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+    restart: unless-stopped
 
   app:
     build: ./server
-    network_mode: service:tailscale
-    depends_on: [db, tailscale]
+    network_mode: none
+    depends_on:
+      db:
+        condition: service_healthy
+      storage:
+        condition: service_started
     environment:
       - LIBRARY_TOKEN
       - LIBRARY_AGENT_TOKEN
-      - DATABASE_URL=postgres://library:${POSTGRES_PASSWORD}@db:5432/library
-      - LIBRARY_DATA=/var/lib/library
+      - DATABASE_DSN=host=/var/run/postgresql user=library password=${POSTGRES_PASSWORD} dbname=library sslmode=disable
+      - LISTEN_UDS=/run/library/app.sock
+      - LIBRARY_CACHE=/var/cache/library
+      - S3_SOCKET=/run/storage/s3.sock
+      - S3_REGION=library
+      - S3_BUCKET=library
+      - S3_ACCESS_KEY=${S3_ACCESS_KEY}
+      - S3_SECRET_KEY=${S3_SECRET_KEY}
     volumes:
-      - library-data:/var/lib/library
+      - run-edge:/run/library
+      - pg-socket:/var/run/postgresql
+      - storage-socket:/run/storage
+      - app-cache:/var/cache/library
 
   db:
     image: groonga/pgroonga:latest   # 実装時にバージョンタグを固定する
+    network_mode: none
+    command:
+      - postgres
+      - -c
+      - listen_addresses=
+      - -c
+      - unix_socket_directories=/var/run/postgresql
     environment:
       - POSTGRES_DB=library
       - POSTGRES_USER=library
       - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
     volumes:
       - pg-data:/var/lib/postgresql/data
+      - pg-socket:/var/run/postgresql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U library -d library"]
+      test: ["CMD-SHELL", "pg_isready -U library -d library -h /var/run/postgresql"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  storage:
+    image: ghcr.io/versity/versitygw:v1.12.0
+    network_mode: none
+    environment:
+      ROOT_ACCESS_KEY: ${S3_ACCESS_KEY}
+      ROOT_SECRET_KEY: ${S3_SECRET_KEY}
+      VGW_REGION: library
+      VGW_PORT: /run/storage/s3.sock
+      VGW_BACKEND: posix
+      VGW_BACKEND_ARG: /data
+      VGW_FSYNC: "true"
+    volumes:
+      - storage-data:/data
+      - storage-socket:/run/storage
+    restart: unless-stopped
+
+volumes:
+  pg-data:
+  storage-data:
+  app-cache:
+  run-edge:
+  pg-socket:
+  storage-socket:
 ```
 
-- `serve.json` は tailscale serve で 443 を `127.0.0.1:8080` へ向けます。
-- DB のポートはホストにも tailnet にも公開しません。
-- バックアップは `pg_dump` と `blobs/` の同期で取ります。`derived/` と `exports/` は再生成できます。
+`serve.json` は 443 を UDS のアプリへ転送します。
+
+```json
+{
+  "TCP": { "443": { "HTTPS": true } },
+  "Web": {
+    "${TS_CERT_DOMAIN}:443": {
+      "Handlers": { "/": { "Proxy": "unix:/run/library/app.sock" } }
+    }
+  }
+}
+```
+
+Caddy は tailscale のネットワーク名前空間で 80 番だけを待ち受け、HTTPS へリダイレクトします。
+
+```
+{
+  auto_https off
+}
+:80 {
+  redir https://{host}{uri} permanent
+}
+```
+
+- `caddy` だけが `network_mode: service:tailscale` です。`app`、`db`、`storage` は `network_mode: none` で、共有ボリューム上の UDS だけで通信します。
+- 外部ネットワークを持つのは `tailscale` だけで、`tailscale` がインターネットと tailnet に接続します。Caddy はその名前空間で 80 番を待つだけで、外向き通信はしません。
+- UDS の置き場は共有ボリュームです。ソケットとディレクトリの所有グループを `group_add` などで揃え、起動時は残ったソケットファイルを消してから bind します。
+- DB とストレージのポートはどこにも公開しません。
+- ストレージのボリュームは xattr を保持できるファイルシステム上に置きます。コンテナは非 root で動かし、ボリュームの所有者をその UID に合わせます。
+- バックアップは `pg_dump` とストレージボリュームの xattr 付きコピーで取ります。`app-cache` は再生成できるので対象外です。
 
 ## 15. セキュリティ
 
-- ホストのポートを公開せず、tailscale コンテナ経由でのみ到達させます。
+- 外部ネットワークを持つのは `tailscale` と、その名前空間を共有する Caddy だけです。`app`、`db`、`storage` は `network_mode: none` で、共有ボリューム上の UDS でのみ通信します。ホストのポートは公開しません。
+- UDS のディレクトリとソケットは共有グループに絞り、ほかのユーザーから開けないようにします。Caddy は tailscale の名前空間で 80 番だけを待ち受けます。
 - トークンは環境変数から読み、ログとエラー本文に出しません。
 - 人間用とエージェント用のトークンを分け、エージェントからの編集・削除は承認依頼を経由させます。承認を通す経路は人間用トークンの画面だけです。
 - 承認と実行の履歴は `audit_log` に残します。
+- オブジェクトストレージも公開せず、root のアクセスキーは `app` にだけ渡します。読み書きは S3 経由に統一し、ファイルシステムを外から直接書き換えません。
 - アップロードと ZIP 展開にはサイズ上限を設け、`../` を含むエントリを拒否します。
 - `.goodnotes` のページ解析で例外が出たページはスキップし、取り込み全体は止めません。
 
 ## 16. ライセンス
 
-UniPDF が AGPL-3.0 なので、リポジトリは AGPL-3.0 で公開します。Web/PWA と Flutter のコードも同じリポジトリに置き、同じライセンスとします。
+UniPDF が AGPL-3.0 なので、リポジトリは AGPL-3.0 で公開します。Web/PWA と Flutter のコードも同じリポジトリに置き、同じライセンスとします。VersityGW（Apache-2.0）と PGroonga は独立したコンテナで動く別プログラムです。
 
 ## 17. 検証項目
 
@@ -365,11 +477,18 @@ UniPDF が AGPL-3.0 なので、リポジトリは AGPL-3.0 で公開します�
 - MCP のツール名、レスポンス項目、`viewer_url` が既存 goodnotes-mcp と互換か。
 - 数百ページの `.goodnotes` の取り込み時間とメモリ使用量を確認する。
 - iPad Safari と Apple Pencil で、手を置いた状態での誤描画、長いストロークのフレーム落ち、体感の遅延を測る。どこまで快適にできるかは実機の結果を見て詰める。
+- ストレージのファイルシステムで xattr が使え、VersityGW の起動時検査を通るか。ext4 なら `ea_inode`、あるいは XFS か Btrfs を使う。
+- `VGW_FSYNC=true` で書き込みが永続化されてから応答するか。
+- 数百 MB の PDF をマルチパートで置き、パート情報の xattr が上限に収まるか。
+- `rsync -aX` などでストレージを別ボリュームに複製し、ETag や Content-Type が保たれるか。`pg_dump` と合わせた復元手順を確かめる。
+- tailscale serve が 443 を `unix:/run/library/app.sock` へ転送し、Caddy が 80 から 443 へリダイレクトするか。
+- `app`、`db`、`storage` が `network_mode: none` のまま UDS で DB と S3 に接続できるか。コンテナ再起動後に残ったソケットを掃除して bind できるか。
+- UDS のディレクトリとソケットのパーミッションが共有グループで揃い、別 UID のコンテナから接続できるか。
 - `groonga/pgroonga` のバージョンタグを固定できるか。
 
 ## 18. マイルストーン
 
-1. **M1**: Go サーバーの骨格、PostgreSQL スキーマ、`.goodnotes` / PDF 取込、PGroonga 検索 API、PWA 閲覧
+1. **M1**: Go サーバーの骨格、PostgreSQL スキーマ、オブジェクトストレージ接続、UDS 配線と Tailscale/Caddy、`.goodnotes` / PDF 取込、PGroonga 検索 API、PWA 閲覧
 2. **M2**: 注釈モデルと操作ログ同期、ペン・マーカー・テキスト・消しゴム、PDF 書き出し（注釈あり・なし）、目次
 3. **M3**: MCP ツール公開。読み取りツールと、承認付きの蔵書管理ツール、Web UI の承認画面
 4. **M4**: Flutter（Android / Linux）とオフライン同期
