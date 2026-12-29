@@ -12,6 +12,7 @@ import (
 
 	"github.com/nananek/nekono-library/server/internal/model"
 	"github.com/nananek/nekono-library/server/internal/search"
+	"github.com/nananek/nekono-library/server/internal/textsanitize"
 )
 
 func getOrCreateFolderPathTx(ctx context.Context, tx pgx.Tx, folderPath string) (*string, error) {
@@ -19,7 +20,7 @@ func getOrCreateFolderPathTx(ctx context.Context, tx pgx.Tx, folderPath string) 
 	var parent *string
 	var last *string
 	for _, raw := range parts {
-		name := strings.TrimSpace(raw)
+		name := strings.TrimSpace(textsanitize.String(raw))
 		if name == "" {
 			continue
 		}

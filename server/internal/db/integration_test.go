@@ -379,3 +379,145 @@ func replaceDBName(dsn, dbName string) string {
 	}
 	return strings.Join(out, " ")
 }
+
+func TestIntegrationPersistNUlIsSanitized(t *testing.T) {
+	dsn := os.Getenv("LIBRARY_TEST_DATABASE_DSN")
+	if dsn == "" {
+		t.Skip("LIBRARY_TEST_DATABASE_DSN is not set")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	store, err := db.Open(ctx, dsn)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer store.Close()
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	lockConn, err := store.Pool().Acquire(ctx)
+	if err != nil {
+		t.Fatalf("acquire lock conn: %v", err)
+	}
+	defer lockConn.Release()
+	if _, err := lockConn.Exec(ctx, `SELECT pg_advisory_lock(4242424242)`); err != nil {
+		t.Fatalf("advisory lock: %v", err)
+	}
+	defer lockConn.Exec(context.Background(), `SELECT pg_advisory_unlock(4242424242)`)
+	if _, err := store.Pool().Exec(ctx, `TRUNCATE books, folders, tags, book_tags, pages, page_text_revisions,
+		elements, ops, outlines, jobs, uploads, users, passkeys, auth_challenges, sessions,
+		agent_tokens, approvals, audit_log, devices RESTART IDENTITY CASCADE`); err != nil {
+		t.Fatalf("truncate: %v", err)
+	}
+
+	parsed := &importer.ParsedBook{
+		Title:      "元\x00題",
+		Author:     "著\x00者",
+		Lang:       "ja\x00",
+		SourceKind: "pdf",
+		Folder:     "演\x00習/民事",
+		Tags:       []string{"タ\x00グ"},
+		Meta: map[string]any{
+			"k\x00ey": "m\x00eta",
+			"nested":  map[string]any{"list": []any{"x\x00y"}},
+		},
+		Pages: []importer.ParsedPage{
+			{
+				Idx: 0, WidthPt: 100, HeightPt: 200,
+				BgRef: map[string]any{"kind": "pdf", "object_key": "assets/\x00sha", "page": 0},
+				Text:  "A\x00BC",
+				Words: []model.Word{{Off: 2, Len: 2, X: 1, Y: 2, W: 3, H: 4}},
+			},
+			{
+				Idx: 1, WidthPt: 100, HeightPt: 200,
+				BgRef: map[string]any{"kind": "pdf", "object_key": "assets/sha", "page": 1},
+				Text:  "X\xffY",
+			},
+		},
+		Outline: []importer.OutlineInput{{
+			Title: "章\x00名", PageIdx: 0,
+			Children: []importer.OutlineInput{{Title: "節\x00名", PageIdx: 1}},
+		}},
+		Elements: []importer.ParsedElement{{
+			PageIdx: 0, ElemID: "11111111-1111-4111-8111-111111111111", Kind: "text",
+			Data:       map[string]any{"id": "11111111-1111-4111-8111-111111111111", "type": "text", "text": "注\x00釈"},
+			LWWCounter: 1, LWWHash: "1",
+		}},
+	}
+	bookID, dup, err := store.PersistImportedBook(ctx, db.ImportBookInput{
+		FolderPath: "指\x00定/棚", Tags: []string{"入\x00力"}, Filename: "f\x00ile.pdf",
+	}, parsed, "sha-nul")
+	if err != nil || dup || bookID == "" {
+		t.Fatalf("persist: id=%q dup=%v err=%v", bookID, dup, err)
+	}
+	book, err := store.GetBook(ctx, bookID)
+	if err != nil {
+		t.Fatalf("get book: %v", err)
+	}
+	if book.Title != "元 題" || book.Author != "著 者" || book.Lang != "ja " {
+		t.Fatalf("book metadata=%+v", book)
+	}
+	if len(book.Tags) != 2 || book.Tags[0] != "タ グ" || book.Tags[1] != "入 力" {
+		t.Fatalf("tags=%q", book.Tags)
+	}
+	meta := book.Meta.(map[string]any)
+	if meta["k ey"] != "m eta" {
+		t.Fatalf("meta=%+v", meta)
+	}
+	nested := meta["nested"].(map[string]any)["list"].([]any)
+	if nested[0] != "x y" {
+		t.Fatalf("nested meta=%+v", meta)
+	}
+	page, err := store.GetPage(ctx, bookID, 0)
+	if err != nil {
+		t.Fatalf("get page: %v", err)
+	}
+	if page.Text != "A BC" || page.SearchText != "abc" {
+		t.Fatalf("page text=%q search=%q", page.Text, page.SearchText)
+	}
+	if len(page.Words) != 1 || page.Words[0].Off != 2 || page.Words[0].Len != 2 {
+		t.Fatalf("words=%+v", page.Words)
+	}
+	if got := string([]rune(page.Text)[page.Words[0].Off : page.Words[0].Off+page.Words[0].Len]); got != "BC" {
+		t.Fatalf("word slice=%q", got)
+	}
+	page1, err := store.GetPage(ctx, bookID, 1)
+	if err != nil {
+		t.Fatalf("get page1: %v", err)
+	}
+	if page1.Text != "X\uFFFDY" {
+		t.Fatalf("page1 text=%q", page1.Text)
+	}
+	var revText, revSearch string
+	if err := store.Pool().QueryRow(ctx, `SELECT text, search_text FROM page_text_revisions
+		WHERE book_id=$1::uuid AND page_idx=0 AND revision=1`, bookID).Scan(&revText, &revSearch); err != nil {
+		t.Fatalf("get revision: %v", err)
+	}
+	if revText != "A BC" || revSearch != "abc" {
+		t.Fatalf("revision text=%q search=%q", revText, revSearch)
+	}
+	outline, err := store.ListOutlines(ctx, bookID)
+	if err != nil || len(outline) != 1 || outline[0].Title != "章 名" || len(outline[0].Children) != 1 || outline[0].Children[0].Title != "節 名" {
+		t.Fatalf("outline=%+v err=%v", outline, err)
+	}
+	elems, err := store.ListElements(ctx, bookID, 0)
+	if err != nil || len(elems) != 1 || !strings.Contains(string(elems[0]), `"注 釈"`) || strings.Contains(string(elems[0]), `\u0000`) {
+		t.Fatalf("elements=%s err=%v", elems, err)
+	}
+	folders, err := store.ListFolders(ctx)
+	if err != nil {
+		t.Fatalf("list folders: %v", err)
+	}
+	found := false
+	for _, f := range folders {
+		if strings.ContainsRune(f.Name, 0) {
+			t.Fatalf("folder name still contains NUL: %q", f.Name)
+		}
+		if f.Name == "棚" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("folders=%+v", folders)
+	}
+}
