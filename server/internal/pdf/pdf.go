@@ -130,17 +130,24 @@ func decodePDFString(s string) string {
 			return decodeUTF16(b[2:], binary.LittleEndian)
 		}
 	}
-	if utf8.ValidString(s) {
+	if utf8.ValidString(s) && !hasDisallowedControl(s) {
 		return s
 	}
-	fallback := strings.ToValidUTF8(s, "\uFFFD")
-	if len(b)%2 == 0 {
-		be := decodeUTF16(b, binary.BigEndian)
-		if badTextRunes(be) < badTextRunes(fallback) {
-			return be
+	candidates := []string{strings.ToValidUTF8(s, "\uFFFD")}
+	if len(b) > 0 && len(b)%2 == 0 {
+		candidates = append(candidates,
+			decodeUTF16(b, binary.BigEndian),
+			decodeUTF16(b, binary.LittleEndian),
+		)
+	}
+	best := candidates[0]
+	bestScore := textScore(best)
+	for _, candidate := range candidates[1:] {
+		if score := textScore(candidate); score > bestScore {
+			best, bestScore = candidate, score
 		}
 	}
-	return fallback
+	return best
 }
 
 func decodeUTF16(b []byte, order binary.ByteOrder) string {
@@ -151,14 +158,47 @@ func decodeUTF16(b []byte, order binary.ByteOrder) string {
 	return string(utf16.Decode(u))
 }
 
-func badTextRunes(s string) int {
-	n := 0
+func hasDisallowedControl(s string) bool {
 	for _, r := range s {
-		if r == utf8.RuneError || (unicode.IsControl(r) && r != '\t' && r != '\n' && r != '\r') {
-			n++
+		if isDisallowedControl(r) {
+			return true
 		}
 	}
-	return n
+	return false
+}
+
+func isDisallowedControl(r rune) bool {
+	if r == '\t' || r == '\n' || r == '\r' {
+		return false
+	}
+	return (r >= 0x00 && r <= 0x1F) || (r >= 0x7F && r <= 0x9F)
+}
+
+func isJapaneseTextRune(r rune) bool {
+	return (r >= 0x3000 && r <= 0x30FF) ||
+		(r >= 0x4E00 && r <= 0x9FFF) ||
+		(r >= 0xF900 && r <= 0xFAFF) ||
+		(r >= 0xFF00 && r <= 0xFFEF)
+}
+
+func textScore(s string) int {
+	score := 0
+	for _, r := range s {
+		switch {
+		case r == utf8.RuneError:
+			score -= 1000
+		case r == '\t' || r == '\n' || r == '\r':
+		case isDisallowedControl(r):
+			score -= 2
+		case !unicode.IsPrint(r):
+			score -= 1000
+		case isJapaneseTextRune(r):
+			score += 5
+		case r >= 0x20 && r <= 0x7E:
+			score += 2
+		}
+	}
+	return score
 }
 
 func convertBookmarks(bms []pdfcpu.Bookmark, pageCount int) []Outline {

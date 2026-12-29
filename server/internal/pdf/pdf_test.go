@@ -121,7 +121,13 @@ func TestDecodePDFString(t *testing.T) {
 		want string
 	}{
 		{"raw utf-16be cjk", rawJP, "司法試験"},
+		{"raw utf-16be full stop", string([]byte{0x30, 0x02}), "。"},
+		{"raw utf-16be one", string([]byte{0x4E, 0x00}), "一"},
+		{"raw utf-16be ascii with nul", string([]byte{0x00, 'A', 0x00, 'B'}), "AB"},
+		{"raw utf-16le full stop no bom", string([]byte{0x02, 0x30}), "。"},
 		{"ascii", "Hello World", "Hello World"},
+		{"ascii even length", "AB", "AB"},
+		{"ascii with control", "A\x02BC", "A\x02BC"},
 		{"utf-8 japanese", "司法試験", "司法試験"},
 		{"utf-16be bom", utf16BEJP, "司法試験"},
 		{"utf-16le bom", utf16LEJP, "司法試験"},
@@ -217,6 +223,11 @@ func TestParseRashomonFixture(t *testing.T) {
 		if strings.ContainsRune(p.Text, utf8.RuneError) {
 			t.Fatalf("page %d text contains U+FFFD: %q", p.Index, p.Text)
 		}
+		for _, r := range p.Text {
+			if (r <= 0x1F && r != '\t' && r != '\n' && r != '\r') || (r >= 0x7F && r <= 0x9F) {
+				t.Fatalf("page %d contains forbidden control U+%04X: %q", p.Index, r, p.Text)
+			}
+		}
 		runes := []rune(p.Text)
 		if len(p.Words) == 0 {
 			t.Fatalf("page %d has no words", p.Index)
@@ -230,9 +241,16 @@ func TestParseRashomonFixture(t *testing.T) {
 		all.WriteByte('\n')
 	}
 	text := all.String()
-	for _, want := range []string{"羅生門", "下人", "雨やみを待っていた"} {
-		if !strings.Contains(text, want) {
-			t.Fatalf("extracted text missing %q: %q", want, text)
+	normalized := strings.NewReplacer("\r", "", "\n", "").Replace(text)
+	for _, want := range []string{
+		"羅生門",
+		"芥川龍之介",
+		"ある日の暮方の事である。一人の下人が、羅生門の下で雨やみを待っていた。",
+		"広い門の下には、この男のほかに誰もいない。",
+		"しかし、この男は、その災を蒙った一人であった。",
+	} {
+		if !strings.Contains(normalized, want) {
+			t.Fatalf("extracted text missing %q: %q", want, normalized)
 		}
 	}
 }
