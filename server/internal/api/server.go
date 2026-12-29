@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -52,6 +53,7 @@ type Store interface {
 	InsertUpload(ctx context.Context, u model.Upload) error
 	GetUpload(ctx context.Context, id string) (model.Upload, error)
 	SetUploadPart(ctx context.Context, id string, part int, info model.UploadPartInfo) (int64, error)
+	SetUploadMultipartID(ctx context.Context, id, multipartID string) error
 	CompleteUpload(ctx context.Context, id string, metadata map[string]any, jobID string) error
 	DeleteUpload(ctx context.Context, id string) error
 	CreateJob(ctx context.Context, kind string, args any) (string, error)
@@ -157,8 +159,12 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/exports/{id}/file", s.authed(s.handleExportFile))
 	s.mux.HandleFunc("GET /api/v1/events", s.authed(s.handleEvents))
 
+	s.mux.HandleFunc("/api/v1/", func(w http.ResponseWriter, r *http.Request) {
+		writeError(w, http.StatusNotFound, "not_found", "unknown API endpoint")
+	})
+
 	// Static PWA
-	s.mux.HandleFunc("GET /", s.handleStatic)
+	s.mux.HandleFunc("/", s.handleStatic)
 }
 
 func (s *Server) authed(fn func(http.ResponseWriter, *http.Request, model.Session)) http.HandlerFunc {
@@ -814,10 +820,6 @@ func (s *Server) handlePutUpload(w http.ResponseWriter, r *http.Request, _ model
 	if u.ChunkSize <= 0 {
 		u.ChunkSize = uploadChunkSize
 	}
-	if offset%u.ChunkSize != 0 {
-		writeError(w, http.StatusBadRequest, "invalid_offset", "offset must align to chunk_size")
-		return
-	}
 	data, err := io.ReadAll(io.LimitReader(r.Body, u.ChunkSize+1))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "read_error", err.Error())
@@ -835,22 +837,64 @@ func (s *Server) handlePutUpload(w http.ResponseWriter, r *http.Request, _ model
 		writeError(w, http.StatusBadRequest, "out_of_range", "chunk exceeds declared file size")
 		return
 	}
-	if int64(len(data)) < u.ChunkSize && offset+int64(len(data)) < u.Size {
-		writeError(w, http.StatusBadRequest, "invalid_chunk_size", "non-final chunk must equal chunk_size")
-		return
+	aligned := offset%u.ChunkSize == 0 && (int64(len(data)) == u.ChunkSize || offset+int64(len(data)) == u.Size)
+	if u.MultipartID != "local" && !aligned {
+		// Small or arbitrary-offset chunks are staged locally and uploaded as one
+		// object on complete. S3 multipart cannot hold tiny non-final parts.
+		if len(u.Parts) > 0 {
+			writeError(w, http.StatusBadRequest, "invalid_offset", "offset must align to chunk_size after multipart parts exist")
+			return
+		}
+		if u.MultipartID != "" {
+			_ = s.blobs.AbortMultipartUpload(r.Context(), u.ObjectKey, u.MultipartID)
+		}
+		if err := s.store.SetUploadMultipartID(r.Context(), id, "local"); err != nil {
+			writeError(w, http.StatusInternalServerError, "internal", err.Error())
+			return
+		}
+		u.MultipartID = "local"
 	}
-	if u.MultipartID == "" {
-		writeError(w, http.StatusConflict, "upload_broken", "multipart upload is missing")
-		return
+	var received int64
+	if u.MultipartID == "local" {
+		dir := filepath.Join(s.cfg.CacheDir, "uploads")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			writeError(w, http.StatusInternalServerError, "internal", err.Error())
+			return
+		}
+		stagePath := filepath.Join(dir, u.ID)
+		f, err := os.OpenFile(stagePath, os.O_CREATE|os.O_WRONLY, 0o600)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "internal", err.Error())
+			return
+		}
+		if _, err := f.WriteAt(data, offset); err != nil {
+			f.Close()
+			writeError(w, http.StatusInternalServerError, "internal", err.Error())
+			return
+		}
+		if err := f.Close(); err != nil {
+			writeError(w, http.StatusInternalServerError, "internal", err.Error())
+			return
+		}
+		received, err = s.store.SetUploadPart(r.Context(), id, int(offset), model.UploadPartInfo{
+			ETag: "local", Size: int64(len(data)), Offset: offset,
+		})
+	} else {
+		if u.MultipartID == "" {
+			writeError(w, http.StatusConflict, "upload_broken", "multipart upload is missing")
+			return
+		}
+		part := int(offset/u.ChunkSize) + 1
+		etag, err := s.blobs.UploadPart(r.Context(), u.ObjectKey, u.MultipartID, int32(part), bytes.NewReader(data), int64(len(data)))
+		if err != nil {
+			log.Printf("upload part: %v", err)
+			writeError(w, http.StatusInternalServerError, "storage_error", "failed to store chunk")
+			return
+		}
+		received, err = s.store.SetUploadPart(r.Context(), id, part, model.UploadPartInfo{
+			ETag: etag, Size: int64(len(data)), Offset: offset,
+		})
 	}
-	part := int(offset/u.ChunkSize) + 1
-	etag, err := s.blobs.UploadPart(r.Context(), u.ObjectKey, u.MultipartID, int32(part), bytes.NewReader(data), int64(len(data)))
-	if err != nil {
-		log.Printf("upload part: %v", err)
-		writeError(w, http.StatusInternalServerError, "storage_error", "failed to store chunk")
-		return
-	}
-	received, err := s.store.SetUploadPart(r.Context(), id, part, model.UploadPartInfo{ETag: etag, Size: int64(len(data))})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal", err.Error())
 		return
@@ -913,37 +957,80 @@ func (s *Server) handleCompleteUpload(w http.ResponseWriter, r *http.Request, _ 
 			return
 		}
 	}
-	chunk := u.ChunkSize
-	if chunk <= 0 {
-		chunk = uploadChunkSize
-	}
-	required := int((u.Size + chunk - 1) / chunk)
-	if required < 1 {
-		required = 1
-	}
-	parts := make([]storage.CompletedPart, 0, required)
-	var total int64
-	for i := 1; i <= required; i++ {
-		info, ok := u.Parts[strconv.Itoa(i)]
-		if !ok {
-			writeError(w, http.StatusConflict, "incomplete_upload", fmt.Sprintf("part %d is missing", i))
+	if u.MultipartID == "local" {
+		stagePath := filepath.Join(s.cfg.CacheDir, "uploads", u.ID)
+		type span struct{ off, size int64 }
+		spans := make([]span, 0, len(u.Parts))
+		for _, p := range u.Parts {
+			if p.Size > 0 {
+				spans = append(spans, span{p.Offset, p.Size})
+			}
+		}
+		sort.Slice(spans, func(i, j int) bool { return spans[i].off < spans[j].off })
+		var cur int64
+		for _, sp := range spans {
+			if sp.off != cur {
+				writeError(w, http.StatusConflict, "incomplete_upload", "uploaded byte ranges are not contiguous")
+				return
+			}
+			cur += sp.size
+		}
+		if cur != u.Size {
+			writeError(w, http.StatusConflict, "incomplete_upload", "received size does not match declared size")
 			return
 		}
-		if i < required && info.Size != chunk {
-			writeError(w, http.StatusConflict, "incomplete_upload", fmt.Sprintf("part %d has wrong size", i))
+		f, err := os.Open(stagePath)
+		if err != nil {
+			writeError(w, http.StatusConflict, "incomplete_upload", "staged upload is missing")
 			return
 		}
-		total += info.Size
-		parts = append(parts, storage.CompletedPart{PartNumber: int32(i), ETag: info.ETag})
-	}
-	if total != u.Size {
-		writeError(w, http.StatusConflict, "incomplete_upload", "received size does not match declared size")
-		return
-	}
-	if err := s.blobs.CompleteMultipartUpload(r.Context(), u.ObjectKey, u.MultipartID, parts); err != nil {
-		log.Printf("complete multipart upload: %v", err)
-		writeError(w, http.StatusInternalServerError, "storage_error", "failed to complete upload")
-		return
+		st, err := f.Stat()
+		if err != nil || st.Size() != u.Size {
+			f.Close()
+			writeError(w, http.StatusConflict, "incomplete_upload", "staged upload size mismatch")
+			return
+		}
+		err = s.blobs.Put(r.Context(), u.ObjectKey, f, u.Size, "application/octet-stream")
+		f.Close()
+		if err != nil {
+			log.Printf("put staged upload: %v", err)
+			writeError(w, http.StatusInternalServerError, "storage_error", "failed to store upload")
+			return
+		}
+		_ = os.Remove(stagePath)
+	} else {
+		chunk := u.ChunkSize
+		if chunk <= 0 {
+			chunk = uploadChunkSize
+		}
+		required := int((u.Size + chunk - 1) / chunk)
+		if required < 1 {
+			required = 1
+		}
+		parts := make([]storage.CompletedPart, 0, required)
+		var total int64
+		for i := 1; i <= required; i++ {
+			info, ok := u.Parts[strconv.Itoa(i)]
+			if !ok {
+				writeError(w, http.StatusConflict, "incomplete_upload", fmt.Sprintf("part %d is missing", i))
+				return
+			}
+			if i < required && info.Size != chunk {
+				writeError(w, http.StatusConflict, "incomplete_upload", fmt.Sprintf("part %d has wrong size", i))
+				return
+			}
+			total += info.Size
+			parts = append(parts, storage.CompletedPart{PartNumber: int32(i), ETag: info.ETag})
+		}
+		if total != u.Size {
+			writeError(w, http.StatusConflict, "incomplete_upload", "received size does not match declared size")
+			return
+		}
+		if err := s.blobs.CompleteMultipartUpload(r.Context(), u.ObjectKey, u.MultipartID, parts); err != nil {
+			log.Printf("complete multipart upload: %v", err)
+			writeError(w, http.StatusInternalServerError, "storage_error", "failed to complete upload")
+			return
+		}
 	}
 	jobID, err := s.store.CreateJob(r.Context(), "import_upload", map[string]any{"upload_id": id})
 	if err != nil {
@@ -968,8 +1055,11 @@ func (s *Server) handleDeleteUpload(w http.ResponseWriter, r *http.Request, _ mo
 		writeError(w, http.StatusInternalServerError, "internal", err.Error())
 		return
 	}
-	if u.MultipartID != "" {
+	if u.MultipartID != "" && u.MultipartID != "local" {
 		_ = s.blobs.AbortMultipartUpload(r.Context(), u.ObjectKey, u.MultipartID)
+	}
+	if u.MultipartID == "local" {
+		_ = os.Remove(filepath.Join(s.cfg.CacheDir, "uploads", u.ID))
 	}
 	_ = s.blobs.Delete(r.Context(), u.ObjectKey)
 	if err := s.store.DeleteUpload(r.Context(), id); err != nil {

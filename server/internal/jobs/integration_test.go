@@ -1,12 +1,18 @@
 package jobs_test
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"image"
+	"image/color"
+	"image/png"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -186,6 +192,98 @@ func TestIntegrationWorkerImportExport(t *testing.T) {
 	if !bytes.HasPrefix(out.Bytes(), []byte("%PDF-")) {
 		t.Fatalf("export is not PDF: %q", out.Bytes()[:min(10, out.Len())])
 	}
+
+	// Scan book ZIP import and image-based PDF export.
+	var imgBuf bytes.Buffer
+	img := image.NewRGBA(image.Rect(0, 0, 40, 60))
+	for y := 0; y < 60; y++ {
+		for x := 0; x < 40; x++ {
+			img.Set(x, y, color.RGBA{uint8(x * 3), uint8(y * 2), 180, 255})
+		}
+	}
+	if err := png.Encode(&imgBuf, img); err != nil {
+		t.Fatal(err)
+	}
+	metaBytes, _ := json.Marshal(map[string]any{
+		"format": "nekono-library-scan/1", "title": "スキャン本", "author": "スキャナ",
+		"pages":   []any{map[string]any{"file": "pages/0001.png", "text": "Scan OCR Text"}},
+		"outline": []any{map[string]any{"title": "第1ページ", "page": 1}},
+	})
+	zipPath := filepath.Join(t.TempDir(), "scan.zip")
+	zf, err := os.Create(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(zf)
+	for name, data := range map[string][]byte{
+		"meta.json": metaBytes, "pages/0001.png": imgBuf.Bytes(),
+	} {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write(data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	zf.Close()
+	zipData, err := os.ReadFile(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scanUpload, scanJob := enqueueUpload("scan.zip", zipData, map[string]any{"tags": []any{"scan"}})
+	// Clear SHA check from helper so the ZIP is hashed by the worker itself.
+	scanU, err := store.GetUpload(ctx, scanUpload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scanU.SHA256 = ""
+	_, _ = store.Pool().Exec(ctx, `UPDATE uploads SET sha256='' WHERE id=$1::uuid`, scanUpload)
+	if ok, err := worker.RunOnce(ctx); err != nil || !ok {
+		t.Fatalf("RunOnce scan: %v %v", ok, err)
+	}
+	sj, err := store.GetJob(ctx, scanJob)
+	if err != nil || sj.State != "done" {
+		t.Fatalf("scan job=%+v err=%v", sj, err)
+	}
+	scanBookID := sj.Result.(map[string]any)["book_id"].(string)
+	scanBook, err := store.GetBook(ctx, scanBookID)
+	if err != nil || scanBook.SourceKind != "images" || scanBook.Title != "スキャン本" || scanBook.PageCount != 1 {
+		t.Fatalf("scan book=%+v err=%v", scanBook, err)
+	}
+	scanPage, err := store.GetPage(ctx, scanBookID, 0)
+	if err != nil || !bytes.Contains(scanPage.BgRef, []byte(`"kind"`)) || !bytes.Contains(scanPage.BgRef, []byte(`"image"`)) {
+		t.Fatalf("scan page bg=%s err=%v", scanPage.BgRef, err)
+	}
+	hits, err = search.NewPG(store.Pool()).Search(ctx, search.Query{Query: "scanocrtext", Limit: 10})
+	if err != nil || len(hits) != 1 || hits[0].BookID != scanBookID {
+		t.Fatalf("scan search hits=%+v err=%v", hits, err)
+	}
+	scanExport, err := store.CreateJob(ctx, "export_pdf", map[string]any{"book_id": scanBookID, "annotations": false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := worker.RunOnce(ctx); err != nil || !ok {
+		t.Fatalf("RunOnce scan export: %v %v", ok, err)
+	}
+	sej, err := store.GetJob(ctx, scanExport)
+	if err != nil || sej.State != "done" {
+		t.Fatalf("scan export job=%+v err=%v", sej, err)
+	}
+	rc2, err := blobs.Get(ctx, storage.ExportKey(scanExport))
+	if err != nil {
+		t.Fatalf("scan export missing: %v", err)
+	}
+	out2 := make([]byte, 5)
+	_, _ = rc2.Read(out2)
+	rc2.Close()
+	if string(out2) != "%PDF-" {
+		t.Fatalf("scan export not PDF: %q", out2)
+	}
+	_ = scanU
 
 	// Expired upload cleanup.
 	expID := uuid.NewString()

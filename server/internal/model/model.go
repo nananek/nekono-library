@@ -106,8 +106,9 @@ type Upload struct {
 }
 
 type UploadPartInfo struct {
-	ETag string `json:"etag"`
-	Size int64  `json:"size"`
+	ETag   string `json:"etag"`
+	Size   int64  `json:"size"`
+	Offset int64  `json:"offset"`
 }
 
 type Passkey struct {

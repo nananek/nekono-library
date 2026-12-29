@@ -61,6 +61,11 @@ func (s *Store) GetUpload(ctx context.Context, id string) (model.Upload, error) 
 	return u, err
 }
 
+func (s *Store) SetUploadMultipartID(ctx context.Context, id, multipartID string) error {
+	_, err := s.pool.Exec(ctx, `UPDATE uploads SET multipart_id=$2 WHERE id=$1::uuid`, id, multipartID)
+	return err
+}
+
 func (s *Store) UpdateUploadProgress(ctx context.Context, id string, received int64, multipartID string) error {
 	_, err := s.pool.Exec(ctx, `UPDATE uploads SET received=$2,
 		multipart_id=CASE WHEN $3 <> '' THEN $3 ELSE multipart_id END WHERE id=$1::uuid`, id, received, multipartID)

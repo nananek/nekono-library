@@ -290,6 +290,17 @@ func (f *fakeStore) SetUploadPart(_ context.Context, id string, part int, info m
 	f.uploads[id] = u
 	return total, nil
 }
+func (f *fakeStore) SetUploadMultipartID(_ context.Context, id, multipartID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	u, ok := f.uploads[id]
+	if !ok {
+		return db.ErrNotFound
+	}
+	u.MultipartID = multipartID
+	f.uploads[id] = u
+	return nil
+}
 func (f *fakeStore) CompleteUpload(_ context.Context, id string, metadata map[string]any, jobID string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -712,6 +723,47 @@ func TestUploadFlow(t *testing.T) {
 	e.store.mu.Unlock()
 	if exists {
 		t.Fatal("upload row not deleted")
+	}
+}
+
+func TestUploadArbitraryOffsetsStaged(t *testing.T) {
+	e := newTestEnv(t)
+	cookie := e.login(t)
+	rr := e.request(t, "POST", "/api/v1/uploads", map[string]any{"filename": "split.pdf", "size": 10}, cookie)
+	if rr.Code != 201 {
+		t.Fatalf("create status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	uploadID := decodeBody(t, rr)["upload_id"].(string)
+	// Out-of-order and unaligned small chunks are accepted via local staging.
+	rr = e.request(t, "PUT", "/api/v1/uploads/"+uploadID+"?offset=5", []byte("world"), cookie)
+	if rr.Code != 200 {
+		t.Fatalf("put 5 status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	rr = e.request(t, "PUT", "/api/v1/uploads/"+uploadID+"?offset=0", []byte("hello"), cookie)
+	if rr.Code != 200 {
+		t.Fatalf("put 0 status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	rr = e.request(t, "POST", "/api/v1/uploads/"+uploadID+"/complete", map[string]any{"title": "Split"}, cookie)
+	if rr.Code != 202 {
+		t.Fatalf("complete status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	rc, err := e.blobs.Get(context.Background(), "uploads/"+uploadID)
+	if err != nil {
+		t.Fatalf("object missing: %v", err)
+	}
+	got, _ := io.ReadAll(rc)
+	rc.Close()
+	if string(got) != "helloworld" {
+		t.Fatalf("got %q", got)
+	}
+	// Missing range rejected.
+	rr = e.request(t, "POST", "/api/v1/uploads", map[string]any{"filename": "gap.pdf", "size": 10}, cookie)
+	gapID := decodeBody(t, rr)["upload_id"].(string)
+	_ = e.request(t, "PUT", "/api/v1/uploads/"+gapID+"?offset=0", []byte("abc"), cookie)
+	_ = e.request(t, "PUT", "/api/v1/uploads/"+gapID+"?offset=6", []byte("defg"), cookie)
+	rr = e.request(t, "POST", "/api/v1/uploads/"+gapID+"/complete", map[string]any{}, cookie)
+	if rr.Code != 409 {
+		t.Fatalf("gap complete status=%d body=%s", rr.Code, rr.Body.String())
 	}
 }
 

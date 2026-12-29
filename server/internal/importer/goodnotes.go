@@ -533,6 +533,9 @@ func safeZipEntries(files []*zip.File) (map[string]*zip.File, error) {
 		if f.FileInfo().IsDir() || strings.HasSuffix(name, "/") {
 			continue
 		}
+		if _, dup := entries[name]; dup {
+			return nil, fmt.Errorf("%w: duplicate entry %q", ErrInvalidArchive, name)
+		}
 		if f.UncompressedSize64 > maxZipFileSize {
 			return nil, fmt.Errorf("%w: file too large %q", ErrInvalidArchive, name)
 		}

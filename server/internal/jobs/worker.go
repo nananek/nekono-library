@@ -358,8 +358,11 @@ func (w *Worker) CleanupOnce(ctx context.Context) {
 	ups, err := w.Store.ListExpiredUploads(ctx, now)
 	if err == nil {
 		for _, u := range ups {
-			if u.MultipartID != "" {
+			if u.MultipartID != "" && u.MultipartID != "local" {
 				_ = w.Blobs.AbortMultipartUpload(ctx, u.ObjectKey, u.MultipartID)
+			}
+			if u.MultipartID == "local" {
+				_ = os.Remove(filepath.Join(w.CacheDir, "uploads", u.ID))
 			}
 			_ = w.Blobs.Delete(ctx, u.ObjectKey)
 			_ = w.Store.DeleteUpload(ctx, u.ID)
