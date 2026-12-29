@@ -151,7 +151,6 @@ async function boot() {
 }
 
 function renderLogin() {
-  document.body.classList.remove('viewer-mode');
   const hasPasskeys = !!state.me.has_passkeys;
   root.innerHTML = `
     <div class="login-wrap">
@@ -237,11 +236,18 @@ function parseHash() {
 async function route() {
   if (!state.me?.authenticated) { renderLogin(); return; }
   const r = parseHash();
+  const keepViewerShell = r.name === 'viewer' && viewerShell && viewerShell.bookId === r.bookId && document.getElementById('page-stage');
   state.route = r;
-  document.body.classList.toggle('viewer-mode', r.name === 'viewer');
-  destroyAnnotationEditor();
-  currentViewerUiAbort?.abort();
-  currentViewerUiAbort = null;
+  if (!keepViewerShell) {
+    destroyAnnotationEditor();
+    currentViewerUiAbort?.abort();
+    currentViewerUiAbort = null;
+    viewerShell = null;
+  }
+  if (r.name !== 'viewer') {
+    clearPagePrefetch();
+    clearPageDataCache();
+  }
   if (r.name === 'settings') {
     await renderSettings();
   } else if (r.name === 'viewer') {
@@ -1187,8 +1193,130 @@ Object.assign(ICON, (() => {
     hand: wrap('<path d="M8 13V5a1.5 1.5 0 0 1 3 0v6"/><path d="M11 11V4a1.5 1.5 0 0 1 3 0v7"/><path d="M14 11V6a1.5 1.5 0 0 1 3 0v8"/><path d="M17 14a1.5 1.5 0 0 1 3 0v1a6 6 0 0 1-6 6h-2a6 6 0 0 1-5-2l-3-4a1.5 1.5 0 0 1 2.4-1.8L8 15"/>'),
     edit: wrap('<path d="M4 20l3.5-.8 10.2-10.2a2.1 2.1 0 0 0-3-3L4.5 16.2 4 20z"/><path d="M13.5 6.5l3 3"/>'),
     trash: wrap('<path d="M4 7h16"/><path d="M9 7V4h6v3"/><path d="M6 7l1 13h10l1-13"/><path d="M10 11v5"/><path d="M14 11v5"/>'),
+    plus: wrap('<path d="M12 5v14"/><path d="M5 12h14"/>'),
+    minus: wrap('<path d="M5 12h14"/>'),
+    fit: wrap('<path d="M4 9V4h5"/><path d="M20 9V4h-5"/><path d="M4 15v5h5"/><path d="M20 15v5h-5"/>'),
   };
 })());
+
+const pagePrefetchCache = new Map();
+const MAX_PREFETCH_IMAGES = 8;
+const pageDataCache = new Map();
+const MAX_PAGE_DATA_CACHE = 6;
+let viewerShell = null;
+
+function clearPagePrefetch() {
+  pagePrefetchCache.clear();
+}
+
+function clearPageDataCache() {
+  pageDataCache.clear();
+}
+
+function pageDataKey(bookId, page) {
+  return `${bookId}:${page}`;
+}
+
+function invalidatePageData(bookId, page) {
+  pageDataCache.delete(pageDataKey(bookId, page));
+}
+
+function cachePageData(bookId, page, data) {
+  const key = pageDataKey(bookId, page);
+  pageDataCache.delete(key);
+  pageDataCache.set(key, data);
+  while (pageDataCache.size > MAX_PAGE_DATA_CACHE) {
+    const oldest = pageDataCache.keys().next().value;
+    pageDataCache.delete(oldest);
+  }
+}
+
+async function takePageData(bookId, page) {
+  const key = pageDataKey(bookId, page);
+  if (pageDataCache.has(key)) {
+    const data = pageDataCache.get(key);
+    pageDataCache.delete(key);
+    return { data, cached: true };
+  }
+  const data = await api(`/api/v1/books/${encodeURIComponent(bookId)}/pages/${page}`);
+  return { data, cached: false };
+}
+
+function prefetchPageData(bookId, page, total) {
+  if (page < 0 || page >= total) return;
+  const key = pageDataKey(bookId, page);
+  if (pageDataCache.has(key)) return;
+  if (viewerShell?.bookId === bookId && viewerShell.page === page) return;
+  api(`/api/v1/books/${encodeURIComponent(bookId)}/pages/${page}`).then((data) => {
+    if (viewerShell?.bookId === bookId && viewerShell.page === page) return;
+    if (!pageDataCache.has(key)) cachePageData(bookId, page, data);
+  }).catch(() => { /* prefetch failures are harmless */ });
+}
+
+function prefetchImage(url, meta) {
+  const existing = pagePrefetchCache.get(url);
+  if (existing) return existing;
+  const img = new Image();
+  img.decoding = 'async';
+  img.src = url;
+  const entry = { ...meta, img };
+  pagePrefetchCache.set(url, entry);
+  while (pagePrefetchCache.size > MAX_PREFETCH_IMAGES) {
+    const oldest = pagePrefetchCache.keys().next().value;
+    pagePrefetchCache.delete(oldest);
+  }
+  return entry;
+}
+
+function waitForPrefetchImage(entry, signal) {
+  return new Promise((resolve) => {
+    const img = entry.img;
+    if (img.complete) {
+      resolve();
+      return;
+    }
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      img.removeEventListener('load', finish);
+      img.removeEventListener('error', finish);
+      signal?.removeEventListener('abort', finish);
+      resolve();
+    };
+    img.addEventListener('load', finish, { once: true });
+    img.addEventListener('error', finish, { once: true });
+    signal?.addEventListener('abort', finish, { once: true });
+    if (img.complete) finish();
+  });
+}
+
+async function prefetchAdjacentPages(bookId, page, total, direction, signal) {
+  if (!bookId || !(total > 1)) return;
+  for (const [url, entry] of pagePrefetchCache) {
+    if (entry.bookId !== bookId || Math.abs(entry.page - page) > 2) pagePrefetchCache.delete(url);
+  }
+  const dir = direction < 0 ? -1 : 1;
+  const primary = [page + dir, page + 2 * dir].filter((idx) => idx >= 0 && idx < total);
+  const opposite = [page - dir, page - 2 * dir].filter((idx) => idx >= 0 && idx < total);
+  const lowOrder = [...primary, ...opposite];
+  const base = `/api/v1/books/${encodeURIComponent(bookId)}/pages`;
+  for (const idx of lowOrder) {
+    if (signal?.aborted) return;
+    const url = `${base}/${idx}/image?w=450`;
+    const entry = prefetchImage(url, { bookId, page: idx, quality: 'low' });
+    await waitForPrefetchImage(entry, signal);
+  }
+  if (signal?.aborted) return;
+  for (const idx of lowOrder) prefetchPageData(bookId, idx, total);
+  const highOrder = [page + dir, page - dir].filter((idx, i, arr) => idx >= 0 && idx < total && arr.indexOf(idx) === i);
+  for (const idx of highOrder) {
+    if (signal?.aborted) return;
+    const url = `${base}/${idx}/image?w=1600`;
+    const entry = prefetchImage(url, { bookId, page: idx, quality: 'high' });
+    await waitForPrefetchImage(entry, signal);
+  }
+}
 
 function storedOutlineCollapsed() {
   try {
@@ -1208,6 +1336,9 @@ function outlineHtml(nodes, current) {
 }
 
 async function renderViewer(bookId, page) {
+  if (viewerShell && viewerShell.bookId === bookId && viewerShell.updatePage) {
+    return viewerShell.updatePage(page);
+  }
   const version = ++renderSeq;
   let book, pageData, outline;
   try {
@@ -1225,7 +1356,8 @@ async function renderViewer(bookId, page) {
   if (version !== renderSeq) return;
   document.title = `${book.title} - nekono-library`;
   const total = book.page_count;
-  const imgUrl = `/api/v1/books/${encodeURIComponent(bookId)}/pages/${page}/image?w=1600`;
+  const lowResImgUrl = `/api/v1/books/${encodeURIComponent(bookId)}/pages/${page}/image?w=450`;
+  const highResImgUrl = `/api/v1/books/${encodeURIComponent(bookId)}/pages/${page}/image?w=1600`;
   const annotations = pageData.elements || [];
   const outlineCollapsed = storedOutlineCollapsed();
   const outlineToggleLabel = outlineCollapsed ? '目次を表示' : '目次を隠す';
@@ -1234,6 +1366,8 @@ async function renderViewer(bookId, page) {
   const viewerUiAc = new AbortController();
   currentViewerUiAbort = viewerUiAc;
   const viewerUiSignal = viewerUiAc.signal;
+  let currentPage = page;
+  let readDirection = 1;
   root.innerHTML = `
     ${viewerTopbarHtml(book.id || bookId, book, openBooks)}
     <div class="viewer${outlineCollapsed ? ' outline-collapsed' : ''}">
@@ -1290,12 +1424,21 @@ async function renderViewer(bookId, page) {
           <span class="pagebar-sep" aria-hidden="true"></span>
           <button type="button" id="prev-btn" class="icon-button page-nav-btn" aria-label="前のページ" title="前のページ" ${page <= 0 ? 'disabled' : ''}>${ICON.chevronLeft}</button>
           <span class="page-indicator" id="page-indicator" aria-live="polite">${page + 1} / ${total}</span>
+          <span class="page-loading hidden" id="page-loading" role="status" aria-label="読み込み中"></span>
           <button type="button" id="next-btn" class="icon-button page-nav-btn" aria-label="次のページ" title="次のページ" ${page >= total - 1 ? 'disabled' : ''}>${ICON.chevronRight}</button>
           <input id="page-input" type="number" min="1" max="${total}" value="${page + 1}" aria-label="ページ番号">
+          <span class="pagebar-sep" aria-hidden="true"></span>
+          <div class="zoom-controls" role="group" aria-label="ズーム">
+            <button type="button" id="zoom-out-btn" class="icon-button" aria-label="縮小" title="縮小">${ICON.minus}</button>
+            <span class="zoom-indicator" id="zoom-indicator" aria-live="polite">100%</span>
+            <button type="button" id="zoom-in-btn" class="icon-button" aria-label="拡大" title="拡大">${ICON.plus}</button>
+            <button type="button" id="zoom-fit-btn" class="icon-button" aria-label="フィットに戻す" title="フィットに戻す">${ICON.fit}</button>
+          </div>
         </div>
         <div class="page-stage" id="page-stage">
+          <div class="page-stage-inner">
           <div class="page-canvas-wrap" id="page-canvas-wrap">
-            <img id="page-image" src="${imgUrl}" alt="ページ ${page + 1}">
+            <img id="page-image" src="${lowResImgUrl}" data-high-src="${highResImgUrl}" alt="ページ ${page + 1}" decoding="async" fetchpriority="high">
             <canvas id="annot-committed" class="annot-canvas" aria-hidden="true"></canvas>
             <canvas id="annot-drawing" class="annot-canvas" aria-label="注釈キャンバス"></canvas>
             <div id="text-selection-box" class="text-selection-box hidden">
@@ -1307,6 +1450,8 @@ async function renderViewer(bookId, page) {
             <textarea id="text-inline-editor" class="text-inline-editor hidden" aria-label="テキストを入力" spellcheck="false"></textarea>
             <div id="brush-cursor" class="brush-cursor hidden" aria-hidden="true"></div>
           </div>
+          </div>
+          <div id="page-error" class="page-error hidden" role="alert">ページ画像を読み込めませんでした</div>
         </div>
       </main>
     </div>`;
@@ -1374,6 +1519,7 @@ async function renderViewer(bookId, page) {
   }, { signal: viewerUiSignal });
   const go = (n) => {
     if (n < 0 || n >= total) return;
+    if (n !== currentPage) readDirection = n > currentPage ? 1 : -1;
     location.hash = `#/doc/${encodeURIComponent(bookId)}/${n}`;
   };
   let outlineCollapsedState = outlineCollapsed;
@@ -1395,8 +1541,8 @@ async function renderViewer(bookId, page) {
     window.dispatchEvent(new Event('resize'));
   });
   updateOutlineToggle();
-  document.getElementById('prev-btn')?.addEventListener('click', () => go(page - 1));
-  document.getElementById('next-btn')?.addEventListener('click', () => go(page + 1));
+  document.getElementById('prev-btn')?.addEventListener('click', () => go(currentPage - 1));
+  document.getElementById('next-btn')?.addEventListener('click', () => go(currentPage + 1));
   document.getElementById('page-input')?.addEventListener('change', (ev) => {
     const n = parseInt(ev.target.value, 10) - 1;
     if (!Number.isNaN(n)) go(Math.max(0, Math.min(total - 1, n)));
@@ -1404,15 +1550,323 @@ async function renderViewer(bookId, page) {
   document.querySelectorAll('.viewer-side [data-page]').forEach((el) => {
     el.addEventListener('click', () => go(parseInt(el.getAttribute('data-page'), 10)));
   });
-  destroyAnnotationEditor();
-  currentAnnotationEditor = initAnnotationEditor({
-    api,
-    bookId,
-    pageIdx: page,
-    pageData,
-    elements: annotations,
-  });
+
+  // Fit page to the stage viewport and support zoom (buttons, ctrl+wheel, pinch, keys).
   const stage = document.getElementById('page-stage');
+  const pageWrap = document.getElementById('page-canvas-wrap');
+  const zoomIndicator = document.getElementById('zoom-indicator');
+  const zoomInBtn = document.getElementById('zoom-in-btn');
+  const zoomOutBtn = document.getElementById('zoom-out-btn');
+  const zoomFitBtn = document.getElementById('zoom-fit-btn');
+  let pageWidthPt = Number(pageData?.width_pt) > 0 ? Number(pageData.width_pt) : 595;
+  let pageHeightPt = Number(pageData?.height_pt) > 0 ? Number(pageData.height_pt) : 842;
+  const ZOOM_MIN = 0.5;
+  const ZOOM_MAX = 4;
+  const ZOOM_STEP = 1.25;
+  let zoomFactor = 1;
+  const applyLayout = () => {
+    if (!stage || !pageWrap) return;
+    const rect = stage.getBoundingClientRect();
+    if (rect.width < 2 || rect.height < 2) return;
+    const availW = Math.max(40, rect.width - 33);
+    const availH = Math.max(40, rect.height - 33);
+    const prevScrollW = Math.max(1, stage.scrollWidth);
+    const prevScrollH = Math.max(1, stage.scrollHeight);
+    const centerX = (stage.scrollLeft + stage.clientWidth / 2) / prevScrollW;
+    const centerY = (stage.scrollTop + stage.clientHeight / 2) / prevScrollH;
+    const fitScale = Math.min(availW / pageWidthPt, availH / pageHeightPt);
+    const width = Math.max(1, Math.floor(pageWidthPt * fitScale * zoomFactor));
+    const height = Math.max(1, Math.floor(pageHeightPt * fitScale * zoomFactor));
+    pageWrap.style.width = `${width}px`;
+    pageWrap.style.height = `${height}px`;
+    if (zoomIndicator) zoomIndicator.textContent = `${Math.round(zoomFactor * 100)}%`;
+    if (zoomInBtn) zoomInBtn.disabled = zoomFactor >= ZOOM_MAX - 0.001;
+    if (zoomOutBtn) zoomOutBtn.disabled = zoomFactor <= ZOOM_MIN + 0.001;
+    if (zoomFactor > 1.0001) {
+      stage.scrollLeft = Math.max(0, centerX * stage.scrollWidth - stage.clientWidth / 2);
+      stage.scrollTop = Math.max(0, centerY * stage.scrollHeight - stage.clientHeight / 2);
+    } else {
+      stage.scrollLeft = 0;
+      stage.scrollTop = 0;
+    }
+  };
+  const setZoomFactor = (next) => {
+    const clamped = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, Number(next) || 1));
+    zoomFactor = Math.round(clamped * 10000) / 10000;
+    applyLayout();
+  };
+  const resetZoom = () => {
+    zoomFactor = 1;
+    applyLayout();
+    if (stage) {
+      stage.scrollLeft = 0;
+      stage.scrollTop = 0;
+    }
+  };
+  zoomInBtn?.addEventListener('click', () => setZoomFactor(zoomFactor * ZOOM_STEP), { signal: viewerUiSignal });
+  zoomOutBtn?.addEventListener('click', () => setZoomFactor(zoomFactor / ZOOM_STEP), { signal: viewerUiSignal });
+  zoomFitBtn?.addEventListener('click', resetZoom, { signal: viewerUiSignal });
+  stage?.addEventListener('wheel', (ev) => {
+    if (!ev.ctrlKey && !ev.metaKey) return;
+    ev.preventDefault();
+    setZoomFactor(zoomFactor * Math.exp(-ev.deltaY * 0.002));
+  }, { passive: false, signal: viewerUiSignal });
+  window.addEventListener('keydown', (ev) => {
+    if (!location.hash.startsWith('#/doc/')) return;
+    const active = document.activeElement;
+    if (['INPUT', 'TEXTAREA', 'SELECT'].includes(active?.tagName) || active?.isContentEditable) return;
+    const menu = document.getElementById('open-books-menu');
+    if (menu && !menu.classList.contains('hidden')) return;
+    if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+    if (ev.key === '+' || ev.key === '=') {
+      ev.preventDefault();
+      setZoomFactor(zoomFactor * ZOOM_STEP);
+    } else if (ev.key === '-' || ev.key === '_') {
+      ev.preventDefault();
+      setZoomFactor(zoomFactor / ZOOM_STEP);
+    } else if (ev.key === '0') {
+      ev.preventDefault();
+      resetZoom();
+    }
+  }, { signal: viewerUiSignal });
+  if (stage && typeof ResizeObserver !== 'undefined') {
+    const stageObserver = new ResizeObserver(() => applyLayout());
+    stageObserver.observe(stage, { box: 'border-box' });
+    viewerUiSignal.addEventListener('abort', () => stageObserver.disconnect());
+  }
+  window.addEventListener('resize', applyLayout, { signal: viewerUiSignal });
+  const activeTouches = new Map();
+  let pinchState = null;
+  const touchDistance = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+  stage?.addEventListener('pointerdown', (ev) => {
+    if (ev.pointerType !== 'touch') return;
+    activeTouches.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+    if (activeTouches.size >= 2) {
+      currentAnnotationEditor?.cancelActive?.();
+      if (activeTouches.size === 2) {
+        const [a, b] = Array.from(activeTouches.values());
+        pinchState = { dist: Math.max(1, touchDistance(a, b)), zoom: zoomFactor };
+      }
+      ev.preventDefault();
+      ev.stopPropagation();
+    }
+  }, { capture: true, signal: viewerUiSignal });
+  stage?.addEventListener('pointermove', (ev) => {
+    if (!activeTouches.has(ev.pointerId)) return;
+    activeTouches.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+    if (activeTouches.size >= 2 && pinchState) {
+      const [a, b] = Array.from(activeTouches.values());
+      const dist = Math.max(1, touchDistance(a, b));
+      ev.preventDefault();
+      ev.stopPropagation();
+      setZoomFactor(pinchState.zoom * (dist / pinchState.dist));
+    }
+  }, { capture: true, signal: viewerUiSignal });
+  const endTouch = (ev) => {
+    if (!activeTouches.has(ev.pointerId)) return;
+    activeTouches.delete(ev.pointerId);
+    if (activeTouches.size < 2) pinchState = null;
+  };
+  stage?.addEventListener('pointerup', endTouch, { capture: true, signal: viewerUiSignal });
+  stage?.addEventListener('pointercancel', endTouch, { capture: true, signal: viewerUiSignal });
+  const pageImage = document.getElementById('page-image');
+  const pageLoadingEl = document.getElementById('page-loading');
+  const pageErrorEl = document.getElementById('page-error');
+  const pageIndicatorEl = document.getElementById('page-indicator');
+  const pageInputEl = document.getElementById('page-input');
+  const prevBtnEl = document.getElementById('prev-btn');
+  const nextBtnEl = document.getElementById('next-btn');
+  const outlinePageButtons = Array.from(document.querySelectorAll('.viewer-side [data-page]'));
+  let pageAbort = new AbortController();
+  let pagePrefetchAbort = new AbortController();
+  let pageLoadSeq = 0;
+  let currentPageData = pageData;
+  let loadingCount = 0;
+  let loadingTimer = 0;
+  viewerUiSignal.addEventListener('abort', () => {
+    pageAbort.abort();
+    pagePrefetchAbort.abort();
+    if (loadingTimer) {
+      clearTimeout(loadingTimer);
+      loadingTimer = 0;
+    }
+    pageLoadingEl?.classList.add('hidden');
+  });
+  const beginLoading = () => {
+    loadingCount++;
+    if (loadingCount === 1 && !loadingTimer) {
+      loadingTimer = window.setTimeout(() => {
+        loadingTimer = 0;
+        if (loadingCount > 0) pageLoadingEl?.classList.remove('hidden');
+      }, 150);
+    }
+  };
+  const endLoading = () => {
+    loadingCount = Math.max(0, loadingCount - 1);
+    if (loadingCount === 0) {
+      if (loadingTimer) {
+        clearTimeout(loadingTimer);
+        loadingTimer = 0;
+      }
+      pageLoadingEl?.classList.add('hidden');
+    }
+  };
+  const setupPageImage = (idx, signal, onLowReady) => {
+    if (!pageImage) {
+      onLowReady?.();
+      return;
+    }
+    const base = `/api/v1/books/${encodeURIComponent(bookId)}/pages/${idx}/image`;
+    const lowUrl = `${base}?w=450`;
+    const highUrl = `${base}?w=1600`;
+    let lowSettled = false;
+    let lowLoading = false;
+    let highApplied = false;
+    const finishLowLoading = () => {
+      if (!lowLoading) return;
+      lowLoading = false;
+      endLoading();
+    };
+    const markLowReady = () => {
+      if (lowSettled) return;
+      lowSettled = true;
+      finishLowLoading();
+      onLowReady?.();
+    };
+    pageImage.dataset.quality = 'low';
+    pageImage.dataset.highSrc = highUrl;
+    pageImage.classList.remove('fade-in');
+    pageImage.removeAttribute('title');
+    if (pageErrorEl) {
+      pageErrorEl.classList.add('hidden');
+      pageErrorEl.textContent = 'ページ画像を読み込めませんでした';
+    }
+    lowLoading = true;
+    beginLoading();
+    pageImage.addEventListener('load', () => {
+      if (pageImage.dataset.quality === 'low') {
+        markLowReady();
+      } else if (pageImage.dataset.quality === 'low-error') {
+        pageImage.dataset.quality = 'high';
+        markLowReady();
+      }
+    }, { signal });
+    pageImage.addEventListener('error', () => {
+      if (pageImage.dataset.quality === 'low') {
+        pageImage.dataset.quality = 'low-error';
+        markLowReady();
+        pageImage.src = highUrl;
+      } else if (pageImage.dataset.quality === 'high-loading') {
+        pageImage.dataset.quality = 'low-fallback';
+        pageImage.title = '高画質画像を読み込めませんでした';
+        pageImage.src = lowUrl;
+      } else if (pageImage.dataset.quality === 'low-error' || pageImage.dataset.quality === 'high') {
+        pageImage.dataset.quality = 'error';
+        finishLowLoading();
+        pageErrorEl?.classList.remove('hidden');
+      }
+    }, { signal });
+    pageImage.src = lowUrl;
+    if (pageImage.complete && pageImage.naturalWidth > 0 && pageImage.dataset.quality === 'low') {
+      markLowReady();
+    }
+    const highResImage = new Image();
+    highResImage.decoding = 'async';
+    highResImage.onload = async () => {
+      if (signal.aborted || highApplied || !pageImage.isConnected) return;
+      highApplied = true;
+      pageImage.dataset.quality = 'high-loading';
+      pageImage.src = highUrl;
+      try { await pageImage.decode(); } catch { /* keep the current bitmap if decode fails */ }
+      if (signal.aborted || !pageImage.isConnected) return;
+      if (pageImage.dataset.quality === 'error' || pageImage.dataset.quality === 'low-fallback') return;
+      pageImage.dataset.quality = 'high';
+      pageImage.removeAttribute('title');
+      pageImage.classList.remove('fade-in');
+      void pageImage.offsetWidth;
+      pageImage.classList.add('fade-in');
+    };
+    highResImage.onerror = () => {
+      if (signal.aborted || !pageImage.isConnected) return;
+      if (pageImage.dataset.quality === 'low-error') {
+        pageImage.dataset.quality = 'error';
+        finishLowLoading();
+        pageErrorEl?.classList.remove('hidden');
+      } else if (pageImage.dataset.quality !== 'error') {
+        pageImage.dataset.quality = 'low-fallback';
+        pageImage.title = '高画質画像を読み込めませんでした';
+      }
+    };
+    highResImage.src = highUrl;
+    signal.addEventListener('abort', () => {
+      if (lowLoading) finishLowLoading();
+    }, { once: true });
+  };
+  const mountPage = (idx, data, usedCache) => {
+    currentPage = idx;
+    currentPageData = data;
+    if (viewerShell) viewerShell.page = idx;
+    const elements = data.elements || [];
+    if (pageIndicatorEl) pageIndicatorEl.textContent = `${idx + 1} / ${total}`;
+    if (pageInputEl) pageInputEl.value = String(idx + 1);
+    if (prevBtnEl) prevBtnEl.disabled = idx <= 0;
+    if (nextBtnEl) nextBtnEl.disabled = idx >= total - 1;
+    outlinePageButtons.forEach((btn) => btn.classList.toggle('active', Number(btn.getAttribute('data-page')) === idx));
+    pageWidthPt = Number(data?.width_pt) > 0 ? Number(data.width_pt) : 595;
+    pageHeightPt = Number(data?.height_pt) > 0 ? Number(data.height_pt) : 842;
+    applyLayout();
+    if (stage) {
+      stage.scrollLeft = 0;
+      stage.scrollTop = 0;
+    }
+    destroyAnnotationEditor();
+    currentAnnotationEditor = initAnnotationEditor({
+      api,
+      bookId,
+      pageIdx: idx,
+      pageData: data,
+      elements,
+      onDataChanged: () => invalidatePageData(bookId, idx),
+    });
+    if (usedCache) currentAnnotationEditor?.refresh?.();
+    const signal = pageAbort.signal;
+    setupPageImage(idx, signal, () => {
+      if (signal.aborted || viewerUiSignal.aborted) return;
+      pagePrefetchAbort.abort();
+      pagePrefetchAbort = new AbortController();
+      prefetchAdjacentPages(bookId, idx, total, readDirection, pagePrefetchAbort.signal);
+    });
+  };
+  const updateViewerPage = async (nextPage) => {
+    if (nextPage < 0 || nextPage >= total || nextPage === currentPage) return;
+    const seq = ++pageLoadSeq;
+    readDirection = nextPage > currentPage ? 1 : -1;
+    pageAbort.abort();
+    pagePrefetchAbort.abort();
+    pageAbort = new AbortController();
+    pagePrefetchAbort = new AbortController();
+    beginLoading();
+    let result;
+    try {
+      result = await takePageData(bookId, nextPage);
+    } catch (e) {
+      endLoading();
+      if (seq === pageLoadSeq && !viewerUiSignal.aborted && pageErrorEl) {
+        pageErrorEl.textContent = 'ページを読み込めませんでした';
+        pageErrorEl.classList.remove('hidden');
+      }
+      return;
+    }
+    endLoading();
+    if (seq !== pageLoadSeq || viewerUiSignal.aborted) return;
+    mountPage(nextPage, result.data, result.cached);
+  };
+  viewerShell = { bookId, page, updatePage: updateViewerPage };
+  mountPage(page, currentPageData, false);
+  requestAnimationFrame(() => {
+    if (!viewerUiSignal.aborted) applyLayout();
+  });
+
   let touchX = null;
   stage?.addEventListener('touchstart', (e) => {
     if (e.target?.closest?.('canvas')) { touchX = null; return; }
@@ -1422,20 +1876,17 @@ async function renderViewer(bookId, page) {
     if (touchX === null) return;
     const dx = e.changedTouches[0].clientX - touchX;
     touchX = null;
-    if (Math.abs(dx) > 60) go(dx < 0 ? page + 1 : page - 1);
+    if (Math.abs(dx) > 60) go(dx < 0 ? currentPage + 1 : currentPage - 1);
   }, { passive: true });
-  if (!window.__viewerKeyHandler) {
-    window.__viewerKeyHandler = (ev) => {
-      if (!location.hash.startsWith('#/doc/')) return;
-      if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
-      const menu = document.getElementById('open-books-menu');
-      if (menu && !menu.classList.contains('hidden')) return;
-      const cur = parseHash();
-      if (ev.key === 'ArrowRight' || ev.key === 'PageDown') go(cur.page + 1);
-      if (ev.key === 'ArrowLeft' || ev.key === 'PageUp') go(cur.page - 1);
-    };
-    window.addEventListener('keydown', window.__viewerKeyHandler);
-  }
+  window.addEventListener('keydown', (ev) => {
+    if (!location.hash.startsWith('#/doc/')) return;
+    if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
+    const menu = document.getElementById('open-books-menu');
+    if (menu && !menu.classList.contains('hidden')) return;
+    const cur = parseHash();
+    if (ev.key === 'ArrowRight' || ev.key === 'PageDown') go(cur.page + 1);
+    if (ev.key === 'ArrowLeft' || ev.key === 'PageUp') go(cur.page - 1);
+  }, { signal: viewerUiSignal });
 }
 
 window.addEventListener('hashchange', () => {

@@ -1,4 +1,4 @@
-import { test, expect, Page } from '@playwright/test';
+import { test, expect, Page, Route } from '@playwright/test';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -7,6 +7,8 @@ const BASE_URL = process.env.E2E_BASE_URL || 'http://localhost:8080';
 const USERNAME = process.env.E2E_USERNAME || 'owner';
 const PASSWORD = process.env.E2E_PASSWORD || 'e2e-password';
 const FIXTURES = path.resolve(__dirname, '..', 'fixtures');
+
+test.use({ serviceWorkers: 'block' });
 
 async function uploadBook(
   page: Page,
@@ -61,6 +63,69 @@ async function waitOpsResponse(page: Page) {
   return page.waitForResponse(
     (resp) => resp.url().includes('/api/v1/books/') && resp.url().endsWith('/ops') && resp.request().method() === 'POST',
   );
+}
+
+async function fitMetrics(page: Page) {
+  return page.evaluate(() => {
+    const stage = document.getElementById('page-stage')!;
+    const wrap = document.getElementById('page-canvas-wrap')!;
+    const pagebar = document.querySelector('.viewer-pagebar')!;
+    const sr = stage.getBoundingClientRect();
+    const wr = wrap.getBoundingClientRect();
+    const pr = pagebar.getBoundingClientRect();
+    return {
+      stage: { left: sr.left, top: sr.top, width: sr.width, height: sr.height },
+      wrap: { left: wr.left, top: wr.top, width: wr.width, height: wr.height },
+      stageScrollWidth: stage.scrollWidth,
+      stageClientWidth: stage.clientWidth,
+      stageScrollHeight: stage.scrollHeight,
+      stageClientHeight: stage.clientHeight,
+      docScrollHeight: document.documentElement.scrollHeight,
+      viewportHeight: window.innerHeight,
+      pagebar: { top: pr.top, bottom: pr.bottom },
+    };
+  });
+}
+
+function expectFitsViewport(m: Awaited<ReturnType<typeof fitMetrics>>) {
+  expect(m.wrap.left).toBeGreaterThanOrEqual(m.stage.left - 1);
+  expect(m.wrap.top).toBeGreaterThanOrEqual(m.stage.top - 1);
+  expect(m.wrap.left + m.wrap.width).toBeLessThanOrEqual(m.stage.left + m.stage.width + 1);
+  expect(m.wrap.top + m.wrap.height).toBeLessThanOrEqual(m.stage.top + m.stage.height + 1);
+  expect(m.stageScrollWidth).toBeLessThanOrEqual(m.stageClientWidth + 1);
+  expect(m.stageScrollHeight).toBeLessThanOrEqual(m.stageClientHeight + 1);
+  expect(m.docScrollHeight).toBeLessThanOrEqual(m.viewportHeight + 1);
+  expect(Math.abs((m.wrap.left + m.wrap.width / 2) - (m.stage.left + m.stage.width / 2))).toBeLessThanOrEqual(2);
+  expect(Math.abs((m.wrap.top + m.wrap.height / 2) - (m.stage.top + m.stage.height / 2))).toBeLessThanOrEqual(2);
+  expect(m.pagebar.top).toBeGreaterThanOrEqual(60);
+  expect(m.pagebar.bottom).toBeLessThanOrEqual(m.viewportHeight + 1);
+}
+
+async function paintedCenter(page: Page) {
+  return page.locator('#annot-committed').evaluate((canvas: HTMLCanvasElement) => {
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return { x: 0, y: 0, width: 0, height: 0 };
+    const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+    let sum = 0;
+    let sx = 0;
+    let sy = 0;
+    for (let y = 0; y < canvas.height; y++) {
+      for (let x = 0; x < canvas.width; x++) {
+        const a = data[(y * canvas.width + x) * 4 + 3];
+        if (a <= 0) continue;
+        const w = a / 255;
+        sum += w;
+        sx += x * w;
+        sy += y * w;
+      }
+    }
+    return {
+      x: sum ? (sx / sum) / canvas.width : 0,
+      y: sum ? (sy / sum) / canvas.height : 0,
+      width: canvas.width,
+      height: canvas.height,
+    };
+  });
 }
 
 async function paintedPixels(page: Page): Promise<number> {
@@ -259,11 +324,54 @@ test.describe('M1 browser E2E', () => {
     const href = await hit.getAttribute('href');
     expect(href).toContain('#/doc/');
     await expect(hit).toContainText('#/doc/');
+
+    // Progressive page image: low-res is shown immediately while delayed high-res loads.
+    let releaseHighImage!: () => void;
+    const highImageGate = new Promise<void>((resolve) => { releaseHighImage = resolve; });
+    let highImageRequested = false;
+    const highImagePattern = /\/api\/v1\/books\/[^/]+\/pages\/\d+\/image\?w=1600$/;
+    const holdHighImage = async (route: Route) => {
+      highImageRequested = true;
+      await highImageGate;
+      await route.continue();
+    };
+    await page.route(highImagePattern, holdHighImage);
+    const prefetchLowPromise = page.waitForResponse(
+      (resp) => /\/api\/v1\/books\/[^/]+\/pages\/1\/image\?w=450$/.test(resp.url()) && resp.status() === 200,
+      { timeout: 20_000 },
+    );
+    const prefetchPageDataPromise = page.waitForResponse(
+      (resp) => /\/api\/v1\/books\/[^/]+\/pages\/1$/.test(resp.url()) && resp.request().method() === 'GET' && resp.status() === 200,
+      { timeout: 20_000 },
+    );
     await hit.click();
 
     // Viewer: title and close button only, page image, outline, page navigation.
     await page.waitForURL(/#\/doc\/.+\/0$/);
     await waitForPageImage(page, 1);
+    const pageImage = page.locator('#page-image');
+    await expect(pageImage).toHaveAttribute('decoding', 'async');
+    await expect(pageImage).toHaveAttribute('data-quality', 'low');
+    await expect(pageImage).toHaveAttribute('src', /\/pages\/0\/image\?w=450$/);
+    const lowNaturalWidth = await pageImage.evaluate((el: HTMLImageElement) => el.naturalWidth);
+    expect(lowNaturalWidth).toBeGreaterThan(0);
+    expect(lowNaturalWidth).toBeLessThan(1600);
+    await expect.poll(() => highImageRequested).toBe(true);
+    const prefetchLowResponse = await prefetchLowPromise;
+    expect(prefetchLowResponse.status()).toBe(200);
+    const prefetchPageDataResponse = await prefetchPageDataPromise;
+    expect(prefetchPageDataResponse.status()).toBe(200);
+    const layoutBeforeHigh = await fitMetrics(page);
+    releaseHighImage();
+    await expect(pageImage).toHaveAttribute('data-quality', 'high', { timeout: 15_000 });
+    await expect(pageImage).toHaveAttribute('src', /\/pages\/0\/image\?w=1600$/);
+    await expect.poll(async () => pageImage.evaluate((el: HTMLImageElement) => el.naturalWidth)).toBeGreaterThan(lowNaturalWidth);
+    const layoutAfterHigh = await fitMetrics(page);
+    expect(Math.abs(layoutAfterHigh.wrap.width - layoutBeforeHigh.wrap.width)).toBeLessThanOrEqual(1);
+    expect(Math.abs(layoutAfterHigh.wrap.height - layoutBeforeHigh.wrap.height)).toBeLessThanOrEqual(1);
+    expect(Math.abs(layoutAfterHigh.wrap.left - layoutBeforeHigh.wrap.left)).toBeLessThanOrEqual(1);
+    expect(Math.abs(layoutAfterHigh.wrap.top - layoutBeforeHigh.wrap.top)).toBeLessThanOrEqual(1);
+    await page.unroute(highImagePattern, holdHighImage);
     await expect(page.locator('.topbar .brand')).toHaveCount(0);
     await expect(page.locator('#settings-button')).toHaveCount(0);
     await expect(page.locator('#logout')).toHaveCount(0);
@@ -272,8 +380,10 @@ test.describe('M1 browser E2E', () => {
     await expect(page.locator('#open-books-btn')).toBeVisible();
     await expect(page.locator('#open-books-btn')).toHaveAttribute('aria-haspopup', 'menu');
     await expect(page.locator('#topbar-title')).toHaveText('E2E スキャン本');
-    await expect(page.locator('body')).toHaveClass(/viewer-mode/);
-    expect(await page.locator('#annot-toolbar').evaluate((el) => getComputedStyle(el).backgroundColor)).not.toBe('rgb(255, 253, 249)');
+    await expect(page.locator('body')).not.toHaveClass(/viewer-mode/);
+    expect(await page.locator('#annot-toolbar').evaluate((el) => getComputedStyle(el).backgroundColor)).toBe('rgb(255, 253, 249)');
+    expect(await page.locator('#viewer-side').evaluate((el) => getComputedStyle(el).backgroundColor)).toBe('rgb(255, 253, 249)');
+    expect(await page.locator('#page-stage').evaluate((el) => getComputedStyle(el).backgroundColor)).toBe('rgb(207, 210, 213)');
     await expect(page.locator('.viewer-toolbar')).toHaveCount(0);
     await expect(page.locator('#export-btn')).toHaveCount(0);
     await expect(page.locator('.page-text')).toHaveCount(0);
@@ -294,10 +404,35 @@ test.describe('M1 browser E2E', () => {
     await expect(page.locator('#prev-btn')).toHaveAttribute('aria-label', '前のページ');
     await expect(page.locator('#next-btn')).toBeEnabled();
     await expect(page.locator('#next-btn')).toHaveAttribute('aria-label', '次のページ');
+    await expect(page.locator('#zoom-indicator')).toHaveText('100%');
+    await expect(page.locator('#zoom-in-btn')).toHaveAttribute('aria-label', '拡大');
+    await expect(page.locator('#zoom-out-btn')).toHaveAttribute('aria-label', '縮小');
+    await expect(page.locator('#zoom-fit-btn')).toHaveAttribute('aria-label', 'フィットに戻す');
+    await page.waitForFunction(() => document.getElementById('annot-drawing')?.getAttribute('data-ready') === '1');
+    await expect.poll(async () => (await fitMetrics(page)).wrap.width).toBeGreaterThan(50);
+    expectFitsViewport(await fitMetrics(page));
 
+    await page.evaluate(() => {
+      document.getElementById('annot-toolbar')!.dataset.shellMarker = 'kept';
+      document.getElementById('viewer-side')!.dataset.shellMarker = 'kept';
+      document.getElementById('page-stage')!.dataset.shellMarker = 'kept';
+    });
+    const unexpectedPageNavRequests: string[] = [];
+    const trackPageNavRequest = (req: import('@playwright/test').Request) => {
+      const u = req.url();
+      if (/\/api\/v1\/books\/[^/]+$/.test(u) || /\/api\/v1\/books\/[^/]+\/outline$/.test(u) || /\/api\/v1\/books\/[^/]+\/pages\/1$/.test(u)) {
+        unexpectedPageNavRequests.push(u);
+      }
+    };
+    page.on('request', trackPageNavRequest);
     await page.click('#next-btn');
     await waitForPageImage(page, 2);
     await expect(page.locator('#page-indicator')).toHaveText('2 / 2');
+    expect(unexpectedPageNavRequests).toEqual([]);
+    await expect(page.locator('#annot-toolbar')).toHaveAttribute('data-shell-marker', 'kept');
+    await expect(page.locator('#viewer-side')).toHaveAttribute('data-shell-marker', 'kept');
+    await expect(page.locator('#page-stage')).toHaveAttribute('data-shell-marker', 'kept');
+    page.off('request', trackPageNavRequest);
     await expect(page.locator('#next-btn')).toBeDisabled();
     await expect(page.locator('#prev-btn')).toBeEnabled();
     await page.click('#prev-btn');
@@ -345,14 +480,16 @@ test.describe('M1 browser E2E', () => {
     expect(sidebarMetrics.sideTop).toBeGreaterThanOrEqual(60);
     expect(sidebarMetrics.pagebarTop).toBeLessThan(sidebarMetrics.viewportHeight);
 
-    // Collapsing/expanding the outline persists and resizes the annotation canvas.
+    // Collapsing/expanding the outline persists and the fitted page follows the stage size.
     await expect(page.locator('#outline-toggle')).toHaveAttribute('aria-expanded', 'true');
-    const canvasWidthBefore = await page.locator('#annot-committed').evaluate((c: HTMLCanvasElement) => c.width);
+    const stageWidthBefore = await page.locator('#page-stage').evaluate((el) => el.getBoundingClientRect().width);
     await page.click('#outline-toggle');
     await expect(page.locator('#outline-toggle')).toHaveAttribute('aria-expanded', 'false');
     await expect(page.locator('#viewer-side')).toBeHidden();
     expect(await page.evaluate(() => localStorage.getItem('nekono-viewer-outline-collapsed'))).toBe('1');
-    await expect.poll(async () => page.locator('#annot-committed').evaluate((c: HTMLCanvasElement) => c.width)).toBeGreaterThan(canvasWidthBefore);
+    await expect.poll(async () => page.locator('#page-stage').evaluate((el) => el.getBoundingClientRect().width)).toBeGreaterThan(stageWidthBefore);
+    await expect.poll(async () => (await fitMetrics(page)).wrap.width).toBeGreaterThan(50);
+    expectFitsViewport(await fitMetrics(page));
     await page.reload();
     await waitForPageImage(page, 1);
     await expect(page.locator('#outline-toggle')).toHaveAttribute('aria-expanded', 'false');
@@ -361,19 +498,47 @@ test.describe('M1 browser E2E', () => {
     await expect(page.locator('#outline-toggle')).toHaveAttribute('aria-expanded', 'true');
     await expect(page.locator('#viewer-side')).toBeVisible();
     expect(await page.evaluate(() => localStorage.getItem('nekono-viewer-outline-collapsed'))).toBe('0');
-    await expect.poll(async () => page.locator('#annot-committed').evaluate((c: HTMLCanvasElement) => c.width)).toBeGreaterThanOrEqual(canvasWidthBefore);
+    await page.waitForFunction(() => document.getElementById('annot-drawing')?.getAttribute('data-ready') === '1');
+    await expect.poll(async () => (await fitMetrics(page)).wrap.width).toBeGreaterThan(50);
+    expectFitsViewport(await fitMetrics(page));
 
-    // The compact page navigation stays inside the viewport while scrolling.
-    await page.evaluate(() => window.scrollTo(0, 500));
-    await expect(page.locator('.viewer-pagebar')).toBeVisible();
-    const stickyPagebarBox = await page.locator('.viewer-pagebar').boundingBox();
-    const stickyTopbarBox = await page.locator('.topbar').boundingBox();
-    expect(stickyPagebarBox).toBeTruthy();
-    expect(stickyTopbarBox).toBeTruthy();
-    expect(stickyPagebarBox!.y).toBeGreaterThanOrEqual(stickyTopbarBox!.y + stickyTopbarBox!.height - 1);
-    expect(stickyPagebarBox!.y + stickyPagebarBox!.height).toBeLessThanOrEqual(page.viewportSize()!.height);
+    // Fit view fills no scrollbars; zoom in/out and reset update only the page stage scale.
+    const fit0 = await fitMetrics(page);
+    const fitWidth = fit0.wrap.width;
+    const fitHeight = fit0.wrap.height;
+    await page.click('#zoom-in-btn');
+    await expect(page.locator('#zoom-indicator')).toHaveText('125%');
+    await expect.poll(async () => (await fitMetrics(page)).wrap.width).toBeGreaterThan(fitWidth * 1.2);
+    const zoomed = await fitMetrics(page);
+    expect(zoomed.wrap.height).toBeGreaterThan(fitHeight * 1.2);
+    expect(zoomed.stageScrollHeight).toBeGreaterThan(zoomed.stageClientHeight);
+    expect(zoomed.pagebar.top).toBeGreaterThanOrEqual(60);
+    expect(zoomed.pagebar.bottom).toBeLessThanOrEqual(zoomed.viewportHeight + 1);
+    expect(zoomed.docScrollHeight).toBeLessThanOrEqual(zoomed.viewportHeight + 1);
+    await page.click('#zoom-fit-btn');
+    await expect(page.locator('#zoom-indicator')).toHaveText('100%');
+    await expect.poll(async () => Math.abs((await fitMetrics(page)).wrap.width - fitWidth)).toBeLessThanOrEqual(1);
+    expectFitsViewport(await fitMetrics(page));
+    await page.click('#zoom-out-btn');
+    await expect(page.locator('#zoom-indicator')).toHaveText('80%');
+    await expect.poll(async () => (await fitMetrics(page)).wrap.width).toBeLessThan(fitWidth * 0.85);
+    await page.click('#zoom-fit-btn');
+    await expect(page.locator('#zoom-indicator')).toHaveText('100%');
+    await page.keyboard.press('=');
+    await expect(page.locator('#zoom-indicator')).toHaveText('125%');
+    await page.keyboard.press('0');
+    await expect(page.locator('#zoom-indicator')).toHaveText('100%');
+    await expect.poll(async () => Math.abs((await fitMetrics(page)).wrap.width - fitWidth)).toBeLessThanOrEqual(1);
+    await page.locator('#page-stage').hover();
+    await page.keyboard.down('Control');
+    await page.mouse.wheel(0, -120);
+    await page.keyboard.up('Control');
+    await expect.poll(async () => Number((await page.locator('#zoom-indicator').textContent())?.replace('%', '') || 0)).toBeGreaterThan(100);
+    await page.click('#zoom-fit-btn');
+    await expect(page.locator('#zoom-indicator')).toHaveText('100%');
     await expect(page.locator('#page-indicator')).toHaveText('1 / 2');
-    await page.evaluate(() => window.scrollTo(0, 0));
+    await expect.poll(async () => Math.abs((await fitMetrics(page)).wrap.width - fitWidth)).toBeLessThanOrEqual(1);
+    expectFitsViewport(await fitMetrics(page));
 
     // 4b) Annotation UI: icon toolbar, pen, marker, text, reload persistence, eraser, undo/redo.
     await page.waitForFunction(() => document.getElementById('annot-drawing')?.getAttribute('data-ready') === '1');
@@ -507,7 +672,9 @@ test.describe('M1 browser E2E', () => {
     await expect(page.locator('#annot-palette [data-color-slot="3"]')).toHaveAttribute('data-color', '#ffb05c');
     await expect(page.locator('#annot-palette [data-color-slot="4"]')).toHaveAttribute('data-color', '#e78bc4');
     await expect(page.locator('#annot-width-presets [data-width-slot="1"]')).toHaveAttribute('aria-pressed', 'true');
-    await expect(page.locator('#annot-width-presets [data-width-slot="1"]')).toHaveAttribute('data-width-value', '24');
+    await expect(page.locator('#annot-width-presets [data-width-slot="0"]')).toHaveAttribute('data-width-value', '3.5');
+    await expect(page.locator('#annot-width-presets [data-width-slot="1"]')).toHaveAttribute('data-width-value', '9');
+    await expect(page.locator('#annot-width-presets [data-width-slot="2"]')).toHaveAttribute('data-width-value', '14');
     await expect(page.locator('#annot-text-size-control')).toBeHidden();
     // Per-tool color and width memory: select magenta + thick, then check pen still has blue + medium.
     await page.click('#annot-palette [data-color-slot="4"]');
@@ -732,28 +899,71 @@ test.describe('M1 browser E2E', () => {
 
     await page.reload();
     await waitForPageImage(page, 1);
-    await page.evaluate(() => window.scrollTo(0, 0));
     await page.waitForFunction(() => document.getElementById('annot-count')?.getAttribute('data-count') === '3');
+    await page.waitForFunction(() => document.getElementById('annot-drawing')?.getAttribute('data-ready') === '1');
     expect(await paintedPixels(page)).toBeGreaterThan(100);
+    expectFitsViewport(await fitMetrics(page));
 
-    // 5b) Hand/palm mode pans the page without creating annotation elements.
-    await page.evaluate(() => window.scrollTo(0, 0));
+    // Zooming rescales the page and canvases without shifting annotation positions.
+    const centerBeforeZoom = await paintedCenter(page);
+    await page.click('#zoom-in-btn');
+    await expect(page.locator('#zoom-indicator')).toHaveText('125%');
+    await expect.poll(async () => (await paintedCenter(page)).width).toBeGreaterThan(centerBeforeZoom.width * 1.2);
+    const centerAfterZoom = await paintedCenter(page);
+    expect(centerAfterZoom.width).toBeGreaterThan(centerBeforeZoom.width * 1.2);
+    expect(centerAfterZoom.height).toBeGreaterThan(centerBeforeZoom.height * 1.2);
+    expect(Math.abs(centerAfterZoom.x - centerBeforeZoom.x)).toBeLessThan(0.02);
+    expect(Math.abs(centerAfterZoom.y - centerBeforeZoom.y)).toBeLessThan(0.02);
+    await page.click('#zoom-fit-btn');
+    await expect(page.locator('#zoom-indicator')).toHaveText('100%');
+    await expect.poll(async () => Math.abs((await paintedCenter(page)).width - centerBeforeZoom.width)).toBeLessThanOrEqual(1);
+    const centerAfterReset = await paintedCenter(page);
+    expect(Math.abs(centerAfterReset.x - centerBeforeZoom.x)).toBeLessThan(0.02);
+    expect(Math.abs(centerAfterReset.y - centerBeforeZoom.y)).toBeLessThan(0.02);
+
+    // Legacy marker width defaults migrate, while custom pen widths are preserved.
+    await page.evaluate(() => {
+      const key = 'nekono-annotation-settings';
+      const s = JSON.parse(localStorage.getItem(key) || '{}');
+      s.widths = { ...(s.widths || {}), pen: [2, 4, 10], marker: [12, 24, 36] };
+      s.widthSlots = { ...(s.widthSlots || {}), pen: 1, marker: 1 };
+      localStorage.setItem(key, JSON.stringify(s));
+    });
+    await page.reload();
+    await waitForPageImage(page, 1);
+    await page.waitForFunction(() => document.getElementById('annot-count')?.getAttribute('data-count') === '3');
+    await page.waitForFunction(() => document.getElementById('annot-drawing')?.getAttribute('data-ready') === '1');
+    await page.click('[data-tool="marker"]');
+    await expect(page.locator('#annot-width-presets [data-width-slot="0"]')).toHaveAttribute('data-width-value', '3.5');
+    await expect(page.locator('#annot-width-presets [data-width-slot="1"]')).toHaveAttribute('data-width-value', '9');
+    await expect(page.locator('#annot-width-presets [data-width-slot="2"]')).toHaveAttribute('data-width-value', '14');
+    expect(await page.evaluate(() => JSON.parse(localStorage.getItem('nekono-annotation-settings') || '{}').widths)).toEqual({ pen: [2, 4, 10], marker: [3.5, 9, 14] });
+    await page.click('[data-tool="pen"]');
+    await expect(page.locator('#annot-width-presets [data-width-slot="2"]')).toHaveAttribute('data-width-value', '10');
+
+    // 5b) Hand/palm mode pans the zoomed page stage without creating annotation elements.
+    await page.click('#zoom-in-btn');
+    await page.click('#zoom-in-btn');
+    await expect(page.locator('#zoom-indicator')).toHaveText('156%');
+    await expect.poll(async () => (await fitMetrics(page)).stageScrollHeight).toBeGreaterThan((await fitMetrics(page)).stageClientHeight);
     await page.click('[data-tool="hand"]');
     await expect(page.locator('[data-tool="hand"]')).toHaveAttribute('aria-pressed', 'true');
     await expect(page.locator('#annot-drawing')).toHaveCSS('cursor', 'grab');
     await expect(page.locator('#brush-cursor')).toBeHidden();
-    const handBox = await page.locator('#annot-drawing').boundingBox();
-    expect(handBox).toBeTruthy();
-    const hb = handBox!;
-    const handStartX = hb.x + hb.width / 2;
-    const handStartY = hb.y + Math.min(hb.height / 2, 280);
+    const stageBox = await page.locator('#page-stage').boundingBox();
+    expect(stageBox).toBeTruthy();
+    const stb = stageBox!;
+    const scrollTopBefore = await page.locator('#page-stage').evaluate((el) => el.scrollTop);
+    const handStartX = stb.x + stb.width / 2;
+    const handStartY = stb.y + stb.height / 2;
     await page.mouse.move(handStartX, handStartY);
     await page.mouse.down();
-    await page.mouse.move(handStartX, handStartY - 180, { steps: 6 });
+    await page.mouse.move(handStartX, handStartY - 160, { steps: 6 });
     await page.mouse.up();
-    await expect.poll(() => page.evaluate(() => window.scrollY)).toBeGreaterThan(0);
+    await expect.poll(() => page.locator('#page-stage').evaluate((el) => el.scrollTop)).toBeGreaterThan(scrollTopBefore);
     await expect(page.locator('#annot-count')).toHaveAttribute('data-count', '3');
-    await page.evaluate(() => window.scrollTo(0, 0));
+    await page.click('#zoom-fit-btn');
+    await expect(page.locator('#zoom-indicator')).toHaveText('100%');
 
     // 6) Open-books dropdown: switch between two books and close items from the list.
     await page.click('#close-viewer');
