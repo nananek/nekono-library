@@ -24,6 +24,8 @@ deploy/                    docker compose、serve.json、config/（*.env.example
 
 ## セットアップ（Docker Compose）
 
+Docker Compose v2.24 以降が必要です（`env_file` の `format: raw` を使用するため）。
+
 1. 非秘密の設定は `deploy/config/*.env.example` から `deploy/config/*.env` を作り、秘密情報は `deploy/secret/` にファイルを分けて 0600 で置きます。`deploy/volumes/`、`deploy/secret/`、`deploy/config/*.env` は Git の対象外です。
 
    ```sh
@@ -65,7 +67,7 @@ deploy/                    docker compose、serve.json、config/（*.env.example
 
    `app` は `ghcr.io/nananek/nekono-library:latest` を使います。ローカルの `server` をビルドして同じ compose で動かす場合は、先に `docker build -t ghcr.io/nananek/nekono-library:latest server` でイメージを差し替えてください。
 
-`app`・`db`・`storage` は `network_mode: "none"` で、共有ボリューム上の UDS だけで通信します。外部ネットワークを持つのは `tailscale` と、そのネットワーク名前空間を共有して 80→443 リダイレクトを担う `redirect-https` だけです。
+`app`・`db`・`storage` は `network_mode: "none"` で、共有ボリューム上の UDS だけで通信します。外部ネットワークを持つのは `tailscale` と、そのネットワーク名前空間を共有して 80→443 リダイレクトを担う `redirect-https` だけです。`app` は UDS 共有のため `group_add: ["0"]` で補助グループ 0 を保持し、降権後もそのグループを残します。
 
 パスキーを失ったときはホストの CLI でパスキーとセッションを消し、パスワードログインに戻せます。
 

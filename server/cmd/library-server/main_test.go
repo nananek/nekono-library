@@ -96,3 +96,54 @@ func TestClearPasskeysCLI(t *testing.T) {
 		t.Fatalf("password login after clear: %v", err)
 	}
 }
+
+func TestPlanDropPrivsNonRootSkipsPrivilegeChanges(t *testing.T) {
+	t.Setenv("LISTEN_UDS", "/tmp/custom/library.sock")
+	t.Setenv("LIBRARY_CACHE", "/tmp/custom-cache")
+	plan, err := planDropPrivs(10001, []string{"10001:10001", "--", "/usr/local/bin/library-server", "help"})
+	if err != nil {
+		t.Fatalf("planDropPrivs: %v", err)
+	}
+	if plan.drop {
+		t.Fatal("non-root process must not attempt privilege changes")
+	}
+	if len(plan.dirs) != 0 {
+		t.Fatalf("non-root dirs=%v", plan.dirs)
+	}
+	if len(plan.cmd) != 2 || plan.cmd[0] != "/usr/local/bin/library-server" || plan.cmd[1] != "help" {
+		t.Fatalf("non-root cmd=%v", plan.cmd)
+	}
+}
+
+func TestPlanDropPrivsRootPlansOwnershipAndDrop(t *testing.T) {
+	t.Setenv("LISTEN_UDS", "/tmp/custom/library.sock")
+	t.Setenv("LIBRARY_CACHE", "/tmp/custom-cache")
+	plan, err := planDropPrivs(0, []string{"10001:10001", "--", "/usr/local/bin/library-server"})
+	if err != nil {
+		t.Fatalf("planDropPrivs: %v", err)
+	}
+	if !plan.drop || plan.uid != 10001 || plan.gid != 10001 {
+		t.Fatalf("root plan=%+v", plan)
+	}
+	wantDirs := []string{"/run/library", "/var/cache/library", "/tmp/custom", "/tmp/custom-cache"}
+	if len(plan.dirs) != len(wantDirs) {
+		t.Fatalf("root dirs=%v", plan.dirs)
+	}
+	for i, want := range wantDirs {
+		if plan.dirs[i] != want {
+			t.Fatalf("root dirs=%v want %v", plan.dirs, wantDirs)
+		}
+	}
+}
+
+func TestPlanDropPrivsValidation(t *testing.T) {
+	if _, err := planDropPrivs(0, []string{"10001:10001", "help"}); err == nil {
+		t.Fatal("expected usage error without --")
+	}
+	if _, err := planDropPrivs(0, []string{"10001", "--", "help"}); err == nil {
+		t.Fatal("expected error for malformed uid:gid")
+	}
+	if _, err := planDropPrivs(0, []string{"x:10001", "--", "help"}); err == nil {
+		t.Fatal("expected error for non-numeric uid")
+	}
+}

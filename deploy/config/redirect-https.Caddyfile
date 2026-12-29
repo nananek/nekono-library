@@ -1,4 +1,6 @@
-auto_https off
+{
+	auto_https off
+}
 :80 {
-    redir https://{host}{uri} permanent
+	redir https://{host}{uri} permanent
 }
