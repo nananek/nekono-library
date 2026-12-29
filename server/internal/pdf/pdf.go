@@ -3,6 +3,7 @@ package pdf
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"image"
@@ -11,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"unicode"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"github.com/gen2brain/go-fitz"
@@ -112,7 +114,51 @@ func safeContent(p ledpdf.Page) (out []ledpdf.Text) {
 			out = nil
 		}
 	}()
-	return p.Content().Text
+	return extractText(p)
+}
+
+func decodePDFString(s string) string {
+	if s == "" {
+		return s
+	}
+	b := []byte(s)
+	if len(b) >= 2 {
+		switch {
+		case b[0] == 0xFE && b[1] == 0xFF:
+			return decodeUTF16(b[2:], binary.BigEndian)
+		case b[0] == 0xFF && b[1] == 0xFE:
+			return decodeUTF16(b[2:], binary.LittleEndian)
+		}
+	}
+	if utf8.ValidString(s) {
+		return s
+	}
+	fallback := strings.ToValidUTF8(s, "\uFFFD")
+	if len(b)%2 == 0 {
+		be := decodeUTF16(b, binary.BigEndian)
+		if badTextRunes(be) < badTextRunes(fallback) {
+			return be
+		}
+	}
+	return fallback
+}
+
+func decodeUTF16(b []byte, order binary.ByteOrder) string {
+	u := make([]uint16, len(b)/2)
+	for i := range u {
+		u[i] = order.Uint16(b[2*i:])
+	}
+	return string(utf16.Decode(u))
+}
+
+func badTextRunes(s string) int {
+	n := 0
+	for _, r := range s {
+		if r == utf8.RuneError || (unicode.IsControl(r) && r != '\t' && r != '\n' && r != '\r') {
+			n++
+		}
+	}
+	return n
 }
 
 func convertBookmarks(bms []pdfcpu.Bookmark, pageCount int) []Outline {
@@ -144,7 +190,11 @@ func layoutChars(chars []ledpdf.Text, pageW, pageH float64) (string, []model.Wor
 		if c.S == "" {
 			continue
 		}
-		list = append(list, charCluster{ch: c, run: []rune(c.S)})
+		decoded := decodePDFString(c.S)
+		if decoded == "" {
+			continue
+		}
+		list = append(list, charCluster{ch: c, run: []rune(decoded)})
 	}
 	if len(list) == 0 {
 		return "", nil
