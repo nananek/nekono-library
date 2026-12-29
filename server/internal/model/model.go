@@ -1,0 +1,154 @@
+package model
+
+import (
+	"encoding/json"
+	"fmt"
+	"time"
+)
+
+type Word struct {
+	Off int     `json:"off"`
+	Len int     `json:"len"`
+	X   float64 `json:"x"`
+	Y   float64 `json:"y"`
+	W   float64 `json:"w"`
+	H   float64 `json:"h"`
+}
+
+func (w Word) MarshalJSON() ([]byte, error) {
+	return json.Marshal([6]float64{float64(w.Off), float64(w.Len), w.X, w.Y, w.W, w.H})
+}
+
+func (w *Word) UnmarshalJSON(b []byte) error {
+	var a [6]float64
+	if err := json.Unmarshal(b, &a); err != nil {
+		return err
+	}
+	w.Off = int(a[0])
+	w.Len = int(a[1])
+	w.X, w.Y, w.W, w.H = a[2], a[3], a[4], a[5]
+	return nil
+}
+
+type Book struct {
+	ID         string    `json:"id"`
+	Title      string    `json:"title"`
+	Author     string    `json:"author"`
+	FolderID   *string   `json:"folder_id"`
+	SourceKind string    `json:"source_kind"`
+	SHA256     string    `json:"sha256"`
+	PageCount  int       `json:"page_count"`
+	CoverPath  string    `json:"cover_path"`
+	Lang       string    `json:"lang"`
+	Meta       any       `json:"meta"`
+	Tags       []string  `json:"tags,omitempty"`
+	CreatedAt  time.Time `json:"created_at"`
+	UpdatedAt  time.Time `json:"updated_at"`
+}
+
+type Page struct {
+	BookID       string          `json:"book_id"`
+	Idx          int             `json:"idx"`
+	WidthPt      float64         `json:"width_pt"`
+	HeightPt     float64         `json:"height_pt"`
+	BgRef        json.RawMessage `json:"bg_ref"`
+	Text         string          `json:"text"`
+	SearchText   string          `json:"search_text"`
+	TextSource   string          `json:"text_source"`
+	TextRevision int             `json:"text_revision"`
+	Words        []Word          `json:"words"`
+}
+
+type Folder struct {
+	ID       string  `json:"id"`
+	ParentID *string `json:"parent_id"`
+	Name     string  `json:"name"`
+	SortKey  string  `json:"sort_key"`
+}
+
+type OutlineNode struct {
+	ID       string        `json:"id"`
+	ParentID *string       `json:"parent_id"`
+	Title    string        `json:"title"`
+	PageIdx  int           `json:"page_idx"`
+	SortKey  string        `json:"sort_key"`
+	Children []OutlineNode `json:"children,omitempty"`
+}
+
+type Job struct {
+	ID         string     `json:"id"`
+	Kind       string     `json:"kind"`
+	Args       any        `json:"args"`
+	State      string     `json:"state"`
+	Progress   int        `json:"progress"`
+	Error      string     `json:"error,omitempty"`
+	Result     any        `json:"result,omitempty"`
+	CreatedAt  time.Time  `json:"created_at"`
+	StartedAt  *time.Time `json:"started_at"`
+	FinishedAt *time.Time `json:"finished_at"`
+}
+
+type Upload struct {
+	ID          string                    `json:"id"`
+	State       string                    `json:"state"`
+	Filename    string                    `json:"filename"`
+	Size        int64                     `json:"size"`
+	SHA256      string                    `json:"sha256"`
+	Received    int64                     `json:"received"`
+	ObjectKey   string                    `json:"object_key"`
+	Metadata    map[string]any            `json:"metadata"`
+	JobID       *string                   `json:"job_id"`
+	ExpiresAt   time.Time                 `json:"expires_at"`
+	CreatedAt   time.Time                 `json:"created_at"`
+	ChunkSize   int64                     `json:"chunk_size"`
+	MultipartID string                    `json:"-"`
+	Parts       map[string]UploadPartInfo `json:"-"`
+}
+
+type UploadPartInfo struct {
+	ETag string `json:"etag"`
+	Size int64  `json:"size"`
+}
+
+type Passkey struct {
+	ID             string     `json:"id"`
+	UserID         string     `json:"user_id"`
+	CredentialID   []byte     `json:"-"`
+	PublicKey      []byte     `json:"-"`
+	SignCount      uint32     `json:"sign_count"`
+	Transports     string     `json:"transports"`
+	AAGUID         []byte     `json:"-"`
+	BackupEligible bool       `json:"backup_eligible"`
+	BackupState    bool       `json:"backup_state"`
+	Label          string     `json:"label"`
+	CreatedAt      time.Time  `json:"created_at"`
+	LastUsedAt     *time.Time `json:"last_used_at"`
+}
+
+type Session struct {
+	ID        string     `json:"id"`
+	UserID    string     `json:"user_id"`
+	CreatedAt time.Time  `json:"created_at"`
+	ExpiresAt time.Time  `json:"expires_at"`
+	LastSeen  time.Time  `json:"last_seen_at"`
+	RevokedAt *time.Time `json:"revoked_at"`
+	UserAgent string     `json:"user_agent"`
+}
+
+type Hit struct {
+	BookID      string  `json:"book_id"`
+	BookTitle   string  `json:"book_title"`
+	Page        int     `json:"page"`
+	Text        string  `json:"text"`
+	Snippet     string  `json:"snippet"`
+	MatchOffset int     `json:"match_offset"`
+	MatchLen    int     `json:"match_len"`
+	ViewerURL   string  `json:"viewer_url"`
+	Score       float64 `json:"score"`
+	WordBoxes   []Word  `json:"word_boxes,omitempty"`
+	FolderID    *string `json:"folder_id,omitempty"`
+}
+
+func ViewerURL(bookID string, page int) string {
+	return fmt.Sprintf("#/doc/%s/%d", bookID, page)
+}
