@@ -3,48 +3,40 @@ services:
     image: tailscale/tailscale:v1.106.6
     hostname: library
     cap_add: [NET_ADMIN, NET_RAW]
-    environment:
-      - TS_STATE_DIR=/var/lib/tailscale
-      - TS_SERVE_CONFIG=/config/serve.json
-      - TS_AUTHKEY=${TS_AUTHKEY:-}
+    env_file:
+      - path: ./config/tailscale.env
+        format: raw
+      - path: ./secret/tailscale.env
+        format: raw
     volumes:
-      - ./tailscale_state:/var/lib/tailscale
+      - ./volumes/tailscale:/var/lib/tailscale
       - ./serve.json:/config/serve.json:ro
       - run-edge:/run/library
       - /dev/net/tun:/dev/net/tun
     restart: unless-stopped
 
-  caddy:
+  redirect-https:
     image: caddy:2.10-alpine
-    network_mode: service:tailscale
+    network_mode: "service:tailscale"
     depends_on: [tailscale]
     volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./config/redirect-https.Caddyfile:/etc/caddy/Caddyfile:ro
     restart: unless-stopped
 
   app:
-    build: ../server
-    network_mode: none
+    image: ghcr.io/nananek/nekono-library:latest
+    network_mode: "none"
     group_add: ["0"]
     depends_on:
       db:
         condition: service_healthy
       storage:
         condition: service_started
-    environment:
-      - LIBRARY_RP_ID=${LIBRARY_RP_ID}
-      - LIBRARY_ORIGIN=${LIBRARY_ORIGIN}
-      - LIBRARY_USERNAME=${LIBRARY_USERNAME}
-      - LIBRARY_PASSWORD_HASH=${LIBRARY_PASSWORD_HASH}
-      - DATABASE_DSN=host=/var/run/postgresql user=library dbname=library sslmode=disable
-      - LISTEN_UDS=/run/library/app.sock
-      - LIBRARY_CACHE=/var/cache/library
-      - S3_SOCKET=/run/storage/s3.sock
-      - S3_ENDPOINT=http://storage
-      - S3_REGION=library
-      - S3_BUCKET=library
-      - S3_ACCESS_KEY=${S3_ACCESS_KEY}
-      - S3_SECRET_KEY=${S3_SECRET_KEY}
+    env_file:
+      - path: ./config/app.env
+        format: raw
+      - path: ./secret/app.env
+        format: raw
     volumes:
       - run-edge:/run/library
       - pg-socket:/var/run/postgresql
@@ -54,22 +46,21 @@ services:
 
   db:
     image: groonga/pgroonga:4.1.1-debian-17
-    network_mode: none
+    network_mode: "none"
     command:
       - postgres
       - -c
       - listen_addresses=
       - -c
       - unix_socket_directories=/var/run/postgresql
-    environment:
-      - POSTGRES_DB=library
-      - POSTGRES_USER=library
-      - POSTGRES_HOST_AUTH_METHOD=trust
+    env_file:
+      - path: ./config/db.env
+        format: raw
     volumes:
-      - pg-data:/var/lib/postgresql/data
+      - ./volumes/postgres:/var/lib/postgresql/data
       - pg-socket:/var/run/postgresql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U library -d library -h /var/run/postgresql"]
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB -h /var/run/postgresql"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -77,24 +68,19 @@ services:
 
   storage:
     image: ghcr.io/versity/versitygw:v1.12.0
-    network_mode: none
+    network_mode: "none"
     entrypoint: ["/bin/sh", "-c", "umask 007; exec /usr/local/bin/docker-entrypoint.sh"]
-    environment:
-      ROOT_ACCESS_KEY: ${S3_ACCESS_KEY}
-      ROOT_SECRET_KEY: ${S3_SECRET_KEY}
-      VGW_REGION: library
-      VGW_PORT: /run/storage/s3.sock
-      VGW_BACKEND: posix
-      VGW_BACKEND_ARG: /data
-      VGW_FSYNC: "true"
+    env_file:
+      - path: ./config/storage.env
+        format: raw
+      - path: ./secret/storage.env
+        format: raw
     volumes:
-      - storage-data:/data
+      - ./volumes/versitygw:/data
       - storage-socket:/run/storage
     restart: unless-stopped
 
 volumes:
-  pg-data:
-  storage-data:
   app-cache:
   run-edge:
   pg-socket:

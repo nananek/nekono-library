@@ -19,22 +19,55 @@ server/                    Go 単一バイナリ
   internal/importer/       中身判定、PDF / .goodnotes / スキャン本 ZIP 解析
   internal/search/         正規化と PGroonga 検索
   internal/web/static/     ビルド不要の ES モジュール PWA
-deploy/                    docker compose、Caddyfile、serve.json、.env.example
+deploy/                    docker compose、serve.json、config/（*.env.example と Caddyfile）、secret/*.env（Git 対象外）
 ```
 
 ## セットアップ（Docker Compose）
 
-1. `deploy/.env.example` を `deploy/.env` にコピーし、値を埋めます。`.env` は 0600 で管理してください。
-2. パスワードハッシュを生成します（平文は保存しません）。
+Docker Compose v2.30 以降が必要です（`env_file` の `format: raw` を使用するため）。
+
+1. 非秘密の設定は `deploy/config/*.env.example` から `deploy/config/*.env` を作り、秘密情報は `deploy/secret/` にファイルを分けて 0600 で置きます。`deploy/volumes/`、`deploy/secret/`、`deploy/config/*.env` は Git の対象外です。
+
+   ```sh
+   cp deploy/config/app.env.example deploy/config/app.env
+   cp deploy/config/db.env.example deploy/config/db.env
+   cp deploy/config/storage.env.example deploy/config/storage.env
+   cp deploy/config/tailscale.env.example deploy/config/tailscale.env
+   mkdir -p deploy/secret
+   cat > deploy/secret/app.env <<'EOF'
+   LIBRARY_PASSWORD_HASH=replace
+   S3_ACCESS_KEY=library
+   S3_SECRET_KEY=replace-with-a-long-random-secret
+   EOF
+   cat > deploy/secret/storage.env <<'EOF'
+   ROOT_ACCESS_KEY=library
+   ROOT_SECRET_KEY=replace-with-a-long-random-secret
+   EOF
+   cat > deploy/secret/tailscale.env <<'EOF'
+   TS_AUTHKEY=
+   EOF
+   chmod 600 deploy/secret/*.env
+   ```
+
+   - `deploy/config/app.env`: WebAuthn の RP ID / Origin、ログインユーザー名、DB DSN、UDS とキャッシュのパス、S3 の接続先。
+   - `deploy/secret/app.env`: `LIBRARY_PASSWORD_HASH`、`S3_ACCESS_KEY`、`S3_SECRET_KEY`。
+   - `deploy/config/db.env`: PostgreSQL の DB 名・ユーザー名・認証方式。
+   - `deploy/config/storage.env`: `VGW_*` の非秘密設定。`deploy/secret/storage.env` の `ROOT_ACCESS_KEY` / `ROOT_SECRET_KEY` は `app.env` の S3 キーと同じ値にします。
+   - `deploy/config/tailscale.env`: Tailscale の状態ディレクトリと serve 設定。`deploy/secret/tailscale.env` の `TS_AUTHKEY` は既存状態を再利用する間は空でも構いません。
+
+   永続データは `deploy/volumes/postgres`、`deploy/volumes/versitygw`、`deploy/volumes/tailscale` のバインドマウントに置かれます。Compose の `${...}` 補間は秘密情報には使いません。
+2. パスワードハッシュを生成します（平文は保存もログ出力もしません）。
 
    ```sh
    printf '%s\n' 'your-password' | docker compose -f deploy/docker-compose.yml run --rm -T app hash-password
    ```
 
-   出力された `$argon2id$...` を `LIBRARY_PASSWORD_HASH` に設定します（`$` は Compose の変数展開に注意し、必要なら単一引用符で囲みます）。
-3. `docker compose -f deploy/docker-compose.yml up -d --build`
+   出力された `$argon2id$...` を `deploy/secret/app.env` の `LIBRARY_PASSWORD_HASH` に設定します。各 `env_file` は `format: raw` で読み込むため、`$` はそのまま書きます。
+3. `docker compose -f deploy/docker-compose.yml up -d`
 
-`app`・`db`・`storage` は `network_mode: none` で、共有ボリューム上の UDS だけで通信します。外部ネットワークを持つのは `tailscale` と、そのネットワーク名前空間を共有する `caddy` だけです。
+   `app` は `ghcr.io/nananek/nekono-library:latest` を使います。ローカルの `server` をビルドして同じ compose で動かす場合は、先に `docker build -t ghcr.io/nananek/nekono-library:latest server` でイメージを差し替えてください。
+
+`app`・`db`・`storage` は `network_mode: "none"` で、共有ボリューム上の UDS だけで通信します。外部ネットワークを持つのは `tailscale` と、そのネットワーク名前空間を共有して 80→443 リダイレクトを担う `redirect-https` だけです。`app` は UDS 共有のため `group_add: ["0"]` で補助グループ 0 を保持し、降権後もそのグループを残します。
 
 パスキーを失ったときはホストの CLI でパスキーとセッションを消し、パスワードログインに戻せます。
 
@@ -54,7 +87,18 @@ docker compose -f deploy/docker-compose.yml exec app /usr/local/bin/library-serv
 | `S3_SOCKET` / `S3_ENDPOINT` / `S3_REGION` / `S3_BUCKET` / `S3_ACCESS_KEY` / `S3_SECRET_KEY` | VersityGW 接続 |
 | `LIBRARY_STORAGE_BACKEND=local` / `LIBRARY_STORAGE_DIR` | 開発用ローカルディレクトリ実装 |
 
-`LIBRARY_USERNAME` か `LIBRARY_PASSWORD_HASH` が未設定・不正な形式のときは起動しません。
+`LIBRARY_USERNAME` か `LIBRARY_PASSWORD_HASH` が未設定・不正な形式のときは起動しません。本番 compose では、非秘密の設定を `deploy/config/<対象>.env`、秘密情報を `deploy/secret/<対象>.env` に分けて置きます。
+
+## バックアップ
+
+永続化対象は次の4つです。
+
+- `deploy/volumes/postgres`: PostgreSQL のデータ。`docker compose -f deploy/docker-compose.yml exec db sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB"'` などで論理バックアップを取るか、停止後にディレクトリをコピーします。
+- `deploy/volumes/versitygw`: VersityGW のオブジェクト。`rsync -aX` や `tar --xattrs` など、ユーザー xattr を保持する方法でコピーします。xattr を失うと ETag や Content-Type が失われます。
+- `deploy/volumes/tailscale`: Tailscale のノード状態。
+- `deploy/secret/`: `*.env` の秘密情報（0600）。DB・ストレージとは別に安全な場所へ保管します。
+
+`app-cache` は再生成できるため対象外です。`run-edge`、`pg-socket`、`storage-socket` も一時ソケット用で対象外です。
 
 ## CLI
 
@@ -65,6 +109,8 @@ library-server                          # HTTP サーバーとジョブワーカ
 ```
 
 ## Docker イメージ
+
+実行イメージは `gcr.io/distroless/cc-debian12` ベースで、shell や `docker-entrypoint.sh` を含みません。`ENTRYPOINT` は `/usr/local/bin/library-server` を直接起動し、root で起動後に `/run/library` と `/var/cache/library` の所有権を整えて uid/gid `10001:10001` へ降権します。`/usr/local/bin/library-server` 以外の CLI も同じエントリポイント経由で実行できます。
 
 GitHub Actions で `main` への push と `v*` タグの push 時に `ghcr.io/nananek/nekono-library` へイメージを push します。Pull Request ではビルドのみ行います。
 

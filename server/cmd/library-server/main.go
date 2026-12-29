@@ -62,23 +62,33 @@ func main() {
 	}
 }
 
-// runDropPrivs adjusts volume directory ownership and execs the command with
-// the given uid:gid. It is used by the container entrypoint to run as non-root.
-func runDropPrivs(args []string) error {
+type dropPrivsPlan struct {
+	drop bool
+	uid  int
+	gid  int
+	dirs []string
+	cmd  []string
+}
+
+func planDropPrivs(euid int, args []string) (dropPrivsPlan, error) {
 	if len(args) < 3 || args[1] != "--" {
-		return errors.New("usage: library-server drop-privs uid:gid -- command [args...]")
+		return dropPrivsPlan{}, errors.New("usage: library-server drop-privs uid:gid -- command [args...]")
+	}
+	plan := dropPrivsPlan{cmd: args[2:]}
+	if euid != 0 {
+		return plan, nil
 	}
 	parts := strings.SplitN(args[0], ":", 2)
 	if len(parts) != 2 {
-		return errors.New("expected uid:gid")
+		return dropPrivsPlan{}, errors.New("expected uid:gid")
 	}
 	uid, err := strconv.Atoi(parts[0])
 	if err != nil {
-		return err
+		return dropPrivsPlan{}, err
 	}
 	gid, err := strconv.Atoi(parts[1])
 	if err != nil {
-		return err
+		return dropPrivsPlan{}, err
 	}
 	dirs := []string{"/run/library", "/var/cache/library"}
 	if d := os.Getenv("LISTEN_UDS"); d != "" {
@@ -87,30 +97,46 @@ func runDropPrivs(args []string) error {
 	if d := os.Getenv("LIBRARY_CACHE"); d != "" {
 		dirs = append(dirs, d)
 	}
-	for _, d := range dirs {
-		if d == "" || d == "." || d == "/" {
-			continue
-		}
-		_ = os.MkdirAll(d, 0o775)
-		_ = os.Chown(d, uid, gid)
-		_ = os.Chmod(d, 0o775)
-	}
-	cmd := args[2:]
-	groups, err := syscall.Getgroups()
+	plan.drop = true
+	plan.uid = uid
+	plan.gid = gid
+	plan.dirs = dirs
+	return plan, nil
+}
+
+// runDropPrivs adjusts volume directory ownership and execs the command with
+// the given uid:gid. When already running as non-root it skips privilege
+// changes and executes the command directly.
+func runDropPrivs(args []string) error {
+	plan, err := planDropPrivs(os.Geteuid(), args)
 	if err != nil {
-		groups = nil
-	}
-	groups = appendUniqueGroup(groups, gid)
-	if err := syscall.Setgroups(groups); err != nil {
 		return err
 	}
-	if err := syscall.Setgid(gid); err != nil {
-		return err
+	if plan.drop {
+		for _, d := range plan.dirs {
+			if d == "" || d == "." || d == "/" {
+				continue
+			}
+			_ = os.MkdirAll(d, 0o775)
+			_ = os.Chown(d, plan.uid, plan.gid)
+			_ = os.Chmod(d, 0o775)
+		}
+		groups, err := syscall.Getgroups()
+		if err != nil {
+			groups = nil
+		}
+		groups = appendUniqueGroup(groups, plan.gid)
+		if err := syscall.Setgroups(groups); err != nil {
+			return err
+		}
+		if err := syscall.Setgid(plan.gid); err != nil {
+			return err
+		}
+		if err := syscall.Setuid(plan.uid); err != nil {
+			return err
+		}
 	}
-	if err := syscall.Setuid(uid); err != nil {
-		return err
-	}
-	return syscall.Exec(cmd[0], cmd, os.Environ())
+	return syscall.Exec(plan.cmd[0], plan.cmd, os.Environ())
 }
 
 func appendUniqueGroup(groups []int, gid int) []int {
