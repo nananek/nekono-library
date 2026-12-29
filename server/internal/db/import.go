@@ -127,6 +127,22 @@ func (s *Store) PersistImportedBook(ctx context.Context, input ImportBookInput, 
 	if err := insertOutlineTx(ctx, tx, bookID, parsed.Outline, nil, "0000"); err != nil {
 		return "", false, err
 	}
+	for _, el := range parsed.Elements {
+		if el.ElemID == "" {
+			continue
+		}
+		data, _ := json.Marshal(el.Data)
+		if len(data) == 0 || string(data) == "null" {
+			data = []byte("{}")
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO elements(book_id, page_idx, elem_id, kind, data, lww_counter, lww_hash, deleted, updated_at)
+			VALUES($1::uuid, $2, $3::uuid, $4, $5, $6, $7, false, now())
+			ON CONFLICT (book_id, page_idx, elem_id) DO UPDATE SET kind=EXCLUDED.kind, data=EXCLUDED.data,
+			lww_counter=EXCLUDED.lww_counter, lww_hash=EXCLUDED.lww_hash, deleted=false, updated_at=now()`,
+			bookID, el.PageIdx, el.ElemID, el.Kind, data, int64(el.LWWCounter), el.LWWHash); err != nil {
+			return "", false, fmt.Errorf("insert element %s: %w", el.ElemID, err)
+		}
+	}
 	allTags := append([]string{}, input.Tags...)
 	allTags = append(allTags, parsed.Tags...)
 	seen := map[string]bool{}

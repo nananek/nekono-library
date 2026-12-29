@@ -1,13 +1,23 @@
 package auth
 
 import (
+	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"net/http/httptest"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/fxamacker/cbor/v2"
 	"github.com/google/uuid"
 
 	"github.com/nananek/nekono-library/server/internal/model"
@@ -75,7 +85,17 @@ func (f *fakeStore) InsertPasskey(_ context.Context, p model.Passkey) error {
 	return nil
 }
 
-func (f *fakeStore) UpdatePasskeyUsage(_ context.Context, _ string, _ uint32, _, _ bool, _ time.Time) error {
+func (f *fakeStore) UpdatePasskeyUsage(_ context.Context, id string, signCount uint32, backupEligible, backupState bool, usedAt time.Time) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := range f.passkeys {
+		if f.passkeys[i].ID == id {
+			f.passkeys[i].SignCount = signCount
+			f.passkeys[i].BackupEligible = backupEligible
+			f.passkeys[i].BackupState = backupState
+			f.passkeys[i].LastUsedAt = &usedAt
+		}
+	}
 	return nil
 }
 
@@ -321,5 +341,160 @@ func TestRateLimiter(t *testing.T) {
 	rl.Reset("k")
 	if !rl.Allow("k") {
 		t.Fatal("reset failed")
+	}
+}
+
+type softAuthenticator struct {
+	key     *ecdsa.PrivateKey
+	credID  []byte
+	userID  []byte
+	rpID    string
+	origin  string
+	signCnt uint32
+}
+
+func newSoftAuthenticator(t *testing.T, rpID, origin string, userID []byte) *softAuthenticator {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	credID := make([]byte, 16)
+	if _, err := rand.Read(credID); err != nil {
+		t.Fatal(err)
+	}
+	return &softAuthenticator{key: key, credID: credID, userID: userID, rpID: rpID, origin: origin}
+}
+
+func (a *softAuthenticator) coseKey(t *testing.T) []byte {
+	t.Helper()
+	x := make([]byte, 32)
+	y := make([]byte, 32)
+	a.key.PublicKey.X.FillBytes(x)
+	a.key.PublicKey.Y.FillBytes(y)
+	m := map[int]any{1: 2, 3: -7, -1: 1, -2: x, -3: y}
+	b, err := cbor.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func (a *softAuthenticator) registrationBody(t *testing.T, challenge []byte) []byte {
+	t.Helper()
+	clientData, _ := json.Marshal(map[string]any{
+		"type": "webauthn.create", "challenge": base64.RawURLEncoding.EncodeToString(challenge),
+		"origin": a.origin, "crossOrigin": false,
+	})
+	rpHash := sha256.Sum256([]byte(a.rpID))
+	authData := append([]byte{}, rpHash[:]...)
+	authData = append(authData, 0x01|0x04|0x40)
+	var sc [4]byte
+	binary.BigEndian.PutUint32(sc[:], 0)
+	authData = append(authData, sc[:]...)
+	authData = append(authData, make([]byte, 16)...) // AAGUID
+	var idLen [2]byte
+	binary.BigEndian.PutUint16(idLen[:], uint16(len(a.credID)))
+	authData = append(authData, idLen[:]...)
+	authData = append(authData, a.credID...)
+	authData = append(authData, a.coseKey(t)...)
+	attObj, err := cbor.Marshal(map[string]any{
+		"fmt": "none", "attStmt": map[string]any{}, "authData": authData,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := json.Marshal(map[string]any{
+		"id":    base64.RawURLEncoding.EncodeToString(a.credID),
+		"rawId": base64.RawURLEncoding.EncodeToString(a.credID),
+		"type":  "public-key",
+		"response": map[string]any{
+			"clientDataJSON":    base64.RawURLEncoding.EncodeToString(clientData),
+			"attestationObject": base64.RawURLEncoding.EncodeToString(attObj),
+		},
+		"clientExtensionResults": map[string]any{},
+	})
+	return body
+}
+
+func (a *softAuthenticator) assertionBody(t *testing.T, challenge []byte) []byte {
+	t.Helper()
+	a.signCnt++
+	clientData, _ := json.Marshal(map[string]any{
+		"type": "webauthn.get", "challenge": base64.RawURLEncoding.EncodeToString(challenge),
+		"origin": a.origin, "crossOrigin": false,
+	})
+	rpHash := sha256.Sum256([]byte(a.rpID))
+	authData := append([]byte{}, rpHash[:]...)
+	authData = append(authData, 0x01|0x04)
+	var sc [4]byte
+	binary.BigEndian.PutUint32(sc[:], a.signCnt)
+	authData = append(authData, sc[:]...)
+	cdHash := sha256.Sum256(clientData)
+	signed := append(append([]byte{}, authData...), cdHash[:]...)
+	digest := sha256.Sum256(signed)
+	sig, err := ecdsa.SignASN1(rand.Reader, a.key, digest[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := json.Marshal(map[string]any{
+		"id":    base64.RawURLEncoding.EncodeToString(a.credID),
+		"rawId": base64.RawURLEncoding.EncodeToString(a.credID),
+		"type":  "public-key",
+		"response": map[string]any{
+			"clientDataJSON":    base64.RawURLEncoding.EncodeToString(clientData),
+			"authenticatorData": base64.RawURLEncoding.EncodeToString(authData),
+			"signature":         base64.RawURLEncoding.EncodeToString(sig),
+			"userHandle":        base64.RawURLEncoding.EncodeToString(a.userID),
+		},
+		"clientExtensionResults": map[string]any{},
+	})
+	return body
+}
+
+func TestWebAuthnRegisterAndLoginSuccess(t *testing.T) {
+	st := newFakeStore()
+	svc := newTestService(t, st)
+	ctx := context.Background()
+	opts, challengeID, err := svc.BeginRegistration(ctx)
+	if err != nil {
+		t.Fatalf("BeginRegistration: %v", err)
+	}
+	auth := newSoftAuthenticator(t, "localhost", "https://localhost", []byte(svc.UserID()))
+	regReq := httptest.NewRequest("POST", "https://localhost/api/v1/auth/passkeys/register/verify", bytes.NewReader(auth.registrationBody(t, opts.Response.Challenge)))
+	regReq.Header.Set("Content-Type", "application/json")
+	pk, err := svc.FinishRegistration(ctx, challengeID, regReq, "Test Key")
+	if err != nil {
+		t.Fatalf("FinishRegistration: %+v", err)
+	}
+	if pk.Label != "Test Key" || len(pk.CredentialID) != len(auth.credID) || len(pk.PublicKey) == 0 {
+		t.Fatalf("stored passkey=%+v", pk)
+	}
+	if len(st.passkeys) != 1 {
+		t.Fatalf("passkeys=%d", len(st.passkeys))
+	}
+	// Password login must now be disabled.
+	if _, _, err := svc.LoginPassword(ctx, "owner", "secret-pass", "ua", "127.0.0.1"); !errors.Is(err, ErrPasskeyRequired) {
+		t.Fatalf("expected passkey required, got %v", err)
+	}
+	loginOpts, loginChallengeID, err := svc.BeginLogin(ctx)
+	if err != nil {
+		t.Fatalf("BeginLogin: %v", err)
+	}
+	loginReq := httptest.NewRequest("POST", "https://localhost/api/v1/auth/passkeys/login/verify", bytes.NewReader(auth.assertionBody(t, loginOpts.Response.Challenge)))
+	loginReq.Header.Set("Content-Type", "application/json")
+	tok, sess, err := svc.FinishLogin(ctx, loginChallengeID, loginReq, "test-agent")
+	if err != nil {
+		t.Fatalf("FinishLogin: %v", err)
+	}
+	if tok == "" || sess.ID == "" {
+		t.Fatalf("session=%+v token=%q", sess, tok)
+	}
+	got, err := svc.Authenticate(ctx, tok)
+	if err != nil || got.ID != sess.ID {
+		t.Fatalf("Authenticate after passkey login: %+v err=%v", got, err)
+	}
+	if st.passkeys[0].SignCount != 1 || st.passkeys[0].LastUsedAt == nil {
+		t.Fatalf("passkey usage not updated: %+v", st.passkeys[0])
 	}
 }

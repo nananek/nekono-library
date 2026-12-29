@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -122,7 +123,11 @@ func appendUniqueGroup(groups []int, gid int) []int {
 }
 
 func runHashPassword() error {
-	reader := bufio.NewReader(os.Stdin)
+	return hashPassword(os.Stdin, os.Stdout)
+}
+
+func hashPassword(r io.Reader, w io.Writer) error {
+	reader := bufio.NewReader(r)
 	line, err := reader.ReadString('\n')
 	if err != nil && line == "" {
 		return errors.New("read password from stdin")
@@ -135,8 +140,8 @@ func runHashPassword() error {
 	if err != nil {
 		return err
 	}
-	fmt.Println(hash)
-	return nil
+	_, err = fmt.Fprintln(w, hash)
+	return err
 }
 
 func runClearPasskeys() error {

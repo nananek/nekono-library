@@ -297,9 +297,12 @@ func (s *Service) FinishRegistration(ctx context.Context, challengeID string, r 
 	}
 	sd := &webauthn.SessionData{
 		Challenge:        string(challenge),
+		RelyingPartyID:   s.cfg.RPID,
+		Origin:           s.cfg.Origin,
 		UserID:           u.WebAuthnID(),
 		Expires:          expires,
 		UserVerification: protocol.VerificationRequired,
+		CredParams:       webauthn.CredentialParametersDefault(),
 	}
 	cred, err := s.wa.FinishRegistration(u, *sd, r)
 	if err != nil {
@@ -366,6 +369,8 @@ func (s *Service) FinishLogin(ctx context.Context, challengeID string, r *http.R
 	}
 	sd := &webauthn.SessionData{
 		Challenge:            string(challenge),
+		RelyingPartyID:       s.cfg.RPID,
+		Origin:               s.cfg.Origin,
 		UserID:               u.WebAuthnID(),
 		Expires:              expires,
 		AllowedCredentialIDs: allowed,

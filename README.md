@@ -75,17 +75,20 @@ CGO_ENABLED=1 go test ./...
 外部サービスを使う統合テストは環境変数で有効になります。
 
 ```sh
-# PostgreSQL + PGroonga (UDS)
+# PostgreSQL + PGroonga (UDS)。Migrate は advisory lock で直列化されるため並列実行のままで通る。
 LIBRARY_TEST_DATABASE_DSN='host=/path/to/socket user=library dbname=library sslmode=disable' \
-  go test ./internal/db ./internal/jobs
-# VersityGW (S3 over UDS)
+  go test ./internal/db ./internal/jobs ./cmd/library-server
+# VersityGW (S3 over UDS)。API の再起動相当（キャッシュ消失後の continue/complete）も確認する。
+LIBRARY_TEST_DATABASE_DSN='host=/path/to/socket user=library dbname=library sslmode=disable' \
 LIBRARY_TEST_S3_SOCKET=/path/to/s3.sock LIBRARY_TEST_S3_ACCESS_KEY=... LIBRARY_TEST_S3_SECRET_KEY=... \
-  go test ./internal/storage
+  go test ./internal/storage ./internal/api
 ```
 
 ## M1 の範囲と既知の差分
 
-- PDF の解析・描画は設計書の UniPDF ではなく、版固定した `pdfcpu`（構造・目次・結合・画像からの PDF 生成）、`ledongthuc/pdf`（座標付きテキスト）、`go-fitz`（MuPDF によるページ描画）で実装しています。UniPDF はライセンスキーなしでは実行時に拒否されるためです。
-- `.goodnotes` は設計書 §6.3 の記述（type 54/55 のページ順、2/6 の背景、65 の目次 LWW、`search/` の手書き認識、`notes/` の RTF テキストボックス、100 ページ単位チャンク）に沿って Go に移植していますが、実ファイル形式の調査結果そのものがリポジトリに無いため、イベントのフィールド配置は互換ヒューリスティックを含みます。注釈のストローク・画像（`notes/` の field 7 / field 1）は M1 では `elements` に保存していません。
-- 書き出しは注釈なし PDF のみです（PDF 原本、`.goodnotes` の背景 PDF 結合、スキャン本は画像からの PDF 生成）。注釈付き書き出しは M2 で実装します。
-- ビューアはページめくり・目次・本文/注釈欄・書き出し・アップロード・ログイン/パスキーに対応する最小構成です。オフライン保存とキャッシュの本格対応は M5 の範囲です。
+- **PDF エンジンの差分**: 設計書 §4 は UniPDF を指定していますが、UniPDF は有効なライセンスキーが無いと実行時に `unipdf license code required` で拒否されるため、このリポジトリでは AGPL 互換の代替として `pdfcpu`（構造・目次・ページ抽出/結合・画像からの PDF 生成）、`ledongthuc/pdf`（座標付きテキスト）、`go-fitz`（MuPDF によるページ描画）を使用しています。設計書は変更していません。ライセンスキーを用意できる環境では `internal/pdf` と `internal/jobs/export.go` の実装を差し替えられます。
+- **`.goodnotes`**: 形式調査メモ（ZIP コンテナ、`index.*.pb` の varint 区切りストリーム、`index.events.pb` のエンベロープ `{1: objectUUID, N: payload}`、type 2/6/30/31/54/55/60/65、UUID 最終バイト +1 のファイル名導出、`attachments/`、`notes/` のバージョンレコード + 要素ペイロードペア）に沿って Go に移植しています。`notes/` のストローク（field 7、`bv41` の生 float32 点列とパックの始点-終点直線近似）、画像（field 1）、テキストボックス（field 8 の RTF）は `elements` テーブルへ保存し、ページ API の `elements` に返します。`search/` のページ別手書き認識は可能与えられた UUID からページ対応を推定し、対応不能な場合は順序フォールバックと警告を残します。実サンプル `.goodnotes` fixture はリポジトリに含めていないため、検証は形式メモに沿った合成 fixture で行っています。
+- **書き出し**: 注釈なし PDF のみです。PDF 原本・スキャン本・`.goodnotes` の各経路で、DB の目次ツリーを PDF のしおり（TOC）として書き込みます（DB が空なら元のしおりを除去）。`.goodnotes` は背景 PDF の参照ページだけをページ単位で抽出して順番どおり結合し、画像背景も混在順に結合します。注釈付き書き出しは M2 で実装します。
+- **アップロード**: 通常のチャンクは S3 マルチパートで `uploads/<id>` に向けて組み立て、任意オフセットの小チャンクは `uploads/<id>` オブジェクト自体に Read-Modify-Write で永続化します（`app-cache` には依存しません）。途中でモードを切り替える場合は既存マルチパートを完了してオブジェクト化します。再起動後も `complete` できます。
+- **スキャン本**: 宣言寸法と実画像寸法の不一致は警告（ジョブ結果の `warnings` とログ）に留めます。ZIP の実展開合計サイズも読みながら再検証します。ページ画像 API は `w` に応じて縮小描画し `app-cache` にキャッシュします。
+- **PWA**: 蔵書一覧の検索は `/api/v1/search`（PGroonga）を使い、スニペットと `viewer_url` を表示します。オフライン保存とキャッシュの本格対応は M5 の範囲です。

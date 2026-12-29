@@ -156,6 +156,7 @@ type fakeStore struct {
 	books      []model.Book
 	bookByID   map[string]model.Book
 	pages      map[string]map[int]model.Page
+	elements   map[string]map[int][]json.RawMessage
 	outlines   map[string][]model.OutlineNode
 	folders    []model.Folder
 	tags       []map[string]any
@@ -170,6 +171,7 @@ func newFakeStore() *fakeStore {
 	return &fakeStore{
 		bookByID: map[string]model.Book{},
 		pages:    map[string]map[int]model.Page{},
+		elements: map[string]map[int][]json.RawMessage{},
 		outlines: map[string][]model.OutlineNode{},
 		uploads:  map[string]model.Upload{},
 		jobs:     map[string]model.Job{},
@@ -236,6 +238,15 @@ func (f *fakeStore) GetPage(_ context.Context, bookID string, idx int) (model.Pa
 	}
 	return p, nil
 }
+func (f *fakeStore) ListElements(_ context.Context, bookID string, pageIdx int) ([]json.RawMessage, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if m := f.elements[bookID]; m != nil {
+		return m[pageIdx], nil
+	}
+	return nil, nil
+}
+
 func (f *fakeStore) ListOutlines(_ context.Context, bookID string) ([]model.OutlineNode, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -573,6 +584,7 @@ func TestLibraryEndpoints(t *testing.T) {
 	page := model.Page{BookID: bookID, Idx: 0, WidthPt: 200, HeightPt: 300, Text: "hello", TextSource: "pdf", TextRevision: 1,
 		BgRef: json.RawMessage(`{"kind":"image","object_key":"assets/abc"}`), Words: []model.Word{{Off: 0, Len: 5, X: 1, Y: 2, W: 3, H: 4}}}
 	e.store.pages[bookID] = map[int]model.Page{0: page}
+	e.store.elements[bookID] = map[int][]json.RawMessage{0: {json.RawMessage(`{"id":"e1","type":"stroke"}`)}}
 	e.store.outlines[bookID] = []model.OutlineNode{{ID: "n1", Title: "Chapter", PageIdx: 0}}
 
 	rr := e.request(t, "GET", "/api/v1/books?folder=f1&tag=tag1&q=hello&limit=5", nil, cookie)
@@ -601,6 +613,9 @@ func TestLibraryEndpoints(t *testing.T) {
 	pb := decodeBody(t, rr)
 	if pb["text"] != "hello" || pb["width_pt"].(float64) != 200 {
 		t.Fatalf("page body=%v", pb)
+	}
+	if els, ok := pb["elements"].([]any); !ok || len(els) != 1 {
+		t.Fatalf("page elements=%v", pb["elements"])
 	}
 	rr = e.request(t, "GET", "/api/v1/books/"+bookID+"/outline", nil, cookie)
 	if rr.Code != 200 || len(decodeBody(t, rr)["outline"].([]any)) != 1 {

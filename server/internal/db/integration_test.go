@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -99,6 +100,11 @@ func TestIntegrationStoreAuthImportAndSearch(t *testing.T) {
 			Words: []model.Word{{Off: 0, Len: 2, X: 1, Y: 2, W: 3, H: 4}},
 		}},
 		Outline: []importer.OutlineInput{{Title: "第1章", PageIdx: 0, Children: []importer.OutlineInput{{Title: "節", PageIdx: 0}}}},
+		Elements: []importer.ParsedElement{{
+			PageIdx: 0, ElemID: "11111111-1111-4111-8111-111111111111", Kind: "stroke",
+			Data:       map[string]any{"id": "11111111-1111-4111-8111-111111111111", "type": "stroke", "tool": "pen", "width": 2.0},
+			LWWCounter: 7, LWWHash: "123",
+		}},
 	}
 	book1, dup, err := store.PersistImportedBook(ctx, db.ImportBookInput{Filename: "a.pdf"}, p1, "sha-one")
 	if err != nil || dup || book1 == "" {
@@ -130,6 +136,10 @@ func TestIntegrationStoreAuthImportAndSearch(t *testing.T) {
 	}
 	if string(pg.BgRef) == "" || !strings.Contains(string(pg.BgRef), "assets/sha1") {
 		t.Fatalf("bg_ref=%s", pg.BgRef)
+	}
+	elems, err := store.ListElements(ctx, book1, 0)
+	if err != nil || len(elems) != 1 || !strings.Contains(string(elems[0]), `"type"`) || !strings.Contains(string(elems[0]), `"stroke"`) {
+		t.Fatalf("elements=%s err=%v", elems, err)
 	}
 	outline, err := store.ListOutlines(ctx, book1)
 	if err != nil || len(outline) != 1 || len(outline[0].Children) != 1 {
@@ -294,4 +304,78 @@ func TestIntegrationStoreAuthImportAndSearch(t *testing.T) {
 	if err != nil || len(expList) != 1 || expList[0].ID != expired.ID {
 		t.Fatalf("expired=%+v err=%v", expList, err)
 	}
+}
+
+func TestIntegrationConcurrentMigrate(t *testing.T) {
+	dsn := os.Getenv("LIBRARY_TEST_DATABASE_DSN")
+	if dsn == "" {
+		t.Skip("LIBRARY_TEST_DATABASE_DSN is not set")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	admin, err := db.Open(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close()
+	dbName := "migtest_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	if _, err := admin.Pool().Exec(ctx, `CREATE DATABASE `+dbName); err != nil {
+		t.Fatalf("create database: %v", err)
+	}
+	defer admin.Pool().Exec(context.Background(), `DROP DATABASE IF EXISTS `+dbName+` WITH (FORCE)`)
+	newDSN := replaceDBName(dsn, dbName)
+	s1, err := db.Open(ctx, newDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s1.Close()
+	s2, err := db.Open(ctx, newDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	start := make(chan struct{})
+	for i, st := range []*db.Store{s1, s2} {
+		wg.Add(1)
+		go func(i int, st *db.Store) {
+			defer wg.Done()
+			<-start
+			errs[i] = st.Migrate(ctx)
+		}(i, st)
+	}
+	close(start)
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent migrate %d: %v", i, err)
+		}
+	}
+	var exists bool
+	if err := s1.Pool().QueryRow(ctx, `SELECT to_regclass('public.books') IS NOT NULL`).Scan(&exists); err != nil || !exists {
+		t.Fatalf("books table missing after migrate: exists=%v err=%v", exists, err)
+	}
+	var extensions int
+	if err := s1.Pool().QueryRow(ctx, `SELECT count(*) FROM pg_extension WHERE extname='pgroonga'`).Scan(&extensions); err != nil || extensions != 1 {
+		t.Fatalf("pgroonga extension count=%d err=%v", extensions, err)
+	}
+}
+
+func replaceDBName(dsn, dbName string) string {
+	fields := strings.Fields(dsn)
+	out := make([]string, 0, len(fields))
+	replaced := false
+	for _, f := range fields {
+		if strings.HasPrefix(f, "dbname=") {
+			out = append(out, "dbname="+dbName)
+			replaced = true
+		} else {
+			out = append(out, f)
+		}
+	}
+	if !replaced {
+		out = append(out, "dbname="+dbName)
+	}
+	return strings.Join(out, " ")
 }

@@ -370,94 +370,252 @@ func buildTwoPagePDF() []byte {
 	return b.Bytes()
 }
 
+func pbFieldFixed32(num int, v float32) []byte {
+	out := pbTag(num, 5)
+	var buf [4]byte
+	binary.LittleEndian.PutUint32(buf[:], math.Float32bits(v))
+	return append(out, buf[:]...)
+}
+
+func pbDelimited(records ...[]byte) []byte {
+	var out []byte
+	for _, r := range records {
+		out = append(out, pbVarint(uint64(len(r)))...)
+		out = append(out, r...)
+	}
+	return out
+}
+
+func lwwString(s string, counter uint64) []byte {
+	ver := append(pbFieldVarint(1, counter), pbFieldVarint(2, 12345)...)
+	return append(pbFieldBytes(1, []byte(s)), pbFieldBytes(2, ver)...)
+}
+
+func gnEventRecord(evType int, objUUID string, payload []byte) []byte {
+	b := pbFieldBytes(1, []byte(objUUID))
+	b = append(b, pbFieldBytes(evType, payload)...)
+	return b
+}
+
+func gnFrame(x, y, w, h float32) []byte {
+	pos := append(pbFieldFixed32(1, x), pbFieldFixed32(2, y)...)
+	size := append(pbFieldFixed32(1, w), pbFieldFixed32(2, h)...)
+	return append(pbFieldBytes(1, pos), pbFieldBytes(2, size)...)
+}
+
 func TestParseGoodNotesSynthetic(t *testing.T) {
 	pdfData := buildTwoPagePDF()
-	page1ID := []byte("0123456789abcdef")
-	page2ID := []byte("fedcba9876543210")
-	deletedID := []byte("deletedpageid01")
-	attID := []byte("att1")
-	var events bytes.Buffer
-	// Outer message with repeated field 1 wrapping each event.
-	wrap := func(ev []byte) {
-		events.Write(pbFieldBytes(1, ev))
+	pdfSum := sha256.Sum256(pdfData)
+	pdfKey := "assets/" + hex.EncodeToString(pdfSum[:])
+	imgData := makeImage(t, "png", 30, 30)
+	imgSum := sha256.Sum256(imgData)
+	imgKey := "assets/" + hex.EncodeToString(imgSum[:])
+	docUUID := "DOC-UUID-0000"
+	pageUUID1 := "PAGE-UUID-0001"
+	pageUUID2 := "PAGE-UUID-0002"
+	entryUUID1 := "4F9E602E-0000-4000-8000-9E7B12F3BAFF" // last byte FF -> derived 00 (no carry)
+	entryUUID2 := "4F9E602E-0000-4000-8000-9E7B12F3B234"
+	deletedEntry := "DELETED-ENTRY-0001"
+	elemStroke := "11111111-1111-4111-8111-111111111111"
+	elemImage := "22222222-2222-4222-8222-222222222222"
+	elemText := "33333333-3333-4333-8333-333333333333"
+	attObjA := "ATT-OBJ-A"
+	attObjB := "ATT-OBJ-B"
+	fileUUID := "file-bg-1"
+	imgAttUUID := "att-img-1"
+
+	var events [][]byte
+	events = append(events, gnEventRecord(31, docUUID,
+		append(pbFieldBytes(1, []byte(docUUID)), pbFieldBytes(2, lwwString("My Notes", 1))...)))
+	events = append(events, gnEventRecord(60, docUUID,
+		append(pbFieldBytes(1, []byte(docUUID)), pbFieldBytes(2, lwwString("ja_JP", 1))...)))
+	// Two chunk attachment objects pointing at the same 2-page PDF file.
+	attPayloadA := append(pbFieldBytes(1, []byte(attObjA)), pbFieldBytes(2, []byte(fileUUID))...)
+	attPayloadA = append(attPayloadA, pbFieldVarint(5, uint64(len(pdfData)))...)
+	attPayloadA = append(attPayloadA, pbFieldBytes(6, []byte(docUUID))...)
+	attPayloadA = append(attPayloadA, pbFieldBytes(12, append(pbFieldVarint(1, 1), pbFieldVarint(2, 1)...))...)
+	events = append(events, gnEventRecord(6, attObjA, attPayloadA))
+	attPayloadB := append(pbFieldBytes(1, []byte(attObjB)), pbFieldBytes(2, []byte(fileUUID))...)
+	attPayloadB = append(attPayloadB, pbFieldVarint(5, uint64(len(pdfData)))...)
+	attPayloadB = append(attPayloadB, pbFieldBytes(6, []byte(docUUID))...)
+	attPayloadB = append(attPayloadB, pbFieldBytes(12, append(pbFieldVarint(1, 2), pbFieldVarint(2, 1)...))...)
+	events = append(events, gnEventRecord(6, attObjB, attPayloadB))
+	// Page objects: GoodNotes dims are PDF pt * 11/6.
+	mkPageObj := func(pageUUID, attObj string, origPage int) []byte {
+		p := append(pbFieldBytes(1, []byte(docUUID)), pbFieldBytes(2, []byte(pageUUID))...)
+		p = append(p, pbFieldBytes(4, []byte(attObj))...)
+		p = append(p, pbFieldVarint(5, uint64(origPage))...)
+		dim := append(pbFieldFixed32(1, float32(300*11.0/6.0)), pbFieldFixed32(2, float32(400*11.0/6.0))...)
+		p = append(p, pbFieldBytes(8, dim)...)
+		return p
 	}
-	metaPayload := append(pbFieldBytes(1, []byte("My Notes")), pbFieldBytes(2, []byte("Author Name"))...)
-	wrap(gnEventBytes(1, metaPayload))
-	mkPage := func(id []byte, order int, bgPage int) []byte {
-		p := pbFieldBytes(1, id)
-		p = append(p, pbFieldVarint(2, uint64(order))...)
-		p = append(p, pbFieldDouble(3, 300)...)
-		p = append(p, pbFieldDouble(4, 400)...)
-		p = append(p, pbFieldVarint(5, uint64(bgPage))...)
-		return gnEventBytes(54, p)
+	events = append(events, gnEventRecord(2, pageUUID1, mkPageObj(pageUUID1, attObjA, 1)))
+	events = append(events, gnEventRecord(2, pageUUID2, mkPageObj(pageUUID2, attObjB, 2)))
+	// Page list entries; deleted entry has the lowest order key and must vanish.
+	mkEntry := func(entry, pageUUID, order string) []byte {
+		p := append(pbFieldBytes(1, []byte(docUUID)), pbFieldBytes(2, []byte(entry))...)
+		p = append(p, pbFieldBytes(3, lwwString(pageUUID, 1))...)
+		p = append(p, pbFieldBytes(4, lwwString(order, 1))...)
+		return p
 	}
-	wrap(mkPage(page1ID, 1, 0))
-	wrap(mkPage(page2ID, 2, 1))
-	wrap(mkPage(deletedID, 0, 0))
-	wrap(gnEventBytes(55, pbFieldBytes(1, deletedID)))
-	bg1 := append(pbFieldBytes(1, page1ID), pbFieldBytes(2, attID)...)
-	bg1 = append(bg1, pbFieldVarint(3, 0)...)
-	wrap(gnEventBytes(2, bg1))
-	bg2 := append(pbFieldBytes(1, page2ID), pbFieldBytes(2, attID)...)
-	bg2 = append(bg2, pbFieldVarint(3, 1)...)
-	wrap(gnEventBytes(2, bg2))
-	att := append(pbFieldBytes(1, attID), pbFieldBytes(2, []byte("bg.pdf"))...)
-	wrap(gnEventBytes(6, att))
-	// Outline with LWW update.
-	mkOutline := func(title string, pageID []byte, nodeID, sortKey string, lww int) []byte {
-		p := pbFieldBytes(1, []byte(title))
-		p = append(p, pbFieldBytes(2, pageID)...)
-		p = append(p, pbFieldBytes(4, []byte(sortKey))...)
-		p = append(p, pbFieldVarint(5, uint64(lww))...)
-		p = append(p, pbFieldBytes(7, []byte(nodeID))...)
-		return gnEventBytes(65, p)
+	events = append(events, gnEventRecord(54, entryUUID1, mkEntry(entryUUID1, pageUUID1, "4uZpq002")))
+	events = append(events, gnEventRecord(54, entryUUID2, mkEntry(entryUUID2, pageUUID2, "4uZpq001")))
+	events = append(events, gnEventRecord(54, deletedEntry, mkEntry(deletedEntry, pageUUID1, "4uZpq000")))
+	events = append(events, gnEventRecord(55, deletedEntry,
+		append(pbFieldBytes(1, []byte(docUUID)), pbFieldBytes(2, []byte(deletedEntry))...)))
+	// Outline with LWW title edit.
+	mkOutline := func(target, item, title string, counter uint64) []byte {
+		p := append(pbFieldBytes(1, []byte(target)), pbFieldBytes(2, []byte(item))...)
+		p = append(p, pbFieldBytes(5, lwwString(title, counter))...)
+		return p
 	}
-	wrap(mkOutline("Old Title", page2ID, "n1", "01", 1))
-	wrap(mkOutline("第1章", page1ID, "n1", "01", 2))
-	wrap(mkOutline("第2章", page2ID, "n2", "02", 1))
+	events = append(events, gnEventRecord(65, entryUUID1, mkOutline(entryUUID1, "item-1", "Old Title", 1)))
+	events = append(events, gnEventRecord(65, entryUUID2, mkOutline(entryUUID2, "item-2", "第2章", 1)))
+	events = append(events, gnEventRecord(65, entryUUID1, mkOutline(entryUUID1, "item-1", "第1章", 2)))
+
+	// Notes stream for entryUUID1: adjacent (version, payload) pairs.
+	verRecord := func(elemUUID string, counter, hash uint64, att string) []byte {
+		ver := append(pbFieldVarint(1, counter), pbFieldVarint(2, hash)...)
+		b := append(pbFieldBytes(1, []byte(elemUUID)), pbFieldBytes(2, ver)...)
+		if att != "" {
+			b = append(b, pbFieldBytes(4, []byte(att))...)
+		}
+		b = append(b, pbFieldVarint(8, 1)...)
+		b = append(b, pbFieldVarint(9, 1)...)
+		return b
+	}
+	// bv41 raw blob with header, pen width 25.2, two raw float pairs (GN coords).
+	var blob bytes.Buffer
+	blob.WriteString("bv41")
+	blob.Write([]byte{1, 2, 3, 4})
+	blob.WriteString("vA(f)")
+	blob.Write([]byte{0, 2, 0})
+	_ = binary.Write(&blob, binary.LittleEndian, float32(25.2))
+	blob.Write([]byte{0xFF, 0xFF, 0xFF, 0xFF})
+	for _, f := range []float32{110, 110, 132, 110} {
+		_ = binary.Write(&blob, binary.LittleEndian, f)
+	}
+	blob.Write([]byte{0xFE, 0xFF, 0xFF, 0xFF})
+	blob.WriteString("bv4$")
+	strokePayload := pbFieldBytes(1, []byte(elemStroke))
+	strokePayload = append(strokePayload, pbFieldBytes(2, blob.Bytes())...)
+	strokeColor := append(pbFieldFixed32(1, 1.0), pbFieldFixed32(4, 1.0)...)
+	strokePayload = append(strokePayload, pbFieldBytes(4, strokeColor)...)
+	strokeRecord := pbFieldBytes(7, strokePayload)
+
+	imgPayload := pbFieldBytes(1, []byte(elemImage))
+	imgPayload = append(imgPayload, pbFieldBytes(2, gnFrame(110, 110, 55, 55))...)
+	imgPayload = append(imgPayload, pbFieldBytes(3, gnFrame(110, 110, 55, 55))...)
+	imgPayload = append(imgPayload, pbFieldBytes(4, []byte(imgAttUUID))...)
+	imageRecord := pbFieldBytes(1, imgPayload)
+
+	textPayload := pbFieldBytes(1, []byte(elemText))
+	textPayload = append(textPayload, pbFieldBytes(2, gnFrame(110, 110, 110, 55))...)
+	textPayload = append(textPayload, pbFieldBytes(3, gnFrame(110, 110, 110, 55))...)
+	textColor := pbFieldFixed32(1, 1.0)
+	textPayload = append(textPayload, pbFieldBytes(4, textColor)...)
+	textPayload = append(textPayload, pbFieldBytes(6, []byte(`{\rtf1\ansi Hello Note}`))...)
+	textPayload = append(textPayload, pbFieldFixed32(10, 12.0)...)
+	textRecord := pbFieldBytes(8, textPayload)
+
+	notesData := pbDelimited(
+		verRecord(elemStroke, 3, 99, ""), strokeRecord,
+		verRecord(elemImage, 2, 88, imgAttUUID), imageRecord,
+		verRecord(elemText, 1, 77, ""), textRecord,
+	)
+	notesPath1 := "notes/" + deriveUUIDFilename(entryUUID1)
+	if !strings.HasSuffix(notesPath1, "BA00") {
+		t.Fatalf("unexpected derived notes path %q", notesPath1)
+	}
+	// Handwriting recognition search file for entryUUID1.
+	searchBlock := pbFieldBytes(3, []byte("手書き認識テスト"))
+	searchMsg := append(pbFieldBytes(5, []byte(entryUUID1)), pbFieldBytes(6, searchBlock)...)
+	searchPath := "search/" + deriveUUIDFilename(entryUUID1)
+
 	zipPath := writeZip(t, map[string][]byte{
-		"index.events.pb":    events.Bytes(),
-		"attachments/bg.pdf": pdfData,
-		"search/0001.txt":    []byte("手書き認識テスト"),
-		"notes/2.rtf":        []byte(`{\rtf1\ansi\deff0 TextBox Hello}`),
+		"index.events.pb":           pbDelimited(events...),
+		"attachments/" + fileUUID:   pdfData,
+		"attachments/" + imgAttUUID: imgData,
+		notesPath1:                  notesData,
+		searchPath:                  searchMsg,
 	})
 	sink := newMemSink()
 	book, err := ParseGoodNotes(context.Background(), zipPath, sink)
 	if err != nil {
 		t.Fatalf("ParseGoodNotes: %v", err)
 	}
-	if book.Title != "My Notes" || book.Author != "Author Name" {
-		t.Fatalf("meta title=%q author=%q", book.Title, book.Author)
+	if book.Title != "My Notes" || book.Author != "" || book.Lang != "ja_JP" {
+		t.Fatalf("meta title=%q author=%q lang=%q", book.Title, book.Author, book.Lang)
 	}
 	if len(book.Pages) != 2 {
 		t.Fatalf("pages=%d", len(book.Pages))
 	}
-	if !strings.Contains(book.Pages[0].Text, "Page One Text") {
-		t.Fatalf("page0 text=%q", book.Pages[0].Text)
+	// entryUUID2 has order key 4uZpq001 so it is page 0; entryUUID1 is page 1.
+	if !strings.Contains(book.Pages[0].Text, "Page Two Text") || !strings.Contains(book.Pages[1].Text, "Page One Text") {
+		t.Fatalf("page texts: %q / %q", book.Pages[0].Text, book.Pages[1].Text)
 	}
-	if !strings.Contains(book.Pages[1].Text, "Page Two Text") {
-		t.Fatalf("page1 text=%q", book.Pages[1].Text)
+	if !strings.Contains(book.Pages[1].Text, "Hello Note") || !strings.Contains(book.Pages[1].Text, "✍ 手書き認識テスト") {
+		t.Fatalf("page1 extras missing: %q", book.Pages[1].Text)
 	}
-	if !strings.Contains(book.Pages[0].Text, "✍ 手書き認識テスト") {
-		t.Fatalf("search text missing: %q", book.Pages[0].Text)
+	if book.Pages[0].WidthPt < 299 || book.Pages[0].WidthPt > 301 || book.Pages[0].HeightPt < 399 || book.Pages[0].HeightPt > 401 {
+		t.Fatalf("page0 dims=%vx%v", book.Pages[0].WidthPt, book.Pages[0].HeightPt)
 	}
-	if !strings.Contains(book.Pages[1].Text, "TextBox Hello") {
-		t.Fatalf("note text missing: %q", book.Pages[1].Text)
+	ref := book.Pages[1].BgRef.(map[string]any)
+	if ref["kind"] != "pdf" || ref["object_key"] != pdfKey || ref["page"] != 0 {
+		t.Fatalf("page1 bg_ref=%+v", ref)
 	}
-	ref := book.Pages[0].BgRef.(map[string]any)
-	if ref["kind"] != "pdf" || ref["page"] != 0 {
-		t.Fatalf("bg ref=%+v", ref)
+	if len(sink.files[pdfKey]) == 0 || len(sink.files[imgKey]) == 0 {
+		t.Fatalf("assets missing: pdf=%d img=%d", len(sink.files[pdfKey]), len(sink.files[imgKey]))
 	}
-	key := ref["object_key"].(string)
-	if !strings.HasPrefix(key, "assets/") || len(sink.files[key]) == 0 {
-		t.Fatalf("background asset missing: %q", key)
-	}
-	if len(book.Outline) != 2 || book.Outline[0].Title != "第1章" || book.Outline[0].PageIdx != 0 || book.Outline[1].Title != "第2章" || book.Outline[1].PageIdx != 1 {
+	if len(book.Outline) != 2 || book.Outline[0].Title != "第2章" || book.Outline[0].PageIdx != 0 || book.Outline[1].Title != "第1章" || book.Outline[1].PageIdx != 1 {
 		t.Fatalf("outline=%+v", book.Outline)
 	}
-	ref2 := book.Pages[1].BgRef.(map[string]any)
-	if ref2["page"] != 1 {
-		t.Fatalf("page2 bg page=%v", ref2["page"])
+	// Notes elements: stroke, image and text box on page index 1 (entryUUID1).
+	if len(book.Elements) != 3 {
+		t.Fatalf("elements=%d: %+v", len(book.Elements), book.Elements)
+	}
+	byKind := map[string]ParsedElement{}
+	for _, el := range book.Elements {
+		if el.PageIdx != 1 {
+			t.Fatalf("element page=%d want 1", el.PageIdx)
+		}
+		byKind[el.Kind] = el
+	}
+	stroke := byKind["stroke"]
+	if stroke.ElemID != elemStroke || stroke.LWWCounter != 3 || stroke.LWWHash != "99" {
+		t.Fatalf("stroke meta=%+v", stroke)
+	}
+	sd := stroke.Data.(map[string]any)
+	if sd["type"] != "stroke" || sd["tool"] != "pen" {
+		t.Fatalf("stroke data=%+v", sd)
+	}
+	pts := sd["points"].([][]float64)
+	if len(pts) != 2 {
+		t.Fatalf("stroke points=%v", pts)
+	}
+	if math.Abs(pts[0][0]-60) > 0.1 || math.Abs(pts[0][1]-340) > 0.1 {
+		t.Fatalf("stroke point0=%v", pts[0])
+	}
+	if math.Abs(pts[1][0]-72) > 0.1 || pts[0][2] != 1 {
+		t.Fatalf("stroke point1=%v", pts[1])
+	}
+	img := byKind["image"]
+	id := img.Data.(map[string]any)
+	if id["type"] != "image" || id["attachment"] != hex.EncodeToString(imgSum[:]) {
+		t.Fatalf("image data=%+v", id)
+	}
+	frame := id["frame"].([]float64)
+	if len(frame) != 4 || math.Abs(frame[0]-60) > 0.1 || math.Abs(frame[1]-310) > 0.1 || math.Abs(frame[2]-30) > 0.1 || math.Abs(frame[3]-30) > 0.1 {
+		t.Fatalf("image frame=%v", frame)
+	}
+	txt := byKind["text"]
+	td := txt.Data.(map[string]any)
+	if td["type"] != "text" || td["text"] != "Hello Note" || td["font_size"].(float64) != 12 {
+		t.Fatalf("text data=%+v", td)
+	}
+	tf := td["frame"].([]float64)
+	if len(tf) != 4 || math.Abs(tf[0]-60) > 0.1 || math.Abs(tf[2]-60) > 0.1 || math.Abs(tf[3]-30) > 0.1 {
+		t.Fatalf("text frame=%v", tf)
 	}
 }
 
@@ -525,5 +683,33 @@ func TestReadZipBudgetRejectsActualExpansion(t *testing.T) {
 	}
 	if _, err := readZipFileBudget(zr.File[1], 1024, budget); err == nil || !strings.Contains(err.Error(), ErrInvalidArchive.Error()) {
 		t.Fatalf("expected archive limit error, got %v", err)
+	}
+}
+
+func TestParseBV41PackedLineApproximation(t *testing.T) {
+	var blob bytes.Buffer
+	blob.WriteString("bv41")
+	blob.Write([]byte{1, 2, 3, 4})
+	blob.WriteString("vA(f)")
+	blob.Write([]byte{0, 2, 0})
+	_ = binary.Write(&blob, binary.LittleEndian, float32(20.0))
+	blob.Write([]byte{0xFF, 0xFF, 0xFF, 0xFF})
+	_ = binary.Write(&blob, binary.LittleEndian, float32(110))
+	_ = binary.Write(&blob, binary.LittleEndian, float32(110))
+	blob.Write([]byte{0x08, 0x00, 0x31})
+	blob.Write([]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0})
+	_ = binary.Write(&blob, binary.LittleEndian, float32(220))
+	_ = binary.Write(&blob, binary.LittleEndian, float32(110))
+	blob.Write([]byte{0xFE, 0xFF, 0xFF, 0xFF})
+	blob.WriteString("bv4$")
+	pts, width := parseBV41(blob.Bytes())
+	if len(pts) < 2 {
+		t.Fatalf("packed points=%v", pts)
+	}
+	if math.Abs(pts[0][0]-110) > 1 || math.Abs(pts[len(pts)-1][0]-220) > 1 {
+		t.Fatalf("packed endpoints=%v", pts)
+	}
+	if math.Abs(width-20) > 0.1 {
+		t.Fatalf("width=%v", width)
 	}
 }

@@ -44,6 +44,7 @@ type Store interface {
 	UpdateBook(ctx context.Context, id string, title, author *string, folderSet bool, folderID *string, tags []string) error
 	DeleteBook(ctx context.Context, id string) error
 	GetPage(ctx context.Context, bookID string, idx int) (model.Page, error)
+	ListElements(ctx context.Context, bookID string, pageIdx int) ([]json.RawMessage, error)
 	ListOutlines(ctx context.Context, bookID string) ([]model.OutlineNode, error)
 	ListFolders(ctx context.Context) ([]model.Folder, error)
 	CreateFolder(ctx context.Context, parentID *string, name string) (model.Folder, error)
@@ -538,12 +539,20 @@ func (s *Server) handleGetPage(w http.ResponseWriter, r *http.Request, _ model.S
 		writeError(w, http.StatusInternalServerError, "internal", err.Error())
 		return
 	}
+	elements, err := s.store.ListElements(r.Context(), p.BookID, p.Idx)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", err.Error())
+		return
+	}
+	if elements == nil {
+		elements = []json.RawMessage{}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"book_id": p.BookID, "idx": p.Idx, "page": p.Idx,
 		"width_pt": p.WidthPt, "height_pt": p.HeightPt,
 		"text": p.Text, "text_source": p.TextSource, "text_revision": p.TextRevision,
 		"words": p.Words, "bg_ref": json.RawMessage(p.BgRef),
-		"elements": []any{},
+		"elements": elements,
 	})
 }
 

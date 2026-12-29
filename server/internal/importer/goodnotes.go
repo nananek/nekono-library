@@ -4,49 +4,70 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
-	"encoding/hex"
+	"encoding/binary"
 	"fmt"
-	_ "image/png"
+	"math"
 	"os"
 	"path"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 
+	"github.com/google/uuid"
+
 	pdfpkg "github.com/nananek/nekono-library/server/internal/pdf"
 )
 
+const gnCoordScale = 6.0 / 11.0
+
+type gnPageObj struct {
+	PageUUID  string
+	BgObjUUID string
+	OrigPage  int
+	WidthPt   float64
+	HeightPt  float64
+	HasDims   bool
+}
+
+type gnAttachment struct {
+	ObjUUID   string
+	FileUUID  string
+	Size      int64
+	StartPage int
+	PageCount int
+}
+
+type gnEntry struct {
+	EntryUUID string
+	PageUUID  string
+	OrderKey  string
+}
+
+type gnOutlineRec struct {
+	ItemUUID  string
+	EntryUUID string
+	Title     string
+	Counter   uint64
+	Seq       int
+}
+
+type gnBuiltPage struct {
+	entry     *gnEntry
+	pageObj   *gnPageObj
+	att       *gnAttachment
+	idx       int
+	origPage  int
+	widthPt   float64
+	heightPt  float64
+	notesPath string
+}
+
 type gnEvent struct {
-	Kind   int
-	Fields []pbField
+	Kind     int
+	ObjectID string
+	Payload  []pbField
 }
-
-type gnPageEvent struct {
-	ID       string
-	OrderNum float64
-	OrderStr string
-	HasNum   bool
-	Width    float64
-	Height   float64
-	BgPage   *int
-}
-
-type gnOutlineEvent struct {
-	NodeID   string
-	ParentID string
-	Title    string
-	PageID   string
-	PageIdx  *int
-	SortKey  string
-	OrderNum float64
-	OrderStr string
-	HasOrder bool
-	LWW      float64
-}
-
-var digitsRe = regexp.MustCompile(`\d+`)
 
 func ParseGoodNotes(ctx context.Context, zipPath string, sink AssetSink) (*ParsedBook, error) {
 	zr, err := zip.OpenReader(zipPath)
@@ -58,457 +79,1030 @@ func ParseGoodNotes(ctx context.Context, zipPath string, sink AssetSink) (*Parse
 	if err != nil {
 		return nil, err
 	}
-	idxFile, ok := entries["index.events.pb"]
-	if !ok {
+	budget := &zipReadBudget{limit: maxZipTotalUnpacked}
+	byLower := make(map[string]*zip.File, len(entries))
+	for name, f := range entries {
+		byLower[strings.ToLower(name)] = f
+	}
+	findEntry := func(name string) *zip.File {
+		if f, ok := entries[name]; ok {
+			return f
+		}
+		return byLower[strings.ToLower(name)]
+	}
+	readEntry := func(name string, limit int64) ([]byte, bool, error) {
+		f := findEntry(name)
+		if f == nil {
+			return nil, false, nil
+		}
+		b, err := readZipFileBudget(f, limit, budget)
+		if err != nil {
+			return nil, true, err
+		}
+		return b, true, nil
+	}
+
+	idxFile := findEntry("index.events.pb")
+	if idxFile == nil {
 		return nil, fmt.Errorf("%w: goodnotes index.events.pb missing", ErrInvalidBook)
 	}
-	indexData, err := readZipFile(idxFile, maxZipFileSize)
+	idxData, err := readZipFileBudget(idxFile, maxZipFileSize, budget)
 	if err != nil {
 		return nil, err
 	}
-	events := collectGNEvents(indexData)
-	if len(events) == 0 {
-		return nil, fmt.Errorf("%w: no goodnotes events found", ErrInvalidBook)
-	}
 
-	var title, author string
-	pageEvents := map[string]*gnPageEvent{}
-	deleted := map[string]bool{}
-	bgMap := map[string]gnBGRef{}
-	attByID := map[string]gnAttachment{}
-	attByName := map[string]string{}
-	outlineEvents := []gnOutlineEvent{}
+	notesManifest := readGNManifest(readEntry, "index.notes.pb")
+	searchManifest := readGNManifest(readEntry, "index.search.pb")
+	attManifest := readGNManifest(readEntry, "index.attachments.pb")
+	_ = searchManifest
+
+	events := parseGNEventStream(idxData)
+	book := &ParsedBook{SourceKind: "goodnotes", Meta: map[string]any{}}
+
+	pageObjs := map[string]*gnPageObj{}
+	entriesByUUID := map[string]*gnEntry{}
+	deletedEntries := map[string]bool{}
+	attachments := map[string]*gnAttachment{}
+	outlines := map[string]gnOutlineRec{}
+	outlineSeq := 0
+	var title, origFilename, lang string
+	var titleCounter uint64
 
 	for _, ev := range events {
-		pf := ev.Fields
+		pf := ev.Payload
 		switch ev.Kind {
-		case 1, 3:
-			if s := firstString(pf, 1); s != "" && title == "" {
-				title = s
-			}
-			if a := firstString(pf, 2); a != "" && author == "" {
-				author = a
-			}
-		case 54:
-			id := extractID(pf, 1)
-			if id == "" {
-				continue
-			}
-			pe := &gnPageEvent{ID: id}
-			if f := firstField(pf, 2); f != nil {
-				if v, ok := f.asDouble(); ok {
-					pe.OrderNum, pe.HasNum = v, true
-				} else if s, ok := f.asString(); ok {
-					pe.OrderStr = s
-				} else if len(f.Bytes) > 0 {
-					pe.OrderStr = hex.EncodeToString(f.Bytes)
+		case 30:
+			if v, c, ok := lwwStringField(pf, 2); ok && v != "" {
+				origFilename = v
+				if title == "" || c > titleCounter {
+					// Fallback title from original filename if type 31 is absent.
 				}
 			}
-			if w, ok := firstNum(pf, 3); ok && w > 0 {
-				pe.Width = w
-			}
-			if h, ok := firstNum(pf, 4); ok && h > 0 {
-				pe.Height = h
-			}
-			if pe.Width <= 0 || pe.Height <= 0 {
-				nums := plausibleDims(pf)
-				if len(nums) >= 2 {
-					if pe.Width <= 0 {
-						pe.Width = nums[0]
-					}
-					if pe.Height <= 0 {
-						pe.Height = nums[1]
-					}
+		case 31:
+			if v, c, ok := lwwStringField(pf, 2); ok && v != "" {
+				if title == "" || c >= titleCounter {
+					title = v
+					titleCounter = c
 				}
 			}
-			if p, ok := firstNum(pf, 5); ok && p >= 0 {
-				n := int(p)
-				pe.BgPage = &n
-			}
-			pageEvents[id] = pe
-		case 55:
-			if id := extractID(pf, 1); id != "" {
-				deleted[id] = true
+		case 60:
+			if v, _, ok := lwwStringField(pf, 2); ok && v != "" {
+				lang = v
+			} else {
+				for _, f := range pf {
+					if f.Num == 1 {
+						continue
+					}
+					if s, ok := f.asString(); ok && strings.Contains(s, "_") {
+						lang = s
+						break
+					}
+				}
 			}
 		case 2:
-			id := extractID(pf, 1)
-			if id == "" {
+			p := &gnPageObj{}
+			p.PageUUID = stringFieldValue(pf, 2)
+			p.BgObjUUID = stringFieldValue(pf, 4)
+			if f := firstField(pf, 5); f != nil && f.Wire == 0 {
+				p.OrigPage = int(f.Varint)
+			}
+			if f := firstField(pf, 8); f != nil && f.Wire == 2 {
+				if sub, err := parsePBFields(f.Bytes); err == nil {
+					if w, ok := firstNum(sub, 1); ok && w > 0 {
+						p.WidthPt = w * gnCoordScale
+					}
+					if h, ok := firstNum(sub, 2); ok && h > 0 {
+						p.HeightPt = h * gnCoordScale
+					}
+					p.HasDims = p.WidthPt > 0 && p.HeightPt > 0
+				}
+			}
+			if p.PageUUID != "" {
+				if _, ok := pageObjs[p.PageUUID]; !ok {
+					pageObjs[p.PageUUID] = p
+				}
+			}
+		case 6:
+			a := &gnAttachment{}
+			a.ObjUUID = stringFieldValue(pf, 1)
+			a.FileUUID = stringFieldValue(pf, 2)
+			if f := firstField(pf, 5); f != nil && f.Wire == 0 {
+				a.Size = int64(f.Varint)
+			}
+			if f := firstField(pf, 12); f != nil && f.Wire == 2 {
+				if sub, err := parsePBFields(f.Bytes); err == nil {
+					if f1 := firstField(sub, 1); f1 != nil && f1.Wire == 0 {
+						a.StartPage = int(f1.Varint)
+					}
+					if f2 := firstField(sub, 2); f2 != nil && f2.Wire == 0 {
+						a.PageCount = int(f2.Varint)
+					}
+				}
+			}
+			if a.StartPage <= 0 {
+				a.StartPage = 1
+			}
+			if a.ObjUUID != "" {
+				attachments[a.ObjUUID] = a
+			}
+		case 54:
+			entryUUID := stringFieldValue(pf, 2)
+			if entryUUID == "" {
 				continue
 			}
-			ref := gnBGRef{AttachID: extractID(pf, 2)}
-			if ref.AttachID == "" {
-				ref.AttachID = firstString(pf, 2)
-			}
-			if p, ok := firstNum(pf, 3); ok && p >= 0 {
-				n := int(p)
-				ref.Page = &n
-			}
-			bgMap[id] = ref
-		case 6:
-			att := gnAttachment{}
-			att.ID = extractID(pf, 1)
-			if att.ID == "" {
-				att.ID = firstString(pf, 1)
-			}
-			att.Name = firstString(pf, 2)
-			if f := firstField(pf, 3); f != nil && len(f.Bytes) > 0 {
-				att.Data = f.Bytes
-			}
-			if att.ID != "" {
-				attByID[att.ID] = att
-			}
-			if att.Name != "" {
-				attByName[att.Name] = att.ID
-				attByName[path.Base(att.Name)] = att.ID
+			pageUUID, _, _ := lwwStringField(pf, 3)
+			orderKey, _, _ := lwwStringField(pf, 4)
+			entriesByUUID[entryUUID] = &gnEntry{EntryUUID: entryUUID, PageUUID: pageUUID, OrderKey: orderKey}
+		case 55:
+			if f := firstField(pf, 2); f != nil {
+				if s, ok := f.asString(); ok && s != "" {
+					deletedEntries[s] = true
+				}
 			}
 		case 65:
-			oe := parseOutlineEvent(pf, len(outlineEvents))
-			outlineEvents = append(outlineEvents, oe)
-		}
-	}
-
-	// Order pages.
-	var pages []*gnPageEvent
-	for id, pe := range pageEvents {
-		if deleted[id] {
-			continue
-		}
-		pages = append(pages, pe)
-	}
-	if len(pages) == 0 {
-		return nil, fmt.Errorf("%w: goodnotes has no pages", ErrInvalidBook)
-	}
-	sort.SliceStable(pages, func(i, j int) bool {
-		a, b := pages[i], pages[j]
-		if a.HasNum != b.HasNum {
-			return a.HasNum
-		}
-		if a.HasNum && a.OrderNum != b.OrderNum {
-			return a.OrderNum < b.OrderNum
-		}
-		if a.OrderStr != b.OrderStr {
-			return a.OrderStr < b.OrderStr
-		}
-		return a.ID < b.ID
-	})
-
-	// Collect attachments from the zip.
-	attPaths := make([]string, 0)
-	for name := range entries {
-		if strings.HasPrefix(name, "attachments/") {
-			attPaths = append(attPaths, name)
-		}
-	}
-	sort.Strings(attPaths)
-	var attFiles []attachmentFile
-	fileByID := map[string]*attachmentFile{}
-	fileByName := map[string]*attachmentFile{}
-	fileByBase := map[string]*attachmentFile{}
-	for _, name := range attPaths {
-		f := entries[name]
-		if f.FileInfo().IsDir() {
-			continue
-		}
-		data, err := readZipFile(f, maxZipFileSize)
-		if err != nil {
-			return nil, err
-		}
-		af := attachmentFile{name: name, data: data, isPDF: bytes.HasPrefix(data, []byte("%PDF-"))}
-		attFiles = append(attFiles, af)
-	}
-	// Index pointers after slice growth.
-	for i := range attFiles {
-		af := &attFiles[i]
-		fileByName[af.name] = af
-		fileByBase[path.Base(af.name)] = af
-		base := strings.TrimSuffix(path.Base(af.name), path.Ext(af.name))
-		fileByID[base] = af
-	}
-	for id, a := range attByID {
-		if a.Name != "" {
-			if af := findAttachment(fileByName, fileByBase, a.Name); af != nil {
-				fileByID[id] = af
+			itemUUID := stringFieldValue(pf, 2)
+			if itemUUID == "" {
+				continue
+			}
+			target := stringFieldValue(pf, 1)
+			if target == "" {
+				target = ev.ObjectID
+			}
+			titleVal, counter, _ := lwwStringField(pf, 5)
+			outlineSeq++
+			rec := gnOutlineRec{ItemUUID: itemUUID, EntryUUID: target, Title: titleVal, Counter: counter, Seq: outlineSeq}
+			if prev, ok := outlines[itemUUID]; !ok || counter >= prev.Counter {
+				outlines[itemUUID] = rec
 			}
 		}
 	}
-	var pdfAtts []*attachmentFile
-	for i := range attFiles {
-		if attFiles[i].isPDF {
-			pdfAtts = append(pdfAtts, &attFiles[i])
+
+	if title == "" && origFilename != "" {
+		base := path.Base(origFilename)
+		title = strings.TrimSuffix(base, path.Ext(base))
+	}
+
+	// Order page entries by fractional order key, removing deleted entries.
+	var ordered []*gnEntry
+	for id, e := range entriesByUUID {
+		if deletedEntries[id] {
+			continue
 		}
+		ordered = append(ordered, e)
+	}
+	sort.SliceStable(ordered, func(i, j int) bool {
+		if ordered[i].OrderKey != ordered[j].OrderKey {
+			return ordered[i].OrderKey < ordered[j].OrderKey
+		}
+		return ordered[i].EntryUUID < ordered[j].EntryUUID
+	})
+	if len(ordered) == 0 {
+		return nil, fmt.Errorf("%w: goodnotes has no pages", ErrInvalidBook)
+	}
+
+	// Resolve attachment paths.
+	attachmentPath := func(fileUUID string) string {
+		if p := attManifest[strings.ToLower(fileUUID)]; p != "" {
+			return p
+		}
+		return "attachments/" + fileUUID
+	}
+	deriveName := deriveUUIDFilename
+	notesPathForEntry := func(entryUUID string) string {
+		if p := notesManifest[strings.ToLower(entryUUID)]; p != "" {
+			return p
+		}
+		return "notes/" + deriveName(entryUUID)
 	}
 
 	pdfCache := map[string]*pdfpkg.Doc{}
-	pdfKeys := map[string]string{}
-	assetKeys := map[string]string{}
-	getPDF := func(af *attachmentFile) (*pdfpkg.Doc, string, error) {
-		if d, ok := pdfCache[af.name]; ok {
-			return d, pdfKeys[af.name], nil
+	assetKeyCache := map[string]string{}
+	processPDF := func(att *gnAttachment) (*pdfpkg.Doc, string, error) {
+		fpath := attachmentPath(att.FileUUID)
+		if d, ok := pdfCache[fpath]; ok {
+			return d, assetKeyCache[fpath], nil
 		}
-		d, err := pdfpkg.Parse(af.data)
-		if err != nil {
-			return nil, "", fmt.Errorf("%w: parse attachment %s: %v", ErrInvalidBook, af.name, err)
-		}
-		key, err := sink.PutBytes(ctx, af.data, "application/pdf")
+		data, found, err := readEntry(fpath, maxZipFileSize)
 		if err != nil {
 			return nil, "", err
 		}
-		pdfCache[af.name] = d
-		pdfKeys[af.name] = key
+		if !found {
+			return nil, "", fmt.Errorf("attachment %s missing", fpath)
+		}
+		d, err := pdfpkg.Parse(data)
+		if err != nil {
+			return nil, "", err
+		}
+		key, err := sink.PutBytes(ctx, data, "application/pdf")
+		if err != nil {
+			return nil, "", err
+		}
+		pdfCache[fpath] = d
+		assetKeyCache[fpath] = key
 		return d, key, nil
 	}
 
-	book := &ParsedBook{
-		Title:      title,
-		Author:     author,
-		SourceKind: "goodnotes",
-		Meta:       map[string]any{},
-	}
-	perPDFCount := map[string]int{}
-	for i, pe := range pages {
-		ref := bgMap[pe.ID]
-		attID := ref.AttachID
-		var af *attachmentFile
-		if attID != "" {
-			if aid, ok := attByName[attID]; ok {
-				af = fileByID[aid]
-			}
-			if af == nil {
-				af = fileByID[attID]
-			}
-			if af == nil {
-				af = findAttachment(fileByName, fileByBase, attID)
-			}
-		}
-		if af == nil && len(attFiles) == 1 {
-			af = &attFiles[0]
-		}
-		if af == nil && len(pdfAtts) > 0 {
-			chunk := i / 100
-			if chunk >= len(pdfAtts) {
-				chunk = len(pdfAtts) - 1
-			}
-			af = pdfAtts[chunk]
-		}
-		if af == nil && len(attFiles) > 0 {
-			af = &attFiles[i%len(attFiles)]
-		}
-		var page ParsedPage
-		page.Idx = i
-		page.WidthPt, page.HeightPt = pe.Width, pe.Height
-		if af == nil {
-			if page.WidthPt <= 0 {
-				page.WidthPt = 595
-			}
-			if page.HeightPt <= 0 {
-				page.HeightPt = 842
-			}
-			book.Pages = append(book.Pages, page)
+	var built []*gnBuiltPage
+	pageByEntry := map[string]int{}
+	pageByPageUUID := map[string]int{}
+
+	for _, e := range ordered {
+		po := pageObjs[e.PageUUID]
+		if po == nil {
+			book.Warnings = append(book.Warnings, fmt.Sprintf("page entry %s references missing page object %s", e.EntryUUID, e.PageUUID))
 			continue
 		}
-		if af.isPDF {
-			localRef := ref.Page
-			if len(pdfAtts) > 1 && localRef != nil && *localRef >= 100 {
-				chunk := *localRef / 100
-				if chunk < len(pdfAtts) {
-					af = pdfAtts[chunk]
-					local := *localRef % 100
-					localRef = &local
-				}
-			}
-			doc, key, err := getPDF(af)
-			if err != nil {
-				// A broken page should be skipped rather than aborting the whole import.
-				page.BgRef = map[string]any{"kind": "missing"}
-				if page.WidthPt <= 0 {
-					page.WidthPt = 595
-				}
-				if page.HeightPt <= 0 {
-					page.HeightPt = 842
-				}
-				book.Pages = append(book.Pages, page)
-				continue
-			}
-			local := 0
-			if localRef != nil {
-				local = *localRef
-			} else if len(pdfAtts) > 1 {
-				local = i % 100
-			} else {
-				local = perPDFCount[af.name]
-			}
-			perPDFCount[af.name]++
-			if local < 0 || local >= len(doc.Pages) {
-				local = local % len(doc.Pages)
-				if local < 0 {
-					local = 0
-				}
-			}
-			pp := doc.Pages[local]
-			if page.WidthPt <= 0 {
-				page.WidthPt = pp.WidthPt
-			}
-			if page.HeightPt <= 0 {
-				page.HeightPt = pp.HeightPt
-			}
-			page.BgRef = map[string]any{"kind": "pdf", "object_key": key, "page": local}
-			page.Text = pp.Text
-			page.Words = pp.Words
-		} else {
-			key, wpx, hpx, err := processScanImage(ctx, af.name, af.data, sink)
-			if err != nil {
-				// Skip unreadable background pages.
-				page.BgRef = map[string]any{"kind": "missing"}
-				if page.WidthPt <= 0 {
-					page.WidthPt = 595
-				}
-				if page.HeightPt <= 0 {
-					page.HeightPt = 842
-				}
-				book.Pages = append(book.Pages, page)
-				continue
-			}
-			assetKeys[af.name] = key
-			if page.WidthPt <= 0 {
-				page.WidthPt = float64(wpx) * 72.0 / 150.0
-			}
-			if page.HeightPt <= 0 {
-				page.HeightPt = float64(hpx) * 72.0 / 150.0
-			}
-			page.BgRef = map[string]any{"kind": "image", "object_key": key}
+		att := attachments[po.BgObjUUID]
+		if att == nil {
+			book.Warnings = append(book.Warnings, fmt.Sprintf("page entry %s references missing attachment %s", e.EntryUUID, po.BgObjUUID))
+			continue
 		}
-		book.Pages = append(book.Pages, page)
-	}
-	if len(book.Pages) > 0 {
-		if m, ok := book.Pages[0].BgRef.(map[string]any); ok {
-			if k, ok := m["object_key"].(string); ok {
-				book.CoverKey = k
+		fpath := attachmentPath(att.FileUUID)
+		data, found, err := readEntry(fpath, maxZipFileSize)
+		if err != nil || !found {
+			book.Warnings = append(book.Warnings, fmt.Sprintf("page entry %s missing attachment file %s", e.EntryUUID, fpath))
+			continue
+		}
+		idx := len(book.Pages)
+		pp := ParsedPage{Idx: idx}
+		builtPage := &gnBuiltPage{entry: e, pageObj: po, att: att, idx: idx, origPage: po.OrigPage, notesPath: notesPathForEntry(e.EntryUUID)}
+		if bytes.HasPrefix(data, []byte("%PDF-")) {
+			doc, key, err := processPDF(att)
+			if err != nil {
+				book.Warnings = append(book.Warnings, fmt.Sprintf("page %d (%s): %v", idx+1, fpath, err))
+				continue
 			}
+			local := po.OrigPage - 1
+			if local < 0 {
+				local = 0
+			}
+			if local >= len(doc.Pages) {
+				local = po.OrigPage - att.StartPage
+			}
+			if local < 0 || local >= len(doc.Pages) {
+				book.Warnings = append(book.Warnings, fmt.Sprintf("page %d: original PDF page %d out of range (pdf pages=%d, start=%d)", idx+1, po.OrigPage, len(doc.Pages), att.StartPage))
+				continue
+			}
+			pdfPage := doc.Pages[local]
+			pp.WidthPt, pp.HeightPt = pdfPage.WidthPt, pdfPage.HeightPt
+			if po.HasDims {
+				pp.WidthPt, pp.HeightPt = po.WidthPt, po.HeightPt
+			}
+			pp.BgRef = map[string]any{"kind": "pdf", "object_key": key, "page": local}
+			pp.Text = pdfPage.Text
+			pp.Words = pdfPage.Words
+			builtPage.widthPt, builtPage.heightPt = pp.WidthPt, pp.HeightPt
+		} else {
+			key, wpx, hpx, err := processScanImage(ctx, fpath, data, sink)
+			if err != nil {
+				book.Warnings = append(book.Warnings, fmt.Sprintf("page %d (%s): %v", idx+1, fpath, err))
+				continue
+			}
+			if po.HasDims {
+				pp.WidthPt, pp.HeightPt = po.WidthPt, po.HeightPt
+			} else {
+				pp.WidthPt = float64(wpx) * 72.0 / 150.0
+				pp.HeightPt = float64(hpx) * 72.0 / 150.0
+			}
+			pp.BgRef = map[string]any{"kind": "image", "object_key": key}
+			builtPage.widthPt, builtPage.heightPt = pp.WidthPt, pp.HeightPt
+		}
+		book.Pages = append(book.Pages, pp)
+		built = append(built, builtPage)
+		pageByEntry[strings.ToLower(e.EntryUUID)] = idx
+		if po.PageUUID != "" {
+			pageByPageUUID[strings.ToLower(po.PageUUID)] = idx
 		}
 	}
 	if len(book.Pages) == 0 {
 		return nil, fmt.Errorf("%w: goodnotes has no importable pages", ErrInvalidBook)
 	}
-	book.Outline = buildGNOutline(outlineEvents, pages, len(book.Pages))
+	if m, ok := book.Pages[0].BgRef.(map[string]any); ok {
+		if k, ok := m["object_key"].(string); ok {
+			book.CoverKey = k
+		}
+	}
+	book.Title = title
+	book.Lang = lang
 
-	// Handwriting recognition results in search/.
-	type textAdd struct {
-		idx  int
-		text string
-	}
-	var searchFiles []string
-	for name := range entries {
-		if strings.HasPrefix(name, "search/") && !strings.HasSuffix(name, "/") {
-			searchFiles = append(searchFiles, name)
-		}
-	}
-	sort.Strings(searchFiles)
-	var additions []textAdd
-	for si, name := range searchFiles {
-		data, err := readZipFile(entries[name], maxZipFileSize)
+	// Parse notes/<entryUUID last byte +1> for annotation elements.
+	var extraText = make(map[int][]string)
+	for _, bp := range built {
+		data, found, err := readEntry(bp.notesPath, maxZipFileSize)
 		if err != nil {
+			book.Warnings = append(book.Warnings, fmt.Sprintf("page %d notes: %v", bp.idx+1, err))
 			continue
 		}
-		txt := ""
-		if utf8.Valid(data) && isMostlyPrintable(data) {
-			txt = strings.TrimSpace(string(data))
-		} else {
-			parts := extractReadableStrings(data)
-			txt = strings.TrimSpace(strings.Join(parts, "\n"))
-		}
-		if txt == "" {
+		if !found || len(data) == 0 {
 			continue
 		}
-		idx := pageFromFileName(name, len(book.Pages))
-		if idx < 0 {
-			if len(searchFiles) == len(book.Pages) {
-				idx = si
-			} else {
-				idx = 0
+		elems, texts := parseGNNotes(data, bp.idx, bp.heightPt, func(attachmentUUID string) (string, bool) {
+			imgPath := attachmentPath(attachmentUUID)
+			imgData, ok, err := readEntry(imgPath, maxZipFileSize)
+			if err != nil || !ok {
+				return "", false
 			}
+			// Use a stable path-like name for format detection.
+			key, _, _, err := processScanImage(ctx, imgPath, imgData, sink)
+			if err != nil {
+				return "", false
+			}
+			return strings.TrimPrefix(key, "assets/"), true
+		})
+		if len(elems) > 0 {
+			book.Elements = append(book.Elements, elems...)
 		}
-		var b strings.Builder
-		for _, line := range strings.Split(txt, "\n") {
-			line = strings.TrimSpace(line)
-			if line == "" {
+		if len(texts) > 0 {
+			extraText[bp.idx] = append(extraText[bp.idx], texts...)
+		}
+	}
+	for idx, texts := range extraText {
+		for _, t := range texts {
+			if t == "" {
 				continue
 			}
-			b.WriteString("✍ ")
-			b.WriteString(line)
-			b.WriteString("\n")
-		}
-		if b.Len() > 0 {
-			additions = append(additions, textAdd{idx: idx, text: strings.TrimRight(b.String(), "\n")})
+			if book.Pages[idx].Text != "" && !strings.HasSuffix(book.Pages[idx].Text, "\n") {
+				book.Pages[idx].Text += "\n"
+			}
+			book.Pages[idx].Text += t
 		}
 	}
 
-	// Text boxes and other text in notes/ (RTF strings).
-	var noteFiles []string
+	// Parse search/ files: PDF extracted text and handwriting recognition.
+	var searchPaths []string
 	for name := range entries {
-		if strings.HasPrefix(name, "notes/") && !strings.HasSuffix(name, "/") {
-			noteFiles = append(noteFiles, name)
+		if strings.HasPrefix(name, "search/") && !strings.HasSuffix(name, "/") {
+			searchPaths = append(searchPaths, name)
 		}
 	}
-	sort.Strings(noteFiles)
-	for ni, name := range noteFiles {
-		data, err := readZipFile(entries[name], maxZipFileSize)
+	sort.Strings(searchPaths)
+	derivedPageNames := map[string]int{}
+	for _, bp := range built {
+		derivedPageNames[strings.ToLower(deriveName(bp.entry.EntryUUID))] = bp.idx
+		if bp.pageObj != nil && bp.pageObj.PageUUID != "" {
+			derivedPageNames[strings.ToLower(deriveName(bp.pageObj.PageUUID))] = bp.idx
+		}
+	}
+	// Attachment object UUID -> pages referencing it with original PDF page numbers.
+	attObjByLower := map[string]*gnAttachment{}
+	for _, a := range attachments {
+		attObjByLower[strings.ToLower(a.ObjUUID)] = a
+	}
+	var handwritingFiles []struct {
+		path string
+		text string
+	}
+	searchOrdinal := 0
+	for _, sp := range searchPaths {
+		base := strings.ToLower(path.Base(sp))
+		data, _, err := readEntry(sp, maxZipFileSize)
 		if err != nil {
+			book.Warnings = append(book.Warnings, fmt.Sprintf("search %s: %v", sp, err))
 			continue
 		}
-		text := extractNotesText(data)
+		if att, ok := attObjByLower[base]; ok {
+			// PDF extracted text: varint-delimited records.
+			recs := parseDelimitedFields(data)
+			for _, rec := range recs {
+				text, ok := stringAt(rec, 1)
+				if !ok {
+					continue
+				}
+				pageNum := 0
+				if f := firstField(rec, 2); f != nil && f.Wire == 0 {
+					pageNum = int(f.Varint)
+				}
+				for _, bp := range built {
+					if bp.att == att && bp.origPage == pageNum {
+						if strings.TrimSpace(book.Pages[bp.idx].Text) == "" {
+							book.Pages[bp.idx].Text = text
+						}
+					}
+				}
+			}
+			continue
+		}
+		fs, err := parsePBFields(data)
+		if err != nil || len(fs) == 0 {
+			continue
+		}
+		// Handwriting recognition single message {5: UUID, 6: repeated blocks}.
+		uuidVal := stringFieldValue(fs, 5)
+		var parts []string
+		for _, blk := range fieldByNum(fs, 6) {
+			if blk.Wire != 2 {
+				continue
+			}
+			bfs, err := parsePBFields(blk.Bytes)
+			if err != nil {
+				continue
+			}
+			for _, candField := range fieldByNum(bfs, 3) {
+				if s, ok := candField.asString(); ok && s != "" {
+					parts = append(parts, s)
+					break
+				}
+			}
+		}
+		text := strings.Join(parts, " ")
 		if strings.TrimSpace(text) == "" {
 			continue
 		}
-		idx := pageFromFileName(name, len(book.Pages))
-		if idx < 0 {
-			if len(noteFiles) == len(book.Pages) {
-				idx = ni
-			} else {
-				idx = 0
+		idx := -1
+		if u := strings.ToLower(uuidVal); u != "" {
+			if i, ok := pageByEntry[u]; ok {
+				idx = i
+			} else if i, ok := pageByPageUUID[u]; ok {
+				idx = i
+			} else if i, ok := derivedPageNames[u]; ok {
+				idx = i
 			}
 		}
-		additions = append(additions, textAdd{idx: idx, text: strings.TrimSpace(text)})
-	}
-	for _, add := range additions {
-		p := &book.Pages[add.idx]
-		if p.Text != "" && !strings.HasSuffix(p.Text, "\n") {
-			p.Text += "\n"
+		if idx < 0 {
+			if i, ok := derivedPageNames[base]; ok {
+				idx = i
+			}
 		}
-		p.Text += add.text
+		if idx < 0 {
+			// If field 5 is the source UUID (before +1), map it as well.
+			if src := inverseDeriveUUID(base); src != "" {
+				if i, ok := pageByEntry[src]; ok {
+					idx = i
+				} else if i, ok := pageByPageUUID[src]; ok {
+					idx = i
+				}
+			}
+		}
+		handwritingFiles = append(handwritingFiles, struct {
+			path string
+			text string
+		}{path: sp, text: text})
+		searchOrdinal++
+		if idx >= 0 {
+			appendHandwriting(&book.Pages[idx], text)
+			handwritingFiles[len(handwritingFiles)-1].text = ""
+		}
 	}
-	// Search text is normalized by the persistence layer from each page's text.
+	// Sequential fallback for page search files whose UUID cannot be mapped yet.
+	var unmatched []int
+	for i, h := range handwritingFiles {
+		if h.text != "" {
+			unmatched = append(unmatched, i)
+		}
+	}
+	if len(unmatched) == len(book.Pages) {
+		for i, hi := range unmatched {
+			appendHandwriting(&book.Pages[i], handwritingFiles[hi].text)
+		}
+	} else if len(unmatched) > 0 {
+		// Best effort: attach unmatched files to the first page and record a warning.
+		for _, hi := range unmatched {
+			appendHandwriting(&book.Pages[0], handwritingFiles[hi].text)
+		}
+		book.Warnings = append(book.Warnings, fmt.Sprintf("%d handwriting search files could not be mapped by UUID", len(unmatched)))
+	}
+
+	// Build outline tree (flat, sorted by target page order).
+	var outRecs []gnOutlineRec
+	for _, r := range outlines {
+		outRecs = append(outRecs, r)
+	}
+	sort.SliceStable(outRecs, func(i, j int) bool {
+		pi, pj := pageByEntry[strings.ToLower(outRecs[i].EntryUUID)], pageByEntry[strings.ToLower(outRecs[j].EntryUUID)]
+		if pi != pj {
+			return pi < pj
+		}
+		if outRecs[i].Seq != outRecs[j].Seq {
+			return outRecs[i].Seq < outRecs[j].Seq
+		}
+		return outRecs[i].ItemUUID < outRecs[j].ItemUUID
+	})
+	for _, r := range outRecs {
+		idx, ok := pageByEntry[strings.ToLower(r.EntryUUID)]
+		if !ok {
+			// Orphan bookmark referencing a deleted/unknown page.
+			continue
+		}
+		if strings.TrimSpace(r.Title) == "" {
+			continue
+		}
+		book.Outline = append(book.Outline, OutlineInput{Title: r.Title, PageIdx: idx})
+	}
 	return book, nil
 }
 
-type gnBGRef struct {
-	AttachID string
-	Page     *int
+func appendHandwriting(p *ParsedPage, text string) {
+	if p.Text != "" && !strings.HasSuffix(p.Text, "\n") {
+		p.Text += "\n"
+	}
+	p.Text += "✍ " + text
 }
 
-type attachmentFile struct {
-	name  string
-	data  []byte
-	isPDF bool
+func readGNManifest(readEntry func(string, int64) ([]byte, bool, error), name string) map[string]string {
+	out := map[string]string{}
+	data, ok, err := readEntry(name, maxZipFileSize)
+	if err != nil || !ok || len(data) == 0 {
+		return out
+	}
+	for _, rec := range parseDelimitedFields(data) {
+		id, ok1 := stringAt(rec, 1)
+		p, ok2 := stringAt(rec, 2)
+		if ok1 && ok2 && id != "" && p != "" {
+			out[strings.ToLower(id)] = p
+		}
+	}
+	return out
 }
 
-func findAttachment(byName, byBase map[string]*attachmentFile, want string) *attachmentFile {
-	if a := byName[want]; a != nil {
-		return a
+func parseDelimitedFields(data []byte) [][]pbField {
+	var out [][]pbField
+	rest := data
+	for len(rest) > 0 {
+		l, n := binary.Uvarint(rest)
+		if n <= 0 || l == 0 || l > uint64(len(rest)-n) {
+			break
+		}
+		rec := rest[n : n+int(l)]
+		rest = rest[n+int(l):]
+		fs, err := parsePBFields(rec)
+		if err != nil {
+			continue
+		}
+		out = append(out, fs)
 	}
-	if a := byBase[path.Base(want)]; a != nil {
-		return a
-	}
-	wantBase := strings.TrimSuffix(path.Base(want), path.Ext(want))
-	if a := byBase[wantBase]; a != nil {
-		return a
-	}
-	return nil
+	return out
 }
 
-type gnAttachment struct {
-	ID   string
-	Name string
-	Data []byte
+func parseGNEventStream(data []byte) []gnEvent {
+	recs := parseDelimitedFields(data)
+	var out []gnEvent
+	for _, fs := range recs {
+		objID := stringFieldValue(fs, 1)
+		var payload []pbField
+		kind := 0
+		for _, f := range fs {
+			if f.Num == 1 || f.Wire != 2 {
+				continue
+			}
+			sub, err := parsePBFields(f.Bytes)
+			if err != nil {
+				continue
+			}
+			if kind == 0 || f.Num > kind {
+				kind = f.Num
+				payload = sub
+			}
+		}
+		if kind == 0 {
+			continue
+		}
+		out = append(out, gnEvent{Kind: kind, ObjectID: objID, Payload: payload})
+	}
+	return out
+}
+
+func stringFieldValue(fs []pbField, num int) string {
+	f := firstField(fs, num)
+	if f == nil {
+		return ""
+	}
+	if s, ok := f.asString(); ok {
+		return s
+	}
+	return ""
+}
+
+func stringAt(fs []pbField, num int) (string, bool) {
+	return firstString(fs, num), firstString(fs, num) != ""
+}
+
+// lwwStringField unwraps {1: value, 2: {1: counter, 2: hash}} and also accepts
+// a direct string value for robustness.
+func lwwStringField(fs []pbField, num int) (string, uint64, bool) {
+	f := firstField(fs, num)
+	if f == nil || f.Wire != 2 {
+		return "", 0, false
+	}
+	sub, err := parsePBFields(f.Bytes)
+	if err == nil && len(sub) > 0 {
+		vf := firstField(sub, 1)
+		if vf != nil {
+			val := ""
+			if s, ok := vf.asString(); ok {
+				val = s
+			} else if len(vf.Bytes) > 0 && isPrintableUTF8(vf.Bytes) {
+				val = string(vf.Bytes)
+			}
+			if val != "" {
+				var counter uint64
+				if ver := firstField(sub, 2); ver != nil && ver.Wire == 2 {
+					if vfs, err := parsePBFields(ver.Bytes); err == nil {
+						if cf := firstField(vfs, 1); cf != nil && cf.Wire == 0 {
+							counter = cf.Varint
+						}
+					}
+				}
+				return val, counter, true
+			}
+		}
+	}
+	if s, ok := f.asString(); ok {
+		return s, 0, true
+	}
+	return "", 0, false
+}
+
+func deriveUUIDFilename(id string) string {
+	id = strings.TrimSpace(id)
+	if len(id) < 2 {
+		return id
+	}
+	suffix := id[len(id)-2:]
+	v, err := strconv.ParseUint(suffix, 16, 8)
+	if err != nil {
+		return id
+	}
+	nv := (v + 1) & 0xff
+	upper := strings.ToUpper(suffix) == suffix && strings.ContainsAny(suffix, "ABCDEF")
+	format := "%02x"
+	if upper {
+		format = "%02X"
+	}
+	return id[:len(id)-2] + fmt.Sprintf(format, nv)
+}
+
+func inverseDeriveUUID(name string) string {
+	name = strings.TrimSpace(name)
+	if len(name) < 2 {
+		return ""
+	}
+	suffix := name[len(name)-2:]
+	v, err := strconv.ParseUint(suffix, 16, 8)
+	if err != nil {
+		return ""
+	}
+	nv := (v + 0xff) & 0xff
+	upper := strings.ToUpper(suffix) == suffix && strings.ContainsAny(suffix, "ABCDEF")
+	format := "%02x"
+	if upper {
+		format = "%02X"
+	}
+	return strings.ToLower(name[:len(name)-2] + fmt.Sprintf(format, nv))
+}
+
+func parseGNNotes(data []byte, pageIdx int, pageHeightPt float64, resolveAttachment func(string) (string, bool)) ([]ParsedElement, []string) {
+	records := parseDelimitedFields(data)
+	var elems []ParsedElement
+	var texts []string
+	for i := 0; i+1 < len(records); i += 2 {
+		ver := records[i]
+		payload := records[i+1]
+		elemID, ok1 := stringAt(ver, 1)
+		if !ok1 || uuid.Validate(elemID) != nil {
+			// Try shifting by one if the pair is not aligned.
+			if _, _, ok := firstElementField(records[i]); ok || i+2 >= len(records) {
+				continue
+			}
+			i--
+			continue
+		}
+		var counter uint64
+		var lwwHash string
+		if vf := firstField(ver, 2); vf != nil && vf.Wire == 2 {
+			if vfs, err := parsePBFields(vf.Bytes); err == nil {
+				if cf := firstField(vfs, 1); cf != nil && cf.Wire == 0 {
+					counter = cf.Varint
+				}
+				if hf := firstField(vfs, 2); hf != nil && hf.Wire == 0 {
+					lwwHash = strconv.FormatUint(hf.Varint, 10)
+				}
+			}
+		}
+		top, kind, ok := firstElementField(payload)
+		if !ok {
+			continue
+		}
+		sub, err := parsePBFields(top.Bytes)
+		if err != nil {
+			continue
+		}
+		payloadElemID := stringFieldValue(sub, 1)
+		if payloadElemID != "" {
+			elemID = payloadElemID
+		}
+		if uuid.Validate(elemID) != nil {
+			continue
+		}
+		switch kind {
+		case 7: // stroke
+			color := colorFromFields(sub, 4)
+			blob := []byte(nil)
+			if bf := firstField(sub, 2); bf != nil && bf.Wire == 2 {
+				blob = bf.Bytes
+			}
+			gnPts, penWidth := parseBV41(blob)
+			pts := make([][]float64, 0, len(gnPts))
+			for _, pt := range gnPts {
+				pts = append(pts, []float64{pt[0] * gnCoordScale, pageHeightPt - pt[1]*gnCoordScale, 1.0})
+			}
+			tool := "pen"
+			if color[3] < 0.999 {
+				tool = "marker"
+			}
+			width := penWidth * gnCoordScale
+			if width <= 0 {
+				width = 2.0
+			}
+			elems = append(elems, ParsedElement{
+				PageIdx: pageIdx, ElemID: elemID, Kind: "stroke",
+				Data: map[string]any{
+					"id": elemID, "type": "stroke", "tool": tool,
+					"color": []float64{color[0], color[1], color[2], color[3]},
+					"width": width, "points": pts,
+				},
+				LWWCounter: counter, LWWHash: lwwHash,
+			})
+		case 1: // image
+			frame, ok := parseGNFrame(sub, pageHeightPt)
+			if !ok {
+				continue
+			}
+			attUUID := stringFieldValue(sub, 4)
+			if attUUID == "" {
+				attUUID = stringFieldValue(ver, 4)
+			}
+			if attUUID == "" {
+				continue
+			}
+			sha, ok := resolveAttachment(attUUID)
+			if !ok {
+				continue
+			}
+			elems = append(elems, ParsedElement{
+				PageIdx: pageIdx, ElemID: elemID, Kind: "image",
+				Data: map[string]any{
+					"id": elemID, "type": "image", "attachment": sha, "frame": frame,
+				},
+				LWWCounter: counter, LWWHash: lwwHash,
+			})
+		case 8: // text box
+			frame, ok := parseGNFrame(sub, pageHeightPt)
+			if !ok {
+				continue
+			}
+			color := colorFromFields(sub, 4)
+			rtf := stringFieldValue(sub, 6)
+			if rtf == "" {
+				if f := firstField(sub, 6); f != nil && f.Wire == 2 {
+					rtf = string(f.Bytes)
+				}
+			}
+			text := strings.TrimSpace(rtfToText(rtf))
+			fontSize, _ := firstNum(sub, 10)
+			if fontSize <= 0 {
+				fontSize = 10
+			}
+			elems = append(elems, ParsedElement{
+				PageIdx: pageIdx, ElemID: elemID, Kind: "text",
+				Data: map[string]any{
+					"id": elemID, "type": "text", "frame": frame, "text": text,
+					"font_size": fontSize, "color": []float64{color[0], color[1], color[2], color[3]},
+					"align": "left",
+				},
+				LWWCounter: counter, LWWHash: lwwHash,
+			})
+			if text != "" {
+				texts = append(texts, text)
+			}
+		}
+	}
+	return elems, texts
+}
+
+func firstElementField(fs []pbField) (pbField, int, bool) {
+	for _, f := range fs {
+		if f.Wire != 2 {
+			continue
+		}
+		switch f.Num {
+		case 7, 1, 8:
+			return f, f.Num, true
+		}
+	}
+	return pbField{}, 0, false
+}
+
+func colorFromFields(fs []pbField, num int) [4]float64 {
+	c := [4]float64{0, 0, 0, 1}
+	f := firstField(fs, num)
+	if f == nil || f.Wire != 2 {
+		return c
+	}
+	sub, err := parsePBFields(f.Bytes)
+	if err != nil {
+		return c
+	}
+	for i := 1; i <= 4; i++ {
+		if cf := firstField(sub, i); cf != nil {
+			if v, ok := cf.asDouble(); ok {
+				if i == 4 {
+					c[3] = v
+				} else {
+					c[i-1] = v
+				}
+			}
+		}
+	}
+	return c
+}
+
+func parseGNFrame(sub []pbField, pageHeightPt float64) ([]float64, bool) {
+	frameField := firstField(sub, 3)
+	if frameField == nil || frameField.Wire != 2 {
+		frameField = firstField(sub, 2)
+	}
+	if frameField == nil || frameField.Wire != 2 {
+		return nil, false
+	}
+	ffs, err := parsePBFields(frameField.Bytes)
+	if err != nil {
+		return nil, false
+	}
+	pos1 := firstField(ffs, 1)
+	size2 := firstField(ffs, 2)
+	if pos1 == nil || size2 == nil || pos1.Wire != 2 || size2.Wire != 2 {
+		return nil, false
+	}
+	pfs, err := parsePBFields(pos1.Bytes)
+	if err != nil {
+		return nil, false
+	}
+	sfs, err := parsePBFields(size2.Bytes)
+	if err != nil {
+		return nil, false
+	}
+	x, okx := firstNum(pfs, 1)
+	y, oky := firstNum(pfs, 2)
+	w, okw := firstNum(sfs, 1)
+	h, okh := firstNum(sfs, 2)
+	if !okx || !oky || !okw || !okh {
+		return nil, false
+	}
+	X := x * gnCoordScale
+	W := w * gnCoordScale
+	H := h * gnCoordScale
+	Y := pageHeightPt - (y+h)*gnCoordScale
+	return []float64{X, Y, W, H}, true
+}
+
+// parseBV41 decodes GoodNotes bv41 stroke blobs. Raw float32 runs are recovered
+// exactly; packed strokes fall back to a straight line between start and end.
+func parseBV41(blob []byte) ([][2]float64, float64) {
+	if len(blob) == 0 {
+		return nil, 0
+	}
+	var penWidth float64
+	dataStart := 0
+	if idx := bytes.Index(blob, []byte("vA(f)")); idx >= 0 {
+		pos := idx + len("vA(f)")
+		if pos+3 <= len(blob) && blob[pos] == 0 && blob[pos+1] == 2 && blob[pos+2] == 0 {
+			pos += 3
+		}
+		if pos+4 <= len(blob) {
+			penWidth = float64(math.Float32frombits(binary.LittleEndian.Uint32(blob[pos : pos+4])))
+			if math.IsNaN(penWidth) || math.IsInf(penWidth, 0) || penWidth < 0 || penWidth > 10000 {
+				penWidth = 0
+			}
+			dataStart = pos + 4
+		}
+	}
+	body := blob[dataStart:]
+	runs := coordRuns(body)
+	best := longestCoordRunFromRuns(runs)
+	marker := bytes.Contains(body, []byte{0x08, 0x00, 0x31})
+	var pts [][2]float64
+	if !marker || len(best) >= 8 {
+		if len(best) >= 4 {
+			for i := 0; i+1 < len(best); i += 2 {
+				pts = append(pts, [2]float64{best[i], best[i+1]})
+			}
+		} else if len(best) >= 2 {
+			pts = append(pts, [2]float64{best[0], best[1]})
+		}
+	}
+	if len(pts) < 2 && marker {
+		// Packed stroke: start and end float32 values are readable around the
+		// marker; approximate the intermediate points by a straight line.
+		sort.SliceStable(runs, func(i, j int) bool { return runs[i].start < runs[j].start })
+		var singles [][2]float64
+		addPoint := func(x, y float64) {
+			if math.Abs(x) < 0.001 && math.Abs(y) < 0.001 {
+				return
+			}
+			pt := [2]float64{x, y}
+			if len(singles) == 0 || singles[len(singles)-1] != pt {
+				singles = append(singles, pt)
+			}
+		}
+		for _, r := range runs {
+			vals := r.vals
+			for i := 0; i+1 < len(vals); i++ {
+				if math.Abs(vals[i]) >= 0.001 && math.Abs(vals[i+1]) >= 0.001 {
+					addPoint(vals[i], vals[i+1])
+				}
+			}
+			if len(vals) >= 2 {
+				addPoint(vals[len(vals)-2], vals[len(vals)-1])
+			}
+		}
+		if len(singles) >= 2 {
+			pts = [][2]float64{singles[0], singles[len(singles)-1]}
+		}
+	}
+	return pts, penWidth
+}
+
+func validCoordFloat(f float32) bool {
+	v := float64(f)
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return false
+	}
+	a := math.Abs(v)
+	if a > 100000 {
+		return false
+	}
+	if a != 0 && a < 1e-4 {
+		return false
+	}
+	return true
+}
+
+type coordRun struct {
+	start int
+	vals  []float64
+}
+
+func coordRuns(blob []byte) []coordRun {
+	var runs []coordRun
+	for phase := 0; phase < 4; phase++ {
+		var cur []float64
+		curStart := -1
+		flush := func() {
+			if len(cur) >= 2 {
+				nonZero := false
+				for _, v := range cur {
+					if math.Abs(v) > 0.001 {
+						nonZero = true
+						break
+					}
+				}
+				if nonZero {
+					runs = append(runs, coordRun{start: curStart, vals: append([]float64(nil), cur...)})
+				}
+			}
+			cur = nil
+			curStart = -1
+		}
+		for p := phase; p+4 <= len(blob); p += 4 {
+			f := math.Float32frombits(binary.LittleEndian.Uint32(blob[p : p+4]))
+			if validCoordFloat(f) {
+				if len(cur) == 0 {
+					curStart = p
+				}
+				cur = append(cur, float64(f))
+			} else {
+				flush()
+			}
+		}
+		flush()
+	}
+	return runs
+}
+
+func longestCoordRunFromRuns(runs []coordRun) []float64 {
+	var best []float64
+	bestNonZero := false
+	for _, run := range runs {
+		vals := run.vals
+		if len(vals)%2 == 1 {
+			vals = vals[:len(vals)-1]
+		}
+		nonZero := false
+		for _, v := range vals {
+			if math.Abs(v) > 0.1 {
+				nonZero = true
+				break
+			}
+		}
+		if len(vals) > len(best) || (len(vals) == len(best) && nonZero && !bestNonZero) {
+			best = append([]float64(nil), vals...)
+			bestNonZero = nonZero
+		}
+	}
+	if len(best) >= 4 && !bestNonZero {
+		return nil
+	}
+	return best
 }
 
 func safeZipEntries(files []*zip.File) (map[string]*zip.File, error) {
@@ -548,270 +1142,14 @@ func safeZipEntries(files []*zip.File) (map[string]*zip.File, error) {
 	return entries, nil
 }
 
-func collectGNEvents(data []byte) []gnEvent {
-	return collectGNEventsDepth(data, 0)
-}
-
-func collectGNEventsDepth(data []byte, depth int) []gnEvent {
-	if depth > 8 || len(data) == 0 {
-		return nil
-	}
-	fs, err := parsePBFields(data)
-	if err == nil && len(fs) > 0 {
-		if ev, ok := detectGNEvent(fs); ok {
-			return []gnEvent{ev}
-		}
-		var out []gnEvent
-		for _, f := range fs {
-			if f.Wire == 2 && len(f.Bytes) > 0 {
-				out = append(out, collectGNEventsDepth(f.Bytes, depth+1)...)
-			}
-		}
-		if len(out) > 0 {
-			return out
-		}
-	}
-	// Fallback: length-delimited stream of event messages.
-	var out []gnEvent
-	rest := data
-	for len(rest) > 0 {
-		l, n := binaryUvarint(rest)
-		if n <= 0 || l <= 0 || l > uint64(len(rest)-n) {
-			return out
-		}
-		frame := rest[n : n+int(l)]
-		evs := collectGNEventsDepth(frame, depth+1)
-		if len(evs) == 0 {
-			return out
-		}
-		out = append(out, evs...)
-		rest = rest[n+int(l):]
-	}
-	return out
-}
-
-func binaryUvarint(b []byte) (uint64, int) {
-	var x uint64
-	var s uint
-	for i, c := range b {
-		if i == 10 {
-			return 0, -1
-		}
-		if c < 0x80 {
-			return x | uint64(c)<<s, i + 1
-		}
-		x |= uint64(c&0x7f) << s
-		s += 7
-	}
-	return 0, 0
-}
-
-func detectGNEvent(fs []pbField) (gnEvent, bool) {
-	tf := firstField(fs, 1)
-	if tf == nil || tf.Wire != 0 {
-		return gnEvent{}, false
-	}
-	k := int(tf.Varint)
-	switch k {
-	case 1, 2, 3, 6, 54, 55, 65:
-	default:
-		return gnEvent{}, false
-	}
-	var payload []pbField
-	if pf := firstField(fs, 2); pf != nil && pf.Wire == 2 {
-		if sub, err := parsePBFields(pf.Bytes); err == nil && len(sub) > 0 {
-			payload = sub
-		}
-	}
-	if payload == nil {
-		for _, f := range fs {
-			if f.Num == 1 && f.Wire == 0 {
-				continue
-			}
-			payload = append(payload, f)
-		}
-	}
-	return gnEvent{Kind: k, Fields: payload}, true
-}
-
-func extractID(fs []pbField, num int) string {
-	f := firstField(fs, num)
-	if f == nil {
-		return ""
-	}
-	if f.Wire == 2 {
-		b := f.Bytes
-		if len(b) == 16 {
-			return hex.EncodeToString(b)
-		}
-		if isPrintableUTF8(b) {
-			s := string(b)
-			if len(s) <= 64 && !strings.ContainsAny(s, "/\\") {
-				return s
-			}
-		}
-	}
-	if f.Wire == 0 {
-		return strconv.FormatUint(f.Varint, 10)
-	}
-	return ""
-}
-
-func plausibleDims(fs []pbField) []float64 {
-	var out []float64
-	for _, f := range fs {
-		if f.Wire != 1 && f.Wire != 5 {
-			continue
-		}
-		v, _ := f.asDouble()
-		if v >= 10 && v <= 20000 {
-			out = append(out, v)
-			if len(out) == 2 {
-				break
-			}
-		}
-	}
-	return out
-}
-
-func parseOutlineEvent(pf []pbField, seq int) gnOutlineEvent {
-	oe := gnOutlineEvent{}
-	oe.Title = firstString(pf, 1)
-	oe.NodeID = extractID(pf, 7)
-	if oe.NodeID == "" {
-		oe.NodeID = extractID(pf, 1)
-	}
-	if f := firstField(pf, 2); f != nil {
-		if f.Wire == 2 {
-			if len(f.Bytes) == 16 {
-				oe.PageID = hex.EncodeToString(f.Bytes)
-			} else if s, ok := f.asString(); ok {
-				oe.PageID = s
-			}
-		} else if v, ok := f.asDouble(); ok {
-			n := int(v)
-			oe.PageIdx = &n
-		}
-	}
-	oe.ParentID = extractID(pf, 3)
-	if f4 := firstField(pf, 4); f4 != nil {
-		if s, ok := f4.asString(); ok {
-			oe.SortKey = s
-		} else if v, ok := f4.asDouble(); ok {
-			oe.OrderNum, oe.OrderStr, oe.HasOrder = v, fmt.Sprintf("%020.6f", v), true
-		}
-	}
-	if v, ok := firstNum(pf, 5); ok {
-		oe.LWW = v
-	}
-	if v, ok := firstNum(pf, 6); ok && v > oe.LWW {
-		oe.LWW = v
-	}
-	if oe.NodeID == "" {
-		oe.NodeID = fmt.Sprintf("outline-%d-%s", seq, oe.Title)
-	}
-	return oe
-}
-
-func buildGNOutline(events []gnOutlineEvent, orderedPages []*gnPageEvent, pageCount int) []OutlineInput {
-	pageIndex := map[string]int{}
-	for i, p := range orderedPages {
-		pageIndex[p.ID] = i
-	}
-	// LWW per node ID.
-	latest := map[string]gnOutlineEvent{}
-	for _, e := range events {
-		prev, ok := latest[e.NodeID]
-		if !ok || e.LWW >= prev.LWW {
-			latest[e.NodeID] = e
-		}
-	}
-	nodes := make([]gnOutlineEvent, 0, len(latest))
-	for _, e := range latest {
-		nodes = append(nodes, e)
-	}
-	sort.SliceStable(nodes, func(i, j int) bool {
-		if nodes[i].HasOrder && nodes[j].HasOrder && nodes[i].OrderNum != nodes[j].OrderNum {
-			return nodes[i].OrderNum < nodes[j].OrderNum
-		}
-		if nodes[i].SortKey != nodes[j].SortKey {
-			return nodes[i].SortKey < nodes[j].SortKey
-		}
-		return nodes[i].NodeID < nodes[j].NodeID
-	})
-	children := map[string][]gnOutlineEvent{}
-	var roots []gnOutlineEvent
-	ids := map[string]bool{}
-	for _, n := range nodes {
-		ids[n.NodeID] = true
-	}
-	for _, n := range nodes {
-		if n.ParentID != "" && ids[n.ParentID] && n.ParentID != n.NodeID {
-			children[n.ParentID] = append(children[n.ParentID], n)
-		} else {
-			roots = append(roots, n)
-		}
-	}
-	var build func(list []gnOutlineEvent, depth int) []OutlineInput
-	build = func(list []gnOutlineEvent, depth int) []OutlineInput {
-		if depth > 16 {
-			return nil
-		}
-		out := make([]OutlineInput, 0, len(list))
-		for _, n := range list {
-			page := 0
-			if idx, ok := pageIndex[n.PageID]; ok {
-				page = idx
-			} else if n.PageIdx != nil {
-				page = *n.PageIdx
-				if page > 0 && page <= pageCount && !pageIndexHasID(n.PageID) {
-					// Heuristic: explicit values larger than 0 are treated as 1-based.
-					page--
-				}
-			}
-			if page < 0 {
-				page = 0
-			}
-			if page >= pageCount {
-				page = pageCount - 1
-			}
-			out = append(out, OutlineInput{
-				Title:    n.Title,
-				PageIdx:  page,
-				Children: build(children[n.NodeID], depth+1),
-			})
-		}
-		return out
-	}
-	return build(roots, 0)
-}
-
-func pageIndexHasID(id string) bool { return id != "" }
-
-// pageFromFileName extracts a 1-based page number embedded in a file name.
-func pageFromFileName(name string, pageCount int) int {
-	base := path.Base(name)
-	withoutExt := strings.TrimSuffix(base, path.Ext(base))
-	if n, err := strconv.Atoi(withoutExt); err == nil {
-		if n >= 1 && n <= pageCount {
-			return n - 1
-		}
-	}
-	matches := digitsRe.FindAllString(withoutExt, -1)
-	if len(matches) > 0 {
-		if n, err := strconv.Atoi(matches[len(matches)-1]); err == nil && n >= 1 && n <= pageCount {
-			return n - 1
-		}
-	}
-	return -1
-}
-
 func isMostlyPrintable(b []byte) bool {
 	if len(b) == 0 {
 		return false
 	}
 	bad := 0
+	total := 0
 	for _, r := range string(b) {
+		total++
 		if r == '\n' || r == '\r' || r == '\t' {
 			continue
 		}
@@ -819,7 +1157,7 @@ func isMostlyPrintable(b []byte) bool {
 			bad++
 		}
 	}
-	return bad*10 < len([]rune(string(b)))
+	return total > 0 && bad*10 < total
 }
 
 func extractNotesText(data []byte) string {
@@ -840,7 +1178,7 @@ func extractNotesText(data []byte) string {
 	if len(parts) == 0 {
 		for _, s := range extractReadableStrings(data) {
 			s = strings.TrimSpace(s)
-			if s == "" || strings.Contains(s, "\\rtf") {
+			if s == "" || strings.Contains(s, `\rtf`) {
 				continue
 			}
 			if len([]rune(s)) >= 2 {
@@ -877,6 +1215,16 @@ func extractBalancedRTF(b []byte) string {
 }
 
 func rtfToText(rtf string) string {
+	if !strings.Contains(rtf, `\rtf`) {
+		if idx := strings.Index(rtf, "{\\rtf"); idx >= 0 {
+			rtf = rtf[idx:]
+		} else {
+			if isPrintableUTF8([]byte(rtf)) {
+				return strings.TrimSpace(rtf)
+			}
+			return strings.TrimSpace(rtf)
+		}
+	}
 	var b strings.Builder
 	depth := 0
 	skipDepth := -1
@@ -932,7 +1280,6 @@ func rtfToText(rtf string) string {
 						}
 					}
 				}
-				// Skip replacement char.
 				i = k
 				if i < len(rtf) && rtf[i] == '?' {
 					i++
@@ -959,7 +1306,6 @@ func rtfToText(rtf string) string {
 					b.WriteByte('\t')
 				}
 			}
-			// Consume numeric parameter if present.
 			k := j
 			if k < len(rtf) && (rtf[k] == '-' || (rtf[k] >= '0' && rtf[k] <= '9')) {
 				for k < len(rtf) && ((rtf[k] >= '0' && rtf[k] <= '9') || rtf[k] == '-') {
