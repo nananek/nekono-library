@@ -120,6 +120,8 @@ docker pull ghcr.io/nananek/nekono-library:latest
 
 初回 push 後、パッケージは既定で非公開です。公開するにはリポジトリまたはアカウント/Organization の Packages ページで `nekono-library` を開き、Package settings → Danger Zone → Change visibility から `Public` に変更します。
 
+Web フォントの Noto Sans JP と Noto Serif JP は git にバイナリを置かず、`server/Dockerfile` のビルド時に Google Fonts リポジトリの固定コミット `d50d12f162efc7bde4ce60f64b03949c56c9f317` から取得してイメージへ同梱します。SIL Open Font License 1.1 のライセンスファイルも同梱し、イメージ内では `/fonts/NotoSansJP.ttf`、`/fonts/NotoSerifJP.ttf`、`/fonts/OFL-NotoSansJP.txt`、`/fonts/OFL-NotoSerifJP.txt` として配信されます。ライセンス全文（Noto Sans JP / Noto Serif JP の OFL 1.1 とアプリ本体の AGPL-3.0）は `server/internal/web/static/licenses/` に静的ファイルとして同梱し、設定画面の「ライセンス表記」で確認できます。詳細は `server/internal/web/static/fonts/README.md` を参照してください。
+
 ## 注釈同期 API（M2 第1スライス）
 
 注釈は PDF pt の座標（原点左上、y 下向き）で表し、色は RGBA の `[0,1]` です。ストロークの点は `[x, y, pressure?, tiltX?, tiltY?]` の3〜5要素で、筆圧を省略すると `1`、傾きを省略すると `0` として正規化します。`tiltX` / `tiltY` は Pointer Events と同じく -90〜90 の範囲です。3要素の入力は3要素、4要素の入力は4要素（`tiltX` のみ）、5要素の入力は5要素として正規化して保持します。保存する要素は `stroke` / `text` / `image` の3種類で、`id` は操作の `elem_id` と一致する UUID でなければなりません。テキストの `font` は `sans`（Noto Sans JP）または `serif`（Noto Serif JP）で、省略時は `sans` として正規化します。

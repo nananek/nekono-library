@@ -18,7 +18,7 @@ self.addEventListener('fetch', (event) => {
   if (url.pathname.startsWith('/assets/')) return;
   event.respondWith(
     caches.match(req).then((cached) => cached || fetch(req).then((res) => {
-      if (res.ok && (url.pathname === '/' || url.pathname.endsWith('.js') || url.pathname.endsWith('.css') || url.pathname.endsWith('.svg') || url.pathname.endsWith('.woff2'))) {
+      if (res.ok && (url.pathname === '/' || url.pathname.endsWith('.js') || url.pathname.endsWith('.css') || url.pathname.endsWith('.svg') || url.pathname.endsWith('.woff2') || url.pathname.endsWith('.ttf'))) {
         const copy = res.clone();
         caches.open(CACHE).then((c) => c.put(req, copy));
       }
