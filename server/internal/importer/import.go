@@ -88,7 +88,7 @@ func ParsePDFBook(ctx context.Context, data []byte, sha string, sink AssetSink) 
 		})
 	}
 	book.Outline = convertPDFOutline(doc.Outline)
-	return book, nil
+	return sanitizeParsedBook(book), nil
 }
 
 func convertPDFOutline(in []pdfpkg.Outline) []OutlineInput {

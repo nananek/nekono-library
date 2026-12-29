@@ -32,6 +32,16 @@ func TestLocateFullWidthCase(t *testing.T) {
 	}
 }
 
+func TestNormalizeDropsNULWithoutShiftingOffsets(t *testing.T) {
+	if got := Normalize("A\x00B"); got != "ab" {
+		t.Fatalf("got %q", got)
+	}
+	nt, offsets := NormalizeWithOffsets("A\x00B")
+	if nt != "ab" || len(offsets) != 2 || offsets[0] != 0 || offsets[1] != 2 {
+		t.Fatalf("nt=%q offsets=%v", nt, offsets)
+	}
+}
+
 func TestSnippet(t *testing.T) {
 	text := "あいうえおかきくけこさしすせそ"
 	snip, off := Snippet(text, 5, 7, 4)

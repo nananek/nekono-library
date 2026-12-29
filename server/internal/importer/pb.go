@@ -5,6 +5,8 @@ import (
 	"errors"
 	"math"
 	"unicode/utf8"
+
+	"github.com/nananek/nekono-library/server/internal/textsanitize"
 )
 
 type pbField struct {
@@ -80,13 +82,14 @@ func (f pbField) asDouble() (float64, bool) {
 }
 
 func (f pbField) asString() (string, bool) {
-	if f.Wire != 2 || len(f.Bytes) == 0 {
+	if f.Wire != 2 || len(f.Bytes) == 0 || !utf8.Valid(f.Bytes) {
 		return "", false
 	}
-	if !isPrintableUTF8(f.Bytes) {
+	s := textsanitize.String(string(f.Bytes))
+	if !isPrintableUTF8([]byte(s)) {
 		return "", false
 	}
-	return string(f.Bytes), true
+	return s, true
 }
 
 func isPrintableUTF8(b []byte) bool {
