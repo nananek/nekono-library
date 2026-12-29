@@ -131,6 +131,36 @@ test.describe('M1 browser E2E', () => {
     await expect(defaultFontSelect).toBeVisible();
     await defaultFontSelect.selectOption('serif');
     expect(await page.evaluate(() => localStorage.getItem('nekono-default-text-font'))).toBe('serif');
+    const licenseDetails = page.locator('.license-details');
+    await expect(licenseDetails).toBeVisible();
+    await licenseDetails.locator('summary').click();
+    await expect(licenseDetails).toHaveJSProperty('open', true);
+    await expect(licenseDetails).toContainText('Noto Sans JP');
+    await expect(licenseDetails).toContainText('Noto Serif JP');
+    await expect(licenseDetails).toContainText('SIL Open Font License 1.1');
+    await expect(licenseDetails).toContainText('AGPL-3.0');
+    await expect(licenseDetails.locator('a[href="/fonts/OFL-NotoSansJP.txt"]')).toBeVisible();
+    await expect(licenseDetails.locator('a[href="/fonts/OFL-NotoSerifJP.txt"]')).toBeVisible();
+    await expect(licenseDetails.locator('a[href="https://github.com/nananek/nekono-library"]')).toBeVisible();
+    const notoSansLicense = licenseDetails.locator('#license-noto-sans');
+    const notoSerifLicense = licenseDetails.locator('#license-noto-serif');
+    const agplLicense = licenseDetails.locator('#license-agpl');
+    await expect(notoSansLicense).toContainText('SIL OPEN FONT LICENSE Version 1.1');
+    await expect(notoSansLicense).toContainText('Copyright 2014-2021 Adobe');
+    await expect(notoSerifLicense).toContainText('SIL OPEN FONT LICENSE Version 1.1');
+    await expect(notoSerifLicense).toContainText('Copyright 2012 Google Inc.');
+    await expect(agplLicense).toContainText('GNU AFFERO GENERAL PUBLIC LICENSE');
+    await expect(agplLicense).toContainText('Version 3, 19 November 2007');
+    const licenseScroll = await licenseDetails.locator('.license-text').evaluateAll((els) => els.map((el) => ({
+      overflowY: getComputedStyle(el).overflowY,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+    })));
+    expect(licenseScroll).toHaveLength(3);
+    for (const box of licenseScroll) {
+      expect(box.overflowY).toBe('auto');
+      expect(box.scrollHeight).toBeGreaterThan(box.clientHeight);
+    }
     await page.fill('#passkey-label', 'E2E Key');
     await page.click('#register-passkey');
     await expect(page.locator('#passkey-status')).toContainText('追加しました');

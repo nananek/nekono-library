@@ -1,14 +1,14 @@
 @font-face {
   font-family: "Noto Sans JP";
-  src: url("/fonts/NotoSansJP-Regular.woff2") format("woff2");
-  font-weight: 400;
+  src: url("/fonts/NotoSansJP.ttf") format("truetype");
+  font-weight: 100 900;
   font-style: normal;
   font-display: swap;
 }
 @font-face {
   font-family: "Noto Serif JP";
-  src: url("/fonts/NotoSerifJP-Regular.woff2") format("woff2");
-  font-weight: 400;
+  src: url("/fonts/NotoSerifJP.ttf") format("truetype");
+  font-weight: 100 900;
   font-style: normal;
   font-display: swap;
 }
@@ -247,6 +247,22 @@ a { color: var(--accent); }
 .settings-head p { margin: 0; }
 .settings-section { margin-top: 24px; }
 .settings-section h3 { font-size: 16px; margin: 0 0 12px; }
+.license-details { border-top: 1px solid var(--line); padding-top: 12px; }
+.license-details summary {
+  cursor: pointer; font-size: 16px; font-weight: 600; color: var(--ink);
+}
+.license-details[open] summary { margin-bottom: 12px; }
+.license-sections { display: flex; flex-direction: column; gap: 18px; }
+.license-section h4 { margin: 0 0 4px; font-size: 14px; font-weight: 600; color: var(--ink); }
+.license-meta { margin: 0 0 8px; font-size: 12px; line-height: 1.6; color: var(--muted); overflow-wrap: anywhere; }
+.license-meta a { color: var(--accent); }
+.license-text {
+  margin: 0; padding: 12px; max-height: 280px; overflow: auto;
+  background: var(--bg); border: 1px solid var(--line); border-radius: 8px;
+  color: var(--ink); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  font-size: 12px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere;
+  tab-size: 2;
+}
 .back-link { text-decoration: none; white-space: nowrap; font-size: 14px; }
 .passkey-list { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 8px; }
 .passkey-item {
