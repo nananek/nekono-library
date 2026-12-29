@@ -1,4 +1,13 @@
+import { initAnnotationEditor } from './annotations.js';
+
 const root = document.getElementById('app');
+let currentAnnotationEditor = null;
+
+function destroyAnnotationEditor() {
+  if (!currentAnnotationEditor) return;
+  currentAnnotationEditor.destroy();
+  currentAnnotationEditor = null;
+}
 const state = {
   me: null,
   route: null,
@@ -189,6 +198,7 @@ async function route() {
   if (!state.me?.authenticated) { renderLogin(); return; }
   const r = parseHash();
   state.route = r;
+  destroyAnnotationEditor();
   if (r.name === 'viewer') {
     await renderViewer(r.bookId, r.page);
   } else {
@@ -209,9 +219,13 @@ function topbarHtml(extra = '') {
 }
 function bindTopbar() {
   document.getElementById('logout')?.addEventListener('click', async () => {
-    await api('/api/v1/auth/logout', { method: 'POST' });
-    state.me = { authenticated: false, has_passkeys: state.me.has_passkeys };
-    renderLogin();
+    try {
+      await api('/api/v1/auth/logout', { method: 'POST' });
+    } finally {
+      destroyAnnotationEditor();
+      state.me = { authenticated: false, has_passkeys: state.me.has_passkeys };
+      renderLogin();
+    }
   });
   document.getElementById('register-passkey')?.addEventListener('click', async () => {
     try { await registerPasskey(); } catch (e) { alert('パスキー登録に失敗しました: ' + e.message); }
@@ -506,8 +520,47 @@ async function renderViewer(bookId, page) {
         </div>
       </aside>
       <main class="viewer-main">
+        <div class="annot-toolbar" id="annot-toolbar" role="toolbar" aria-label="注釈ツール">
+          <div class="annot-tool-group" role="group" aria-label="ツール">
+            <button type="button" class="annot-tool active" data-tool="pen" aria-pressed="true">ペン</button>
+            <button type="button" class="annot-tool" data-tool="marker" aria-pressed="false">マーカー</button>
+            <button type="button" class="annot-tool" data-tool="text" aria-pressed="false">テキスト</button>
+            <button type="button" class="annot-tool" data-tool="eraser" aria-pressed="false">消しゴム</button>
+          </div>
+          <label class="annot-control">色 <input id="annot-color" type="color" value="#24221f"></label>
+          <label class="annot-control">太さ <input id="annot-width" type="range" min="0.5" max="40" step="0.5" value="2"> <span id="annot-width-value">2</span> pt</label>
+          <label class="annot-control">文字 <input id="annot-font-size" type="number" min="4" max="200" step="0.5" value="16"> pt</label>
+          <button type="button" id="annot-undo" disabled>取り消し</button>
+          <button type="button" id="annot-redo" disabled>やり直し</button>
+          <span class="muted annot-count" id="annot-count" data-count="0">0 件</span>
+          <span class="muted annot-status" id="annot-status" data-pending="0">準備中…</span>
+        </div>
+        <div class="annot-text-panel hidden" id="annot-text-panel">
+          <div class="annot-text-row">
+            <label for="annot-text-content">テキスト</label>
+            <textarea id="annot-text-content" rows="2" placeholder="テキストを入力"></textarea>
+          </div>
+          <div class="annot-text-grid">
+            <label>文字サイズ <input id="annot-text-font-size" type="number" min="4" max="200" step="0.5" value="16"> pt</label>
+            <label>色 <input id="annot-text-color" type="color" value="#24221f"></label>
+            <label>配置 <select id="annot-text-align"><option value="left">左</option><option value="center">中央</option><option value="right">右</option></select></label>
+            <label>X <input id="annot-text-x" type="number" step="0.5"> pt</label>
+            <label>Y <input id="annot-text-y" type="number" step="0.5"> pt</label>
+            <label>幅 <input id="annot-text-w" type="number" step="0.5" min="0.5"> pt</label>
+            <label>高さ <input id="annot-text-h" type="number" step="0.5" min="0.5"> pt</label>
+          </div>
+          <div class="row annot-text-actions">
+            <button type="button" id="annot-text-save" class="primary">保存</button>
+            <button type="button" id="annot-text-cancel">キャンセル</button>
+            <button type="button" id="annot-text-delete" class="danger">削除</button>
+          </div>
+        </div>
         <div class="page-stage" id="page-stage">
-          <img id="page-image" src="${imgUrl}" alt="ページ ${page + 1}">
+          <div class="page-canvas-wrap" id="page-canvas-wrap">
+            <img id="page-image" src="${imgUrl}" alt="ページ ${page + 1}">
+            <canvas id="annot-committed" class="annot-canvas" aria-hidden="true"></canvas>
+            <canvas id="annot-drawing" class="annot-canvas" aria-label="注釈キャンバス"></canvas>
+          </div>
         </div>
         <div class="panel" style="width:100%">
           <div class="panel-section" style="margin-top:0">
@@ -535,9 +588,20 @@ async function renderViewer(bookId, page) {
   document.querySelectorAll('.viewer-side [data-page]').forEach((el) => {
     el.addEventListener('click', () => go(parseInt(el.getAttribute('data-page'), 10)));
   });
+  destroyAnnotationEditor();
+  currentAnnotationEditor = initAnnotationEditor({
+    api,
+    bookId,
+    pageIdx: page,
+    pageData,
+    elements: annotations,
+  });
   const stage = document.getElementById('page-stage');
   let touchX = null;
-  stage?.addEventListener('touchstart', (e) => { touchX = e.changedTouches[0].clientX; }, { passive: true });
+  stage?.addEventListener('touchstart', (e) => {
+    if (e.target?.closest?.('canvas')) { touchX = null; return; }
+    touchX = e.changedTouches[0].clientX;
+  }, { passive: true });
   stage?.addEventListener('touchend', (e) => {
     if (touchX === null) return;
     const dx = e.changedTouches[0].clientX - touchX;

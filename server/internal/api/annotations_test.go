@@ -127,7 +127,20 @@ func TestPostOpsIdempotencyLWWDeleteAndSnapshot(t *testing.T) {
 	cursor := res[0]["cursor"].(float64)
 
 	// Page snapshot comes from the current elements state and defaults pressure to 1.
-	elems := pageElements(t, e, cookie, bookID)
+	rr = e.request(t, "GET", "/api/v1/books/"+bookID+"/pages/0", nil, cookie)
+	if rr.Code != 200 {
+		t.Fatalf("get page: %d %s", rr.Code, rr.Body.String())
+	}
+	pageBody := decodeBody(t, rr)
+	if pageBody["annotation_cursor"].(float64) != cursor {
+		t.Fatalf("annotation_cursor=%v want %v", pageBody["annotation_cursor"], cursor)
+	}
+	lwwMap := pageBody["element_lww"].(map[string]any)
+	elLWW := lwwMap[elemID].(map[string]any)
+	if elLWW["counter"].(float64) != 1 || elLWW["hash"] != "h1" || elLWW["device_id"] != "device-a" || elLWW["deleted"] != false {
+		t.Fatalf("element_lww=%v", lwwMap)
+	}
+	elems := pageBody["elements"].([]any)
 	if len(elems) != 1 {
 		t.Fatalf("elements=%v", elems)
 	}

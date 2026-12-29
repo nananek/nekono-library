@@ -237,6 +237,45 @@ func (s *Store) AppendOps(ctx context.Context, bookID string, ops []model.OpInpu
 	return results, nil
 }
 
+func (s *Store) LatestOpCursor(ctx context.Context, bookID string) (int64, error) {
+	var cursor int64
+	err := s.pool.QueryRow(ctx, `SELECT COALESCE(MAX(cursor), 0) FROM ops WHERE book_id=$1::uuid`, bookID).Scan(&cursor)
+	return cursor, err
+}
+
+// ListPageAnnotationState returns the live element snapshot for a page and the
+// current LWW metadata for every element on that page, including tombstones.
+func (s *Store) ListPageAnnotationState(ctx context.Context, bookID string, pageIdx int) ([]json.RawMessage, map[string]model.OpWinner, error) {
+	rows, err := s.pool.Query(ctx, `SELECT elem_id::text, data, lww_counter, lww_hash, lww_device_id, deleted
+		FROM elements WHERE book_id=$1::uuid AND page_idx=$2
+		ORDER BY updated_at ASC, elem_id ASC`, bookID, pageIdx)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	elements := []json.RawMessage{}
+	lww := map[string]model.OpWinner{}
+	for rows.Next() {
+		var elemID string
+		var data []byte
+		var counter int64
+		var hash, deviceID string
+		var deleted bool
+		if err := rows.Scan(&elemID, &data, &counter, &hash, &deviceID, &deleted); err != nil {
+			return nil, nil, err
+		}
+		lww[elemID] = model.OpWinner{Counter: counter, Hash: hash, DeviceID: deviceID, Deleted: deleted}
+		if deleted {
+			continue
+		}
+		elements = append(elements, json.RawMessage(data))
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	return elements, lww, nil
+}
+
 func (s *Store) ListChanges(ctx context.Context, bookID string, since int64, limit int) ([]model.ChangeOp, int64, bool, error) {
 	var exists bool
 	if err := s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM books WHERE id=$1::uuid AND deleted_at IS NULL)`, bookID).Scan(&exists); err != nil {

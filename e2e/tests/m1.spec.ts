@@ -1,6 +1,7 @@
 import { test, expect, Page, BrowserContext } from '@playwright/test';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 
 const BASE_URL = process.env.E2E_BASE_URL || 'http://localhost:8080';
 const USERNAME = process.env.E2E_USERNAME || 'owner';
@@ -33,6 +34,31 @@ async function waitForPageImage(page: Page, expectedPage: number) {
   await page.waitForFunction(() => {
     const img = document.getElementById('page-image') as HTMLImageElement | null;
     return !!img && img.complete && img.naturalWidth > 0;
+  });
+}
+
+
+async function waitAnnotationSaved(page: Page) {
+  await expect(page.locator('#annot-status')).toHaveAttribute('data-pending', '0');
+  await expect(page.locator('#annot-status')).toContainText('保存済み');
+}
+
+async function waitOpsResponse(page: Page) {
+  return page.waitForResponse(
+    (resp) => resp.url().includes('/api/v1/books/') && resp.url().endsWith('/ops') && resp.request().method() === 'POST',
+  );
+}
+
+async function paintedPixels(page: Page): Promise<number> {
+  return page.locator('#annot-committed').evaluate((canvas: HTMLCanvasElement) => {
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return 0;
+    const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+    let count = 0;
+    for (let i = 3; i < data.length; i += 4) {
+      if (data[i] > 0) count++;
+    }
+    return count;
   });
 }
 
@@ -155,6 +181,142 @@ test.describe('M1 browser E2E', () => {
     await waitForPageImage(page, 1);
     await expect(page.locator('.page-text').first()).toContainText('e2e-searchterm');
 
+    // 4b) Annotation UI: pen, marker, text, reload persistence, eraser, undo/redo.
+    await page.waitForFunction(() => document.getElementById('annot-drawing')?.getAttribute('data-ready') === '1');
+    await page.evaluate(() => window.scrollTo(0, 0));
+    const canvas = page.locator('#annot-drawing');
+    const box = await canvas.boundingBox();
+    expect(box).toBeTruthy();
+    const b = box!;
+
+    await page.click('[data-tool="pen"]');
+    await page.locator('#annot-color').evaluate((el: HTMLInputElement) => {
+      el.value = '#1f4e8c';
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await page.locator('#annot-width').evaluate((el: HTMLInputElement) => {
+      el.value = '3';
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    let opsPromise = waitOpsResponse(page);
+    await page.mouse.move(b.x + b.width * 0.2, b.y + b.height * 0.06);
+    await page.mouse.down();
+    await page.mouse.move(b.x + b.width * 0.27, b.y + b.height * 0.08, { steps: 4 });
+    await page.mouse.move(b.x + b.width * 0.34, b.y + b.height * 0.10, { steps: 4 });
+    await page.mouse.up();
+    await opsPromise;
+    await waitAnnotationSaved(page);
+    await expect(page.locator('#annot-count')).toHaveAttribute('data-count', '1');
+
+    await page.click('[data-tool="marker"]');
+    await page.locator('#annot-color').evaluate((el: HTMLInputElement) => {
+      el.value = '#e0a800';
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await page.locator('#annot-width').evaluate((el: HTMLInputElement) => {
+      el.value = '14';
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    opsPromise = waitOpsResponse(page);
+    await page.mouse.move(b.x + b.width * 0.25, b.y + b.height * 0.14);
+    await page.mouse.down();
+    await page.mouse.move(b.x + b.width * 0.5, b.y + b.height * 0.15, { steps: 5 });
+    await page.mouse.up();
+    await opsPromise;
+    await waitAnnotationSaved(page);
+    await expect(page.locator('#annot-count')).toHaveAttribute('data-count', '2');
+
+    await page.click('[data-tool="text"]');
+    await page.mouse.click(b.x + b.width * 0.5, b.y + b.height * 0.22);
+    await expect(page.locator('#annot-text-panel')).toBeVisible();
+    await page.fill('#annot-text-content', 'E2E 注釈テキスト');
+    await page.fill('#annot-text-font-size', '18');
+    await page.locator('#annot-text-color').evaluate((el: HTMLInputElement) => {
+      el.value = '#a33a2c';
+    });
+    opsPromise = waitOpsResponse(page);
+    await page.click('#annot-text-save');
+    await opsPromise;
+    await waitAnnotationSaved(page);
+    await expect(page.locator('#annot-count')).toHaveAttribute('data-count', '3');
+    expect(await paintedPixels(page)).toBeGreaterThan(100);
+
+    // Reload and confirm annotations are restored from the page snapshot.
+    await page.reload();
+    await waitForPageImage(page, 1);
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await page.waitForFunction(() => document.getElementById('annot-count')?.getAttribute('data-count') === '3');
+    await expect(page.locator('#annot-count')).toHaveAttribute('data-count', '3');
+    await page.waitForFunction(() => document.getElementById('annot-drawing')?.getAttribute('data-ready') === '1');
+    expect(await paintedPixels(page)).toBeGreaterThan(100);
+
+    const boxAfterReload = await page.locator('#annot-drawing').boundingBox();
+    expect(boxAfterReload).toBeTruthy();
+    const b2 = boxAfterReload!;
+
+    // An operation from another device is merged through GET /changes?since=<cursor>.
+    const urlMatch = page.url().match(/#\/doc\/([^/]+)\/(\d+)/);
+    expect(urlMatch).toBeTruthy();
+    const bookId = decodeURIComponent(urlMatch![1]);
+    const currentPage = Number(urlMatch![2]);
+    const otherDevice = `e2e-other-${Date.now()}`;
+    const devResp = await page.request.post(`${BASE_URL}/api/v1/devices`, {
+      data: { id: otherDevice, name: 'Other device' },
+    });
+    expect([200, 201]).toContain(devResp.status());
+    const remoteElemId = randomUUID();
+    const opResp = await page.request.post(`${BASE_URL}/api/v1/books/${bookId}/ops`, {
+      data: {
+        op_id: randomUUID(),
+        page_idx: currentPage,
+        elem_id: remoteElemId,
+        kind: 'upsert',
+        element: {
+          id: remoteElemId,
+          type: 'stroke',
+          tool: 'pen',
+          color: [0.2, 0.6, 0.4, 1],
+          width: 2,
+          points: [[20, 20, 1], [60, 40, 1], [90, 30, 1]],
+        },
+        lww: { counter: 1, hash: 'remote-1' },
+        device_id: otherDevice,
+      },
+    });
+    expect(opResp.status()).toBe(200);
+    const changesResponse = page.waitForResponse(
+      (resp) => resp.url().includes('/changes?since=') && resp.request().method() === 'GET' && resp.status() === 200,
+    );
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await changesResponse;
+    await expect(page.locator('#annot-count')).toHaveAttribute('data-count', '4');
+
+    // Eraser deletes an element; undo restores it; redo deletes it again.
+    await page.click('[data-tool="eraser"]');
+    opsPromise = waitOpsResponse(page);
+    await page.mouse.click(b2.x + b2.width * 0.2, b2.y + b2.height * 0.06);
+    await opsPromise;
+    await waitAnnotationSaved(page);
+    await expect(page.locator('#annot-count')).toHaveAttribute('data-count', '3');
+
+    opsPromise = waitOpsResponse(page);
+    await page.click('#annot-undo');
+    await opsPromise;
+    await waitAnnotationSaved(page);
+    await expect(page.locator('#annot-count')).toHaveAttribute('data-count', '4');
+
+    opsPromise = waitOpsResponse(page);
+    await page.click('#annot-redo');
+    await opsPromise;
+    await waitAnnotationSaved(page);
+    await expect(page.locator('#annot-count')).toHaveAttribute('data-count', '3');
+
+    await page.reload();
+    await waitForPageImage(page, 1);
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await page.waitForFunction(() => document.getElementById('annot-count')?.getAttribute('data-count') === '3');
+    expect(await paintedPixels(page)).toBeGreaterThan(100);
+
     // 5) Export annotated-free PDF and verify the download.
     const downloadPromise = page.waitForEvent('download', { timeout: 60_000 });
     await page.click('#export-btn');
@@ -165,5 +327,21 @@ test.describe('M1 browser E2E', () => {
     const bytes = await fs.readFile(downloadedPath as string);
     expect(bytes.subarray(0, 5).toString()).toBe('%PDF-');
     expect(bytes.length).toBeGreaterThan(300);
+
+    // Logout must tear down annotation polling and focus/visibility/online listeners.
+    const bookRequests: string[] = [];
+    let trackRequests = false;
+    page.on('request', (req) => {
+      if (trackRequests && req.url().includes('/api/v1/books/')) bookRequests.push(req.url());
+    });
+    await page.click('#logout');
+    await expect(page.locator('#passkey-login')).toBeVisible();
+    trackRequests = true;
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event('focus'));
+      window.dispatchEvent(new Event('online'));
+    });
+    await page.waitForTimeout(8_500);
+    expect(bookRequests).toEqual([]);
   });
 });

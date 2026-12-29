@@ -36,12 +36,12 @@ func ValidateDeviceID(id string) error {
 }
 
 type strokeOut struct {
-	ID     string       `json:"id"`
-	Type   string       `json:"type"`
-	Tool   string       `json:"tool"`
-	Color  [4]float64   `json:"color"`
-	Width  float64      `json:"width"`
-	Points [][3]float64 `json:"points"`
+	ID     string      `json:"id"`
+	Type   string      `json:"type"`
+	Tool   string      `json:"tool"`
+	Color  [4]float64  `json:"color"`
+	Width  float64     `json:"width"`
+	Points [][]float64 `json:"points"`
 }
 
 type textOut struct {
@@ -63,7 +63,8 @@ type imageOut struct {
 
 // ValidateElement validates one annotation element and returns its type plus
 // canonical JSON. Coordinates are PDF pt with a top-left origin and y down.
-// Stroke pressure defaults to 1 when omitted.
+// Stroke points are [x, y, pressure?, tiltX?, tiltY?]; pressure defaults to 1
+// and tilts default to 0.
 func ValidateElement(raw json.RawMessage, elemID string) (string, json.RawMessage, error) {
 	elemUUID, err := uuid.Parse(elemID)
 	if err != nil {
@@ -328,7 +329,7 @@ func parseFrame(raw json.RawMessage) ([4]float64, error) {
 	return out, nil
 }
 
-func parsePoints(raw json.RawMessage) ([][3]float64, error) {
+func parsePoints(raw json.RawMessage) ([][]float64, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || trimmed[0] != '[' {
 		return nil, errors.New("points is required and must be an array")
@@ -343,7 +344,7 @@ func parsePoints(raw json.RawMessage) ([][3]float64, error) {
 	if len(items) > maxPoints {
 		return nil, fmt.Errorf("points exceeds maximum of %d", maxPoints)
 	}
-	out := make([][3]float64, 0, len(items))
+	out := make([][]float64, 0, len(items))
 	for i, item := range items {
 		it := bytes.TrimSpace(item)
 		if len(it) == 0 || it[0] != '[' {
@@ -353,8 +354,8 @@ func parsePoints(raw json.RawMessage) ([][3]float64, error) {
 		if err := json.Unmarshal(it, &parts); err != nil {
 			return nil, fmt.Errorf("points[%d]: %w", i, err)
 		}
-		if len(parts) != 2 && len(parts) != 3 {
-			return nil, fmt.Errorf("points[%d] must have 2 or 3 numbers", i)
+		if len(parts) < 2 || len(parts) > 5 {
+			return nil, fmt.Errorf("points[%d] must have 2 to 5 numbers", i)
 		}
 		x, err := decodeNumber(parts[0])
 		if err != nil {
@@ -365,7 +366,7 @@ func parsePoints(raw json.RawMessage) ([][3]float64, error) {
 			return nil, fmt.Errorf("points[%d][1]: %w", i, err)
 		}
 		pressure := 1.0
-		if len(parts) == 3 {
+		if len(parts) >= 3 {
 			pressure, err = decodeNumber(parts[2])
 			if err != nil {
 				return nil, fmt.Errorf("points[%d][2]: %w", i, err)
@@ -374,7 +375,36 @@ func parsePoints(raw json.RawMessage) ([][3]float64, error) {
 				return nil, fmt.Errorf("points[%d][2] pressure must be between 0 and 1", i)
 			}
 		}
-		out = append(out, [3]float64{x, y, pressure})
+		tiltX := 0.0
+		if len(parts) >= 4 {
+			tiltX, err = decodeNumber(parts[3])
+			if err != nil {
+				return nil, fmt.Errorf("points[%d][3]: %w", i, err)
+			}
+			if tiltX < -90 || tiltX > 90 {
+				return nil, fmt.Errorf("points[%d][3] tiltX must be between -90 and 90", i)
+			}
+		}
+		tiltY := 0.0
+		if len(parts) >= 5 {
+			tiltY, err = decodeNumber(parts[4])
+			if err != nil {
+				return nil, fmt.Errorf("points[%d][4]: %w", i, err)
+			}
+			if tiltY < -90 || tiltY > 90 {
+				return nil, fmt.Errorf("points[%d][4] tiltY must be between -90 and 90", i)
+			}
+		}
+		var point []float64
+		switch len(parts) {
+		case 2, 3:
+			point = []float64{x, y, pressure}
+		case 4:
+			point = []float64{x, y, pressure, tiltX}
+		case 5:
+			point = []float64{x, y, pressure, tiltX, tiltY}
+		}
+		out = append(out, point)
 	}
 	return out, nil
 }

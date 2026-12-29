@@ -2,7 +2,7 @@
 
 PDF・GoodNotes 6（`.goodnotes`）・スキャン本 ZIP を同じ蔵書として管理する電子書籍ライブラリです。設計書は [docs/design.md](docs/design.md) にあります。
 
-現在は M1（サーバー骨格、認証、アップロードと取り込み、検索、ビューア PWA、書き出し PDF）に加え、M2 の第1スライスとして注釈モデルと操作ログ同期 API を実装しています。
+現在は M1（サーバー骨格、認証、アップロードと取り込み、検索、ビューア PWA、書き出し PDF）に加え、M2 として注釈モデルと操作ログ同期 API、PWA ビューアの注釈編集 UI を実装しています。
 
 ## 構成
 
@@ -122,7 +122,7 @@ docker pull ghcr.io/nananek/nekono-library:latest
 
 ## 注釈同期 API（M2 第1スライス）
 
-注釈は PDF pt の座標（原点左上、y 下向き）で表し、色は RGBA の `[0,1]` です。ストロークの点は `[x, y, pressure]` で、筆圧を省略すると `1` として正規化します。保存する要素は `stroke` / `text` / `image` の3種類で、`id` は操作の `elem_id` と一致する UUID でなければなりません。
+注釈は PDF pt の座標（原点左上、y 下向き）で表し、色は RGBA の `[0,1]` です。ストロークの点は `[x, y, pressure?, tiltX?, tiltY?]` の3〜5要素で、筆圧を省略すると `1`、傾きを省略すると `0` として正規化します。`tiltX` / `tiltY` は Pointer Events と同じく -90〜90 の範囲です。3要素の入力は3要素、4要素の入力は4要素（`tiltX` のみ）、5要素の入力は5要素として正規化して保持します。保存する要素は `stroke` / `text` / `image` の3種類で、`id` は操作の `elem_id` と一致する UUID でなければなりません。
 
 ```json
 {"id":"uuid","type":"stroke","tool":"pen","color":[0.1,0.1,0.1,1.0],"width":2.0,"points":[[x,y,0.8]]}
@@ -136,7 +136,7 @@ docker pull ghcr.io/nananek/nekono-library:latest
 | `GET /api/v1/devices` | 登録済み端末の一覧 |
 | `POST /api/v1/books/{id}/ops` | 操作を1件または配列で追記する（認証必須、1リクエスト最大1000件・16MiB） |
 | `GET /api/v1/books/{id}/changes?since=<cursor>&limit=` | カーソルより後の操作ログを返す。`limit` は既定200・最大1000 |
-| `GET /api/v1/books/{id}/pages/{n}` | ページ情報と、`elements` テーブルの現在状態から作った注釈スナップショット |
+| `GET /api/v1/books/{id}/pages/{n}` | ページ情報と、`elements` テーブルの現在状態から作った注釈スナップショット。クライアント同期用に `element_lww`（削除済み要素を含む要素ごとの現在の LWW メタデータ）と `annotation_cursor`（スナップショット取得前の最新操作カーソル）も返す |
 
 端末 ID は 1〜64 文字の `[A-Za-z0-9][A-Za-z0-9._:-]*` です。操作の `device_id` は事前に登録済みでなければ拒否します。操作は `{op_id, page_idx, elem_id, kind, element?, lww: {counter, hash}, device_id}` で、`kind` は `upsert` または `delete` です。`delete` では `element` を省略するか `null` にします。1件のリクエストに不正な操作や要素が含まれる場合は、バッチ全体を拒否して何も追記しません。
 
@@ -152,7 +152,7 @@ docker pull ghcr.io/nananek/nekono-library:latest
 }
 ```
 
-`GET /changes` は `{"book_id","ops","next_cursor","has_more"}` を返します。各操作には `cursor`, `op_id`, `page_idx`, `elem_id`, `kind`, `lww`, `device_id`, `ts` が入り、`upsert` では正規化済みの `element` も入ります。古い操作も操作ログとして返すため、クライアントは受け取った順に LWW を適用します。現在状態だけが必要な場合はページの `elements` スナップショットを使えます。削除済みの要素はスナップショットに含まれず、古い upsert が後から来ても LWW で復活しません。
+`GET /changes` は `{"book_id","ops","next_cursor","has_more"}` を返します。各操作には `cursor`, `op_id`, `page_idx`, `elem_id`, `kind`, `lww`, `device_id`, `ts` が入り、`upsert` では正規化済みの `element` も入ります。古い操作も操作ログとして返すため、クライアントは受け取った順に LWW を適用します。ページの `elements` スナップショットは現在状態、`element_lww` は削除済み要素を含む現在の LWW、`annotation_cursor` はそのスナップショットに対応するカーソルです。削除済みの要素はスナップショットに含まれず、古い upsert が後から来ても LWW で復活しません。
 
 ## テスト
 
@@ -199,4 +199,5 @@ bash e2e/scripts/run-e2e.sh npm --prefix e2e test
 ## M2 の範囲と既知の差分
 
 - **第1スライス（実装済み）**: 注釈要素の検証、`devices` 登録、`ops` への冪等追記と要素単位 LWW、`changes` のカーソル差分、ページ注釈スナップショット。`.goodnotes` 取り込みが `elements` に保存した既存要素は `lww_device_id = ''` として互換に扱います。
-- **今後のスライス**: ペン・マーカー・テキスト・消しゴムの編集 UI、注釈あり PDF 書き出し、目次の編集 API、OCR テキスト層の修正 API はまだ実装していません。
+- **PWA 注釈 UI（実装済み）**: ビューアのページ画像に確定層・描画中層の2枚の Canvas を重ね、ペン・マーカー・テキスト・消しゴムを提供します。色・太さ・フォントサイズを選べ、テキストは内容・位置・サイズ・色・フォントサイズ・配置を編集できます。Pointer Events の筆圧・傾きを点に持たせ（傾きは任意の4/5要素として保存し、線幅にも反映）、`getCoalescedEvents()` を取り込み、`getPredictedEvents()` は表示先端だけに使います。ペン使用中の指入力は無視し、Canvas は `touch-action: none` です。ストロークは確定時に点を間引いて二次ベジェで表示し、1操作として `POST /ops` に送ります。端末 ID は `POST /devices` で登録して localStorage に保持し、LWW の counter/hash を付与します。取り消し・やり直しは端末内スタックから逆操作を送り、`applied` / `stale` / `duplicate` の結果に応じて表示を合わせます（`stale` 時はページスナップショットを再取得）。WS/SSE は使わず、ページ読み込み時の `annotation_cursor` と `element_lww` を起点に `GET /changes?since=<cursor>` で差分をポーリング（8秒ごと、focus / visibility / online 時にも実行）し、LWW で統合します。端末登録失敗やネットワーク・5xx の同期失敗は指数バックオフ（0.5秒〜30秒）で再試行し、未登録 `device_id` の 400 は端末を再登録して再送します。恒久的な4xxは失敗件数として可視化し、後続の操作へ進みます。ログアウト時はエディタを破棄してポーリング・イベントリスナー・タイマーを停止します。
+- **今後のスライス**: 注釈あり PDF 書き出し、目次の編集 API、OCR テキスト層の修正 API はまだ実装していません。
