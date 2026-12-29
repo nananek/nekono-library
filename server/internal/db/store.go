@@ -139,6 +139,12 @@ func (s *Store) GetPasskeyByCredential(ctx context.Context, credentialID []byte)
 }
 
 func (s *Store) InsertPasskey(ctx context.Context, p model.Passkey) error {
+	if p.AAGUID == nil {
+		p.AAGUID = []byte{}
+	}
+	if p.CredentialID == nil {
+		return errors.New("credential_id is required")
+	}
 	_, err := s.pool.Exec(ctx, `INSERT INTO passkeys(id, user_id, credential_id, public_key, sign_count,
 		transports, aaguid, backup_eligible, backup_state, label, created_at)
 		VALUES($1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,

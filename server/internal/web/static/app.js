@@ -203,7 +203,7 @@ function topbarHtml(extra = '') {
       <h1><a href="#/" style="color:inherit;text-decoration:none">nekono-library</a></h1>
       ${extra}
       <div class="spacer"></div>
-      ${!state.me.has_passkeys ? '<button id="register-passkey">パスキーを登録</button>' : ''}
+      <button id="register-passkey">${state.me.has_passkeys ? 'パスキーを追加' : 'パスキーを登録'}</button>
       <button id="logout">ログアウト</button>
     </div>`;
 }

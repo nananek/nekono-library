@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -33,6 +35,12 @@ func main() {
 				os.Exit(1)
 			}
 			return
+		case "drop-privs":
+			if err := runDropPrivs(os.Args[2:]); err != nil {
+				fmt.Fprintln(os.Stderr, "error:", err)
+				os.Exit(1)
+			}
+			return
 		case "auth":
 			if len(os.Args) > 2 && os.Args[2] == "clear-passkeys" {
 				if err := runClearPasskeys(); err != nil {
@@ -51,6 +59,66 @@ func main() {
 	if err := runServer(); err != nil {
 		log.Fatal(err)
 	}
+}
+
+// runDropPrivs adjusts volume directory ownership and execs the command with
+// the given uid:gid. It is used by the container entrypoint to run as non-root.
+func runDropPrivs(args []string) error {
+	if len(args) < 3 || args[1] != "--" {
+		return errors.New("usage: library-server drop-privs uid:gid -- command [args...]")
+	}
+	parts := strings.SplitN(args[0], ":", 2)
+	if len(parts) != 2 {
+		return errors.New("expected uid:gid")
+	}
+	uid, err := strconv.Atoi(parts[0])
+	if err != nil {
+		return err
+	}
+	gid, err := strconv.Atoi(parts[1])
+	if err != nil {
+		return err
+	}
+	dirs := []string{"/run/library", "/var/cache/library"}
+	if d := os.Getenv("LISTEN_UDS"); d != "" {
+		dirs = append(dirs, filepath.Dir(d))
+	}
+	if d := os.Getenv("LIBRARY_CACHE"); d != "" {
+		dirs = append(dirs, d)
+	}
+	for _, d := range dirs {
+		if d == "" || d == "." || d == "/" {
+			continue
+		}
+		_ = os.MkdirAll(d, 0o775)
+		_ = os.Chown(d, uid, gid)
+		_ = os.Chmod(d, 0o775)
+	}
+	cmd := args[2:]
+	groups, err := syscall.Getgroups()
+	if err != nil {
+		groups = nil
+	}
+	groups = appendUniqueGroup(groups, gid)
+	if err := syscall.Setgroups(groups); err != nil {
+		return err
+	}
+	if err := syscall.Setgid(gid); err != nil {
+		return err
+	}
+	if err := syscall.Setuid(uid); err != nil {
+		return err
+	}
+	return syscall.Exec(cmd[0], cmd, os.Environ())
+}
+
+func appendUniqueGroup(groups []int, gid int) []int {
+	for _, g := range groups {
+		if g == gid {
+			return groups
+		}
+	}
+	return append(groups, gid)
 }
 
 func runHashPassword() error {
@@ -159,8 +227,10 @@ func runServer() error {
 	}
 	hub := events.NewHub()
 	if cfg.WorkerEnabled {
-		worker := jobs.NewWorker(store, blobs, cfg.CacheDir, hub)
-		worker.Start(ctx)
+		for i := 0; i < cfg.WorkerCount; i++ {
+			worker := jobs.NewWorker(store, blobs, cfg.CacheDir, hub)
+			worker.Start(ctx)
+		}
 	}
 	srv := api.New(api.Options{
 		Config: cfg, Store: store, Auth: authSvc, Blobs: blobs,

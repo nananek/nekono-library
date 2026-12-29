@@ -21,6 +21,7 @@ import (
 type S3 struct {
 	client *s3.Client
 	bucket string
+	region string
 }
 
 func NewS3(socket, endpoint, region, bucket, accessKey, secretKey string) (*S3, error) {
@@ -48,7 +49,7 @@ func NewS3(socket, endpoint, region, bucket, accessKey, secretKey string) (*S3, 
 		o.BaseEndpoint = aws.String(endpoint)
 		o.UsePathStyle = true
 	})
-	return &S3{client: client, bucket: bucket}, nil
+	return &S3{client: client, bucket: bucket, region: region}, nil
 }
 
 func (s *S3) EnsureBucket(ctx context.Context) error {
@@ -56,7 +57,13 @@ func (s *S3) EnsureBucket(ctx context.Context) error {
 	if err == nil {
 		return nil
 	}
-	_, err = s.client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String(s.bucket)})
+	in := &s3.CreateBucketInput{Bucket: aws.String(s.bucket)}
+	if s.region != "" && s.region != "us-east-1" {
+		in.CreateBucketConfiguration = &types.CreateBucketConfiguration{
+			LocationConstraint: types.BucketLocationConstraint(s.region),
+		}
+	}
+	_, err = s.client.CreateBucket(ctx, in)
 	if err != nil && !strings.Contains(err.Error(), "BucketAlreadyOwnedByYou") && !strings.Contains(err.Error(), "BucketAlreadyExists") {
 		return fmt.Errorf("ensure bucket: %w", err)
 	}

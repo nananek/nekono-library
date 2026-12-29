@@ -1,6 +1,6 @@
 services:
   tailscale:
-    image: tailscale/tailscale:v1.92.0
+    image: tailscale/tailscale:v1.106.6
     hostname: library
     cap_add: [NET_ADMIN, NET_RAW]
     environment:
@@ -53,7 +53,7 @@ services:
     restart: unless-stopped
 
   db:
-    image: groonga/pgroonga:4.0.4-1
+    image: groonga/pgroonga:4.1.1-debian-17
     network_mode: none
     command:
       - postgres
@@ -78,6 +78,7 @@ services:
   storage:
     image: ghcr.io/versity/versitygw:v1.12.0
     network_mode: none
+    entrypoint: ["/bin/sh", "-c", "umask 007; exec /usr/local/bin/docker-entrypoint.sh"]
     environment:
       ROOT_ACCESS_KEY: ${S3_ACCESS_KEY}
       ROOT_SECRET_KEY: ${S3_SECRET_KEY}

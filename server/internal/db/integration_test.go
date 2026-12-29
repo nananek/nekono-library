@@ -1,0 +1,297 @@
+package db_test
+
+import (
+	"context"
+	"errors"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/nananek/nekono-library/server/internal/auth"
+	"github.com/nananek/nekono-library/server/internal/db"
+	"github.com/nananek/nekono-library/server/internal/importer"
+	"github.com/nananek/nekono-library/server/internal/model"
+	"github.com/nananek/nekono-library/server/internal/search"
+)
+
+func TestIntegrationStoreAuthImportAndSearch(t *testing.T) {
+	dsn := os.Getenv("LIBRARY_TEST_DATABASE_DSN")
+	if dsn == "" {
+		t.Skip("LIBRARY_TEST_DATABASE_DSN is not set")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	store, err := db.Open(ctx, dsn)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer store.Close()
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	lockConn, err := store.Pool().Acquire(ctx)
+	if err != nil {
+		t.Fatalf("acquire lock conn: %v", err)
+	}
+	defer lockConn.Release()
+	if _, err := lockConn.Exec(ctx, `SELECT pg_advisory_lock(4242424242)`); err != nil {
+		t.Fatalf("advisory lock: %v", err)
+	}
+	defer lockConn.Exec(context.Background(), `SELECT pg_advisory_unlock(4242424242)`)
+	// Idempotent reruns against the same test database.
+	_, err = store.Pool().Exec(ctx, `TRUNCATE books, folders, tags, book_tags, pages, page_text_revisions,
+		elements, ops, outlines, jobs, uploads, users, passkeys, auth_challenges, sessions,
+		agent_tokens, approvals, audit_log RESTART IDENTITY CASCADE`)
+	if err != nil {
+		t.Fatalf("truncate: %v", err)
+	}
+
+	// --- auth ---
+	hash, err := auth.HashPassword("secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := auth.NewService(store, auth.Config{Username: "owner", PasswordHash: hash, RPID: "localhost", Origin: "https://localhost"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.EnsureOwner(ctx); err != nil {
+		t.Fatalf("ensure owner: %v", err)
+	}
+	tok, sess, err := svc.LoginPassword(ctx, "owner", "secret", "test-agent", "127.0.0.1")
+	if err != nil {
+		t.Fatalf("login: %v", err)
+	}
+	gotSess, err := svc.Authenticate(ctx, tok)
+	if err != nil || gotSess.ID != sess.ID {
+		t.Fatalf("authenticate: %+v err=%v", gotSess, err)
+	}
+	if err := store.InsertPasskey(ctx, model.Passkey{
+		ID: uuid.NewString(), UserID: svc.UserID(), CredentialID: []byte("cred-1"), PublicKey: []byte("pub"),
+		Transports: "internal", CreatedAt: time.Now(),
+	}); err != nil {
+		t.Fatalf("insert passkey: %v", err)
+	}
+	if _, _, err := svc.LoginPassword(ctx, "owner", "secret", "ua", "127.0.0.1"); !errors.Is(err, auth.ErrPasskeyRequired) {
+		t.Fatalf("expected passkey required, got %v", err)
+	}
+	if err := svc.ClearPasskeys(ctx); err != nil {
+		t.Fatalf("clear passkeys: %v", err)
+	}
+	if _, err := svc.Authenticate(ctx, tok); err == nil {
+		t.Fatal("session should be cleared by clear-passkeys")
+	}
+	if _, _, err := svc.LoginPassword(ctx, "owner", "secret", "ua", "127.0.0.1"); err != nil {
+		t.Fatalf("password login after clear: %v", err)
+	}
+
+	// --- import ---
+	p1 := &importer.ParsedBook{
+		Title: "憲法", Author: "著者", SourceKind: "pdf", Tags: []string{"民事法"}, Folder: "演習/民事",
+		CoverKey: "assets/sha1", Meta: map[string]any{"k": "v"},
+		Pages: []importer.ParsedPage{{
+			Idx: 0, WidthPt: 100, HeightPt: 200,
+			BgRef: map[string]any{"kind": "pdf", "object_key": "assets/sha1", "page": 0},
+			Text:  "国 会 中 心 立 法 の 原 則 ＡＢＣ",
+			Words: []model.Word{{Off: 0, Len: 2, X: 1, Y: 2, W: 3, H: 4}},
+		}},
+		Outline: []importer.OutlineInput{{Title: "第1章", PageIdx: 0, Children: []importer.OutlineInput{{Title: "節", PageIdx: 0}}}},
+	}
+	book1, dup, err := store.PersistImportedBook(ctx, db.ImportBookInput{Filename: "a.pdf"}, p1, "sha-one")
+	if err != nil || dup || book1 == "" {
+		t.Fatalf("persist book1: id=%q dup=%v err=%v", book1, dup, err)
+	}
+	book1dup, dup, err := store.PersistImportedBook(ctx, db.ImportBookInput{Title: "Duplicate"}, p1, "sha-one")
+	if err != nil || !dup || book1dup != book1 {
+		t.Fatalf("duplicate persist: id=%q dup=%v err=%v", book1dup, dup, err)
+	}
+	b1, err := store.GetBook(ctx, book1)
+	if err != nil {
+		t.Fatalf("get book1: %v", err)
+	}
+	if b1.Title != "憲法" || b1.Author != "著者" || b1.FolderID == nil || b1.PageCount != 1 || len(b1.Tags) != 1 || b1.Tags[0] != "民事法" {
+		t.Fatalf("book1=%+v", b1)
+	}
+	if b1.Meta == nil || b1.Meta.(map[string]any)["k"] != "v" {
+		t.Fatalf("book meta=%v", b1.Meta)
+	}
+	pg, err := store.GetPage(ctx, book1, 0)
+	if err != nil {
+		t.Fatalf("get page: %v", err)
+	}
+	if pg.SearchText != "国会中心立法の原則abc" {
+		t.Fatalf("search_text=%q", pg.SearchText)
+	}
+	if len(pg.Words) != 1 || pg.Words[0].W != 3 {
+		t.Fatalf("words=%+v", pg.Words)
+	}
+	if string(pg.BgRef) == "" || !strings.Contains(string(pg.BgRef), "assets/sha1") {
+		t.Fatalf("bg_ref=%s", pg.BgRef)
+	}
+	outline, err := store.ListOutlines(ctx, book1)
+	if err != nil || len(outline) != 1 || len(outline[0].Children) != 1 {
+		t.Fatalf("outline=%+v err=%v", outline, err)
+	}
+
+	p2 := &importer.ParsedBook{
+		Title: "別の本", SourceKind: "pdf", Tags: []string{"other"}, Folder: "別フォルダ",
+		Pages: []importer.ParsedPage{{Idx: 0, WidthPt: 10, HeightPt: 10, BgRef: map[string]any{"kind": "pdf", "object_key": "assets/sha2", "page": 0}, Text: "別の文書 テスト"}},
+	}
+	book2, _, err := store.PersistImportedBook(ctx, db.ImportBookInput{Filename: "b.pdf"}, p2, "sha-two")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// folder tree contains nested folder.
+	folders, err := store.ListFolders(ctx)
+	if err != nil || len(folders) < 2 {
+		t.Fatalf("folders=%+v err=%v", folders, err)
+	}
+	// Books filter by folder, tag, q.
+	list, err := store.ListBooks(ctx, *b1.FolderID, "", "", "", 10, 0)
+	if err != nil || len(list) != 1 || list[0].ID != book1 {
+		t.Fatalf("list by folder=%+v err=%v", list, err)
+	}
+	list, err = store.ListBooks(ctx, "", "other", "", "", 10, 0)
+	if err != nil || len(list) != 1 || list[0].ID != book2 {
+		t.Fatalf("list by tag=%+v err=%v", list, err)
+	}
+	list, err = store.ListBooks(ctx, "", "", "国会中心", "", 10, 0)
+	if err != nil || len(list) != 1 || list[0].ID != book1 {
+		t.Fatalf("list by q=%+v err=%v", list, err)
+	}
+	// Update book.
+	newTitle := "改題"
+	newTags := []string{"tagA", "tagB"}
+	if err := store.UpdateBook(ctx, book1, &newTitle, nil, false, nil, newTags); err != nil {
+		t.Fatalf("update book: %v", err)
+	}
+	b1, _ = store.GetBook(ctx, book1)
+	if b1.Title != "改題" || len(b1.Tags) != 2 {
+		t.Fatalf("updated book=%+v", b1)
+	}
+
+	// --- search (PGroonga) ---
+	srch := search.NewPG(store.Pool())
+	hits, err := srch.Search(ctx, search.Query{Query: "国会中心立法", Limit: 10})
+	if err != nil {
+		t.Fatalf("search: %v", err)
+	}
+	if len(hits) != 1 || hits[0].BookID != book1 || hits[0].Page != 0 || hits[0].ViewerURL != model.ViewerURL(book1, 0) {
+		t.Fatalf("hits=%+v", hits)
+	}
+	if hits[0].MatchOffset != 0 || !strings.Contains(hits[0].Snippet, "国 会 中 心") || len(hits[0].WordBoxes) == 0 {
+		t.Fatalf("hit details=%+v", hits[0])
+	}
+	hits, err = srch.Search(ctx, search.Query{Query: "abc", Limit: 10})
+	if err != nil || len(hits) != 1 || hits[0].BookID != book1 {
+		t.Fatalf("fullwidth/case search hits=%+v err=%v", hits, err)
+	}
+	hits, err = srch.Search(ctx, search.Query{Query: "別の文書", Limit: 10})
+	if err != nil || len(hits) != 1 || hits[0].BookID != book2 {
+		t.Fatalf("second search hits=%+v err=%v", hits, err)
+	}
+	hits, err = srch.Search(ctx, search.Query{Query: "国会中心立法", Folder: *b1.FolderID, Limit: 10})
+	if err != nil || len(hits) != 1 {
+		t.Fatalf("folder filter hits=%+v err=%v", hits, err)
+	}
+	hits, err = srch.Search(ctx, search.Query{Query: "国会中心立法", Tag: "other", Limit: 10})
+	if err != nil || len(hits) != 0 {
+		t.Fatalf("tag filter hits=%+v err=%v", hits, err)
+	}
+	hits, err = srch.Search(ctx, search.Query{Query: "別の文書", BookID: book2, Limit: 10})
+	if err != nil || len(hits) != 1 {
+		t.Fatalf("book filter hits=%+v err=%v", hits, err)
+	}
+	// Soft delete removes from search/list.
+	if err := store.DeleteBook(ctx, book2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.GetBook(ctx, book2); !errors.Is(err, db.ErrNotFound) {
+		t.Fatalf("deleted book err=%v", err)
+	}
+	hits, err = srch.Search(ctx, search.Query{Query: "別の文書", Limit: 10})
+	if err != nil || len(hits) != 0 {
+		t.Fatalf("deleted book still searched: %+v err=%v", hits, err)
+	}
+
+	// --- folders CRUD ---
+	root, err := store.CreateFolder(ctx, nil, "親")
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, err := store.CreateFolder(ctx, &root.ID, "子")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DeleteFolder(ctx, root.ID, false); err == nil {
+		t.Fatal("expected non-empty folder delete to fail")
+	}
+	newName := "子改名"
+	if err := store.UpdateFolder(ctx, child.ID, &newName, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DeleteFolder(ctx, root.ID, true); err != nil {
+		t.Fatalf("recursive delete: %v", err)
+	}
+	if _, err := store.CreateFolderByPath(ctx, "deep/a/b"); err != nil {
+		t.Fatal(err)
+	}
+
+	// --- uploads and jobs ---
+	now := time.Now()
+	up := model.Upload{
+		ID: uuid.NewString(), State: "open", Filename: "x.pdf", Size: 10, ObjectKey: "uploads/" + uuid.NewString(),
+		Metadata: map[string]any{"title": "X"}, ExpiresAt: now.Add(time.Hour), CreatedAt: now, ChunkSize: 5,
+	}
+	if err := store.InsertUpload(ctx, up); err != nil {
+		t.Fatalf("insert upload: %v", err)
+	}
+	total, err := store.SetUploadPart(ctx, up.ID, 1, model.UploadPartInfo{ETag: "e1", Size: 5})
+	if err != nil || total != 5 {
+		t.Fatalf("set part 1 total=%d err=%v", total, err)
+	}
+	total, err = store.SetUploadPart(ctx, up.ID, 2, model.UploadPartInfo{ETag: "e2", Size: 5})
+	if err != nil || total != 10 {
+		t.Fatalf("set part 2 total=%d err=%v", total, err)
+	}
+	jobID, err := store.CreateJob(ctx, "import_upload", map[string]any{"upload_id": up.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CompleteUpload(ctx, up.ID, map[string]any{"title": "X"}, jobID); err != nil {
+		t.Fatalf("complete upload: %v", err)
+	}
+	up2, err := store.GetUpload(ctx, up.ID)
+	if err != nil || up2.State != "completed" || up2.Received != 10 || up2.JobID == nil || *up2.JobID != jobID || len(up2.Parts) != 2 {
+		t.Fatalf("upload2=%+v err=%v", up2, err)
+	}
+	claimed, err := store.ClaimJob(ctx)
+	if err != nil || claimed == nil || claimed.ID != jobID || claimed.State != "running" {
+		t.Fatalf("claimed=%+v err=%v", claimed, err)
+	}
+	if err := store.FinishJob(ctx, jobID, "done", "", map[string]any{"book_id": book1}); err != nil {
+		t.Fatal(err)
+	}
+	job, err := store.GetJob(ctx, jobID)
+	if err != nil || job.State != "done" || job.Progress != 100 || job.Result.(map[string]any)["book_id"] != book1 {
+		t.Fatalf("job=%+v err=%v", job, err)
+	}
+	if err := store.DeleteUpload(ctx, up.ID); err != nil {
+		t.Fatal(err)
+	}
+	expired := model.Upload{
+		ID: uuid.NewString(), State: "open", Filename: "old", Size: 1, ObjectKey: "uploads/old",
+		ExpiresAt: now.Add(-time.Hour), CreatedAt: now.Add(-2 * time.Hour), ChunkSize: 16 << 20,
+	}
+	if err := store.InsertUpload(ctx, expired); err != nil {
+		t.Fatal(err)
+	}
+	expList, err := store.ListExpiredUploads(ctx, now.Add(-time.Minute))
+	if err != nil || len(expList) != 1 || expList[0].ID != expired.ID {
+		t.Fatalf("expired=%+v err=%v", expList, err)
+	}
+}

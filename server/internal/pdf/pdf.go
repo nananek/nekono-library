@@ -23,6 +23,11 @@ import (
 	"github.com/nananek/nekono-library/server/internal/model"
 )
 
+func init() {
+	// Avoid reading/creating a per-user config file inside the container.
+	pcmodel.ConfigPath = "disable"
+}
+
 type Outline struct {
 	Title    string
 	PageIdx  int

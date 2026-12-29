@@ -345,6 +345,10 @@ func (s *Service) BeginLogin(ctx context.Context) (*protocol.CredentialAssertion
 }
 
 func (s *Service) FinishLogin(ctx context.Context, challengeID string, r *http.Request, userAgent string) (string, model.Session, error) {
+	rateKey := "pk:" + s.userID
+	if !s.limiter.Allow(rateKey) {
+		return "", model.Session{}, ErrRateLimited
+	}
 	challenge, userID, expires, err := s.store.ConsumeChallenge(ctx, challengeID, "login")
 	if err != nil {
 		return "", model.Session{}, ErrInvalidChallenge
@@ -374,6 +378,7 @@ func (s *Service) FinishLogin(ctx context.Context, challengeID string, r *http.R
 	if pk, err := s.store.GetPasskeyByCredential(ctx, cred.ID); err == nil {
 		_ = s.store.UpdatePasskeyUsage(ctx, pk.ID, cred.Authenticator.SignCount, cred.Flags.BackupEligible, cred.Flags.BackupState, s.now())
 	}
+	s.limiter.Reset(rateKey)
 	return s.createSession(ctx, userAgent)
 }
 

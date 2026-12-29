@@ -16,7 +16,6 @@ import (
 	"unicode/utf8"
 
 	pdfpkg "github.com/nananek/nekono-library/server/internal/pdf"
-	"github.com/nananek/nekono-library/server/internal/search"
 )
 
 type gnEvent struct {
@@ -308,6 +307,15 @@ func ParseGoodNotes(ctx context.Context, zipPath string, sink AssetSink) (*Parse
 			continue
 		}
 		if af.isPDF {
+			localRef := ref.Page
+			if len(pdfAtts) > 1 && localRef != nil && *localRef >= 100 {
+				chunk := *localRef / 100
+				if chunk < len(pdfAtts) {
+					af = pdfAtts[chunk]
+					local := *localRef % 100
+					localRef = &local
+				}
+			}
 			doc, key, err := getPDF(af)
 			if err != nil {
 				// A broken page should be skipped rather than aborting the whole import.
@@ -322,8 +330,8 @@ func ParseGoodNotes(ctx context.Context, zipPath string, sink AssetSink) (*Parse
 				continue
 			}
 			local := 0
-			if ref.Page != nil {
-				local = *ref.Page
+			if localRef != nil {
+				local = *localRef
 			} else if len(pdfAtts) > 1 {
 				local = i % 100
 			} else {
@@ -468,8 +476,7 @@ func ParseGoodNotes(ctx context.Context, zipPath string, sink AssetSink) (*Parse
 		}
 		p.Text += add.text
 	}
-	// Recompute search text is handled by the persistence layer from p.Text.
-	_ = search.Normalize
+	// Search text is normalized by the persistence layer from each page's text.
 	return book, nil
 }
 

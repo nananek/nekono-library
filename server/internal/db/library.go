@@ -6,11 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/nananek/nekono-library/server/internal/model"
 	"github.com/nananek/nekono-library/server/internal/search"
@@ -473,6 +471,3 @@ func (s *Store) ListOutlines(ctx context.Context, bookID string) ([]model.Outlin
 	}
 	return out, nil
 }
-
-var _ = time.Now
-var _ = pgconn.PgError{}

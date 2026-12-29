@@ -19,6 +19,10 @@ import (
 	"github.com/nananek/nekono-library/server/internal/storage"
 )
 
+func init() {
+	model.ConfigPath = "disable"
+}
+
 type imagePage struct {
 	Data     []byte
 	WidthPt  float64
