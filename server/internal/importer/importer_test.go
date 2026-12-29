@@ -488,3 +488,42 @@ func TestDetectKind(t *testing.T) {
 		t.Fatal("expected error for unknown content")
 	}
 }
+
+func TestScanSizeMismatchAddsWarning(t *testing.T) {
+	meta, _ := json.Marshal(map[string]any{
+		"format": "nekono-library-scan/1", "title": "T", "dpi": 72,
+		"pages": []any{map[string]any{
+			"file": "pages/1.jpg", "width_pt": 999.0, "height_pt": 50.0,
+		}},
+	})
+	zipPath := writeZip(t, map[string][]byte{
+		"meta.json": meta, "pages/1.jpg": makeImage(t, "jpeg", 100, 100),
+	})
+	book, err := ParseScanZIP(context.Background(), zipPath, newMemSink())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(book.Warnings) == 0 {
+		t.Fatal("expected size mismatch warning")
+	}
+	// Declared dimensions are kept; only a warning is emitted.
+	if book.Pages[0].WidthPt != 999 || book.Pages[0].HeightPt != 50 {
+		t.Fatalf("dims=%vx%v", book.Pages[0].WidthPt, book.Pages[0].HeightPt)
+	}
+}
+
+func TestReadZipBudgetRejectsActualExpansion(t *testing.T) {
+	zipPath := writeZip(t, map[string][]byte{"a.txt": []byte("0123456789"), "b.txt": []byte("abcdefghij")})
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer zr.Close()
+	budget := &zipReadBudget{limit: 15}
+	if _, err := readZipFileBudget(zr.File[0], 1024, budget); err != nil {
+		t.Fatalf("first file: %v", err)
+	}
+	if _, err := readZipFileBudget(zr.File[1], 1024, budget); err == nil || !strings.Contains(err.Error(), ErrInvalidArchive.Error()) {
+		t.Fatalf("expected archive limit error, got %v", err)
+	}
+}

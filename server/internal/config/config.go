@@ -6,6 +6,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+
+	"github.com/nananek/nekono-library/server/internal/auth"
 )
 
 type Config struct {
@@ -80,8 +82,8 @@ func (c Config) Validate() error {
 	if len(missing) > 0 {
 		return errors.New("missing required environment variables: " + strings.Join(missing, ", "))
 	}
-	if !strings.HasPrefix(c.PasswordHash, "$argon2id$") {
-		return errors.New("LIBRARY_PASSWORD_HASH must be an Argon2id PHC string")
+	if err := auth.ValidatePasswordHash(c.PasswordHash); err != nil {
+		return fmt.Errorf("LIBRARY_PASSWORD_HASH is not a valid Argon2id PHC string: %w", err)
 	}
 	return nil
 }

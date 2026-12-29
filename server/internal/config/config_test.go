@@ -2,6 +2,8 @@ package config
 
 import (
 	"testing"
+
+	"github.com/nananek/nekono-library/server/internal/auth"
 )
 
 func TestLoadRequiresAuthSettings(t *testing.T) {
@@ -13,8 +15,12 @@ func TestLoadRequiresAuthSettings(t *testing.T) {
 }
 
 func TestLoadValidAndDefaults(t *testing.T) {
+	hash, err := auth.HashPassword("secret")
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("LIBRARY_USERNAME", "owner")
-	t.Setenv("LIBRARY_PASSWORD_HASH", "$argon2id$v=19$m=65536,t=3,p=4$c2FsdA$aGFzaA")
+	t.Setenv("LIBRARY_PASSWORD_HASH", hash)
 	t.Setenv("LIBRARY_RP_ID", "")
 	t.Setenv("LIBRARY_ORIGIN", "")
 	cfg, err := Load()
@@ -34,5 +40,13 @@ func TestLoadRejectsNonArgon2idHash(t *testing.T) {
 	t.Setenv("LIBRARY_PASSWORD_HASH", "plaintext")
 	if _, err := Load(); err == nil {
 		t.Fatal("expected error for non-argon2id hash")
+	}
+}
+
+func TestLoadRejectsPlaceholderPHC(t *testing.T) {
+	t.Setenv("LIBRARY_USERNAME", "owner")
+	t.Setenv("LIBRARY_PASSWORD_HASH", "$argon2id$v=19$m=65536,t=3,p=4$replace$replace")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected placeholder PHC to be rejected")
 	}
 }

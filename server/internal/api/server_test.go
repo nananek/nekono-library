@@ -8,12 +8,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	"image/color"
+	"image/jpeg"
 	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -459,6 +463,12 @@ func TestStaticServesPWA(t *testing.T) {
 	if rr.Code != 200 || !bytes.Contains(rr.Body.Bytes(), []byte("api/v1/auth/password/login")) {
 		t.Fatalf("app.js status=%d", rr.Code)
 	}
+	js := rr.Body.String()
+	for _, want := range []string{"/api/v1/search", "viewer_url", "snippet"} {
+		if !strings.Contains(js, want) {
+			t.Errorf("PWA app.js lacks search integration %q", want)
+		}
+	}
 }
 
 func TestAuthFlow(t *testing.T) {
@@ -536,16 +546,18 @@ func TestPasswordLoginBlockedWhenPasskeyExists(t *testing.T) {
 func TestPasswordLoginFormAttributes(t *testing.T) {
 	e := newTestEnv(t)
 	// The PWA login screen must expose a password-manager friendly form.
-	e.request(t, "POST", "/api/v1/auth/logout", nil, "")
 	rr := e.request(t, "GET", "/app.js", nil, "")
-	body := rr.Body.String()
-	for _, want := range []string{`autocomplete="username"`, `autocomplete="current-password"`, `name="username"`, `name="password"`} {
-		if !bytes.Contains([]byte(body), []byte(want)) && !bytes.Contains([]byte(body), []byte(want)) {
-			// app.js builds attributes via template literal; check raw substring.
-		}
+	if rr.Code != 200 {
+		t.Fatalf("app.js status=%d", rr.Code)
 	}
-	if !bytes.Contains([]byte(body), []byte("autocomplete=\"username\"")) || !bytes.Contains([]byte(body), []byte("autocomplete=\"current-password\"")) {
-		t.Fatal("login form lacks autocomplete attributes")
+	body := rr.Body.String()
+	for _, want := range []string{
+		`id="username"`, `name="username"`, `type="text"`, `autocomplete="username"`,
+		`id="password"`, `name="password"`, `type="password"`, `autocomplete="current-password"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("login form lacks %q", want)
+		}
 	}
 }
 
@@ -599,17 +611,27 @@ func TestLibraryEndpoints(t *testing.T) {
 	if rr.Code != 404 {
 		t.Fatalf("missing blob expected 404, got %d", rr.Code)
 	}
-	imgData := []byte("\xff\xd8\xff\xe0testjpeg")
+	imgData := testJPEG(t, 160, 80)
 	if err := e.blobs.Put(context.Background(), "assets/abc", bytes.NewReader(imgData), int64(len(imgData)), "image/jpeg"); err != nil {
 		t.Fatal(err)
 	}
-	rr = e.request(t, "GET", "/api/v1/books/"+bookID+"/pages/0/image?w=100", nil, cookie)
-	if rr.Code != 200 || !bytes.Equal(rr.Body.Bytes(), imgData) || rr.Header().Get("ETag") == "" {
-		t.Fatalf("image status=%d etag=%q", rr.Code, rr.Header().Get("ETag"))
+	rr = e.request(t, "GET", "/api/v1/books/"+bookID+"/pages/0/image?w=80", nil, cookie)
+	if rr.Code != 200 || rr.Header().Get("ETag") == "" {
+		t.Fatalf("image status=%d etag=%q body=%s", rr.Code, rr.Header().Get("ETag"), rr.Body.String())
 	}
-	rr = e.request(t, "GET", "/api/v1/books/"+bookID+"/pages/0/image?w=100", nil, cookie)
+	if ct := rr.Header().Get("Content-Type"); ct != "image/jpeg" {
+		t.Fatalf("content-type=%q", ct)
+	}
+	img, format, err := image.Decode(bytes.NewReader(rr.Body.Bytes()))
+	if err != nil || format != "jpeg" || img.Bounds().Dx() != 80 || img.Bounds().Dy() != 40 {
+		t.Fatalf("resized image format=%s bounds=%v err=%v", format, img.Bounds(), err)
+	}
+	cachePath := filepath.Join(e.srv.cfg.CacheDir, "pages", "abc_img_w80.jpg")
+	if _, err := os.Stat(cachePath); err != nil {
+		t.Fatalf("cache not written: %v", err)
+	}
 	etag := rr.Header().Get("ETag")
-	req := httptest.NewRequest("GET", "/api/v1/books/"+bookID+"/pages/0/image?w=100", nil)
+	req := httptest.NewRequest("GET", "/api/v1/books/"+bookID+"/pages/0/image?w=80", nil)
 	req.Header.Set("Cookie", cookie)
 	req.Header.Set("If-None-Match", etag)
 	rr2 := httptest.NewRecorder()
@@ -653,6 +675,21 @@ func TestLibraryEndpoints(t *testing.T) {
 
 func strptr(s string) *string { return &s }
 
+func testJPEG(t *testing.T, w, h int) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.Set(x, y, color.RGBA{uint8(x * 5), uint8(y * 7), 120, 255})
+		}
+	}
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 80}); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
 func TestUploadFlow(t *testing.T) {
 	e := newTestEnv(t)
 	cookie := e.login(t)
@@ -666,10 +703,10 @@ func TestUploadFlow(t *testing.T) {
 	if body["chunk_size"].(float64) <= 0 || uploadID == "" {
 		t.Fatalf("create upload body=%v", body)
 	}
-	// Misaligned offset rejected.
-	rr = e.request(t, "PUT", "/api/v1/uploads/"+uploadID+"?offset=1", data, cookie)
-	if rr.Code != 400 {
-		t.Fatalf("misaligned offset status=%d body=%s", rr.Code, rr.Body.String())
+	// Out-of-range chunk is rejected with the out_of_range error code.
+	rr = e.request(t, "PUT", "/api/v1/uploads/"+uploadID+"?offset=0", []byte("toolong"), cookie)
+	if rr.Code != 400 || decodeBody(t, rr)["error"].(map[string]any)["code"] != "out_of_range" {
+		t.Fatalf("out of range status=%d body=%s", rr.Code, rr.Body.String())
 	}
 	// Correct chunk.
 	rr = e.request(t, "PUT", "/api/v1/uploads/"+uploadID+"?offset=0", data, cookie)
@@ -764,6 +801,54 @@ func TestUploadArbitraryOffsetsStaged(t *testing.T) {
 	rr = e.request(t, "POST", "/api/v1/uploads/"+gapID+"/complete", map[string]any{}, cookie)
 	if rr.Code != 409 {
 		t.Fatalf("gap complete status=%d body=%s", rr.Code, rr.Body.String())
+	}
+}
+
+func TestUploadSwitchesFromMultipartToStagedObject(t *testing.T) {
+	e := newTestEnv(t)
+	cookie := e.login(t)
+	id := uuid.NewString()
+	key := storage.UploadKey(id)
+	mp, err := e.blobs.CreateMultipartUpload(context.Background(), key, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.store.uploads[id] = model.Upload{
+		ID: id, State: "open", Filename: "mix.bin", Size: 20, ObjectKey: key,
+		ChunkSize: 10, MultipartID: mp, ExpiresAt: time.Now().Add(time.Hour),
+		Metadata: map[string]any{}, Parts: map[string]model.UploadPartInfo{},
+	}
+	for _, step := range []struct {
+		off  int64
+		data string
+	}{
+		{0, "0123456789"},
+		{10, "abcde"},
+		{15, "fghij"},
+	} {
+		rr := e.request(t, "PUT", "/api/v1/uploads/"+id+"?offset="+fmt.Sprint(step.off), []byte(step.data), cookie)
+		if rr.Code != 200 {
+			t.Fatalf("put offset %d status=%d body=%s", step.off, rr.Code, rr.Body.String())
+		}
+	}
+	e.store.mu.Lock()
+	mid := e.store.uploads[id].MultipartID
+	e.store.mu.Unlock()
+	if mid != uploadStagedMode {
+		t.Fatalf("expected staged mode after unaligned chunk, got %q", mid)
+	}
+	rr := e.request(t, "POST", "/api/v1/uploads/"+id+"/complete", map[string]any{"title": "Mix"}, cookie)
+	if rr.Code != 202 {
+		t.Fatalf("complete status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	rc, err := e.blobs.Get(context.Background(), key)
+	if err != nil {
+		t.Fatalf("object missing: %v", err)
+	}
+	got, _ := io.ReadAll(rc)
+	rc.Close()
+	if string(got) != "0123456789abcdefghij" {
+		t.Fatalf("object=%q", got)
 	}
 }
 

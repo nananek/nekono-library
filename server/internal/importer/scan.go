@@ -11,6 +11,7 @@ import (
 	_ "image/jpeg"
 	_ "image/png"
 	"io"
+	"math"
 	"os"
 	"path"
 	"strings"
@@ -104,11 +105,12 @@ func ParseScanZIP(ctx context.Context, zipPath string, sink AssetSink) (*ParsedB
 		}
 		entries[name] = f
 	}
+	budget := &zipReadBudget{limit: maxZipTotalUnpacked}
 	metaFile, ok := entries["meta.json"]
 	if !ok {
 		return nil, fmt.Errorf("%w: meta.json missing", ErrInvalidBook)
 	}
-	metaBytes, err := readZipFile(metaFile, maxMetaSize)
+	metaBytes, err := readZipFileBudget(metaFile, maxMetaSize, budget)
 	if err != nil {
 		return nil, err
 	}
@@ -148,7 +150,7 @@ func ParseScanZIP(ctx context.Context, zipPath string, sink AssetSink) (*ParsedB
 		if !ok {
 			return nil, fmt.Errorf("%w: page %d image %q missing", ErrInvalidBook, i+1, pm.File)
 		}
-		rawImg, err := readZipFile(f, maxZipFileSize)
+		rawImg, err := readZipFileBudget(f, maxZipFileSize, budget)
 		if err != nil {
 			return nil, err
 		}
@@ -168,7 +170,7 @@ func ParseScanZIP(ctx context.Context, zipPath string, sink AssetSink) (*ParsedB
 			if !ok {
 				return nil, fmt.Errorf("%w: page %d text_file %q missing", ErrInvalidBook, i+1, pm.TextFile)
 			}
-			b, err := readZipFile(tf, maxZipFileSize)
+			b, err := readZipFileBudget(tf, maxZipFileSize, budget)
 			if err != nil {
 				return nil, err
 			}
@@ -185,13 +187,19 @@ func ParseScanZIP(ctx context.Context, zipPath string, sink AssetSink) (*ParsedB
 			}
 			words = append(words, word)
 		}
-		wp := float64(width) * 72.0 / dpi
-		hp := float64(height) * 72.0 / dpi
+		expectedW := float64(width) * 72.0 / dpi
+		expectedH := float64(height) * 72.0 / dpi
+		wp := expectedW
+		hp := expectedH
 		if pm.WidthPt != nil && *pm.WidthPt > 0 {
 			wp = *pm.WidthPt
 		}
 		if pm.HeightPt != nil && *pm.HeightPt > 0 {
 			hp = *pm.HeightPt
+		}
+		if (pm.WidthPt != nil && *pm.WidthPt > 0 && math.Abs(wp-expectedW) > math.Max(0.5, expectedW*0.01)) ||
+			(pm.HeightPt != nil && *pm.HeightPt > 0 && math.Abs(hp-expectedH) > math.Max(0.5, expectedH*0.01)) {
+			book.Warnings = append(book.Warnings, fmt.Sprintf("page %d (%s): declared size %.2fx%.2f pt differs from image size %.2fx%.2f pt", i+1, pm.File, wp, hp, expectedW, expectedH))
 		}
 		book.Pages = append(book.Pages, ParsedPage{
 			Idx:      i,
@@ -216,7 +224,7 @@ func ParseScanZIP(ctx context.Context, zipPath string, sink AssetSink) (*ParsedB
 		if !ok {
 			return nil, fmt.Errorf("%w: cover %q missing", ErrInvalidBook, coverFile)
 		}
-		rawImg, err := readZipFile(f, maxZipFileSize)
+		rawImg, err := readZipFileBudget(f, maxZipFileSize, budget)
 		if err != nil {
 			return nil, err
 		}
@@ -249,7 +257,16 @@ func convertScanOutline(in []scanOutline, pageCount int) ([]OutlineInput, error)
 	return out, nil
 }
 
+type zipReadBudget struct {
+	used  int64
+	limit int64
+}
+
 func readZipFile(f *zip.File, limit int64) ([]byte, error) {
+	return readZipFileBudget(f, limit, nil)
+}
+
+func readZipFileBudget(f *zip.File, limit int64, budget *zipReadBudget) ([]byte, error) {
 	rc, err := f.Open()
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidArchive, err)
@@ -258,12 +275,28 @@ func readZipFile(f *zip.File, limit int64) ([]byte, error) {
 	if int64(f.UncompressedSize64) > limit {
 		return nil, fmt.Errorf("%w: file too large %q", ErrInvalidArchive, f.Name)
 	}
-	data, err := io.ReadAll(io.LimitReader(rc, limit+1))
+	readLimit := limit
+	if budget != nil && budget.limit > 0 {
+		remaining := budget.limit - budget.used
+		if remaining < 0 {
+			remaining = 0
+		}
+		if remaining < readLimit {
+			readLimit = remaining
+		}
+	}
+	data, err := io.ReadAll(io.LimitReader(rc, readLimit+1))
 	if err != nil {
 		return nil, fmt.Errorf("%w: read %q: %v", ErrInvalidArchive, f.Name, err)
 	}
+	if budget != nil && budget.limit > 0 && budget.used+int64(len(data)) > budget.limit {
+		return nil, fmt.Errorf("%w: archive expands beyond size limit", ErrInvalidArchive)
+	}
 	if int64(len(data)) > limit {
 		return nil, fmt.Errorf("%w: file too large %q", ErrInvalidArchive, f.Name)
+	}
+	if budget != nil {
+		budget.used += int64(len(data))
 	}
 	return data, nil
 }

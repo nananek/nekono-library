@@ -32,34 +32,62 @@ func HashPassword(password string) (string, error) {
 		b64.EncodeToString(salt), b64.EncodeToString(key)), nil
 }
 
-// VerifyPassword checks password against an Argon2id PHC string.
-func VerifyPassword(password, encoded string) (bool, error) {
+type phcParams struct {
+	memory     uint32
+	iterations uint32
+	threads    uint8
+	salt       []byte
+	hash       []byte
+}
+
+func parsePHC(encoded string) (phcParams, error) {
+	var p phcParams
 	parts := strings.Split(encoded, "$")
 	if len(parts) != 6 || parts[1] != "argon2id" {
-		return false, errors.New("invalid argon2id hash format")
+		return p, errors.New("invalid argon2id hash format")
 	}
 	var version int
 	if _, err := fmt.Sscanf(parts[2], "v=%d", &version); err != nil || version != argon2.Version {
-		return false, errors.New("unsupported argon2 version")
+		return p, errors.New("unsupported argon2 version")
 	}
-	var memory uint32
-	var iterations uint32
-	var threads uint8
-	if _, err := fmt.Sscanf(parts[3], "m=%d,t=%d,p=%d", &memory, &iterations, &threads); err != nil {
-		return false, errors.New("invalid argon2 parameters")
+	if _, err := fmt.Sscanf(parts[3], "m=%d,t=%d,p=%d", &p.memory, &p.iterations, &p.threads); err != nil {
+		return p, errors.New("invalid argon2 parameters")
 	}
-	if memory == 0 || iterations == 0 || threads == 0 || memory > 1024*1024 {
-		return false, errors.New("argon2 parameters out of range")
+	if p.memory == 0 || p.iterations == 0 || p.threads == 0 || p.memory > 1024*1024 || p.iterations > 100 || p.threads > 64 {
+		return p, errors.New("argon2 parameters out of range")
 	}
 	b64 := base64.RawStdEncoding
 	salt, err := b64.DecodeString(parts[4])
 	if err != nil {
-		return false, err
+		return p, errors.New("invalid argon2 salt encoding")
 	}
 	want, err := b64.DecodeString(parts[5])
 	if err != nil {
+		return p, errors.New("invalid argon2 hash encoding")
+	}
+	if len(salt) < 8 {
+		return p, errors.New("argon2 salt is too short")
+	}
+	if len(want) < 16 {
+		return p, errors.New("argon2 hash is too short")
+	}
+	p.salt = salt
+	p.hash = want
+	return p, nil
+}
+
+// ValidatePasswordHash validates that encoded is a usable Argon2id PHC string.
+func ValidatePasswordHash(encoded string) error {
+	_, err := parsePHC(encoded)
+	return err
+}
+
+// VerifyPassword checks password against an Argon2id PHC string.
+func VerifyPassword(password, encoded string) (bool, error) {
+	p, err := parsePHC(encoded)
+	if err != nil {
 		return false, err
 	}
-	got := argon2.IDKey([]byte(password), salt, iterations, memory, threads, uint32(len(want)))
-	return subtle.ConstantTimeCompare(got, want) == 1, nil
+	got := argon2.IDKey([]byte(password), p.salt, p.iterations, p.memory, p.threads, uint32(len(p.hash)))
+	return subtle.ConstantTimeCompare(got, p.hash) == 1, nil
 }

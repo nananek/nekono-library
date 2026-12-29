@@ -292,6 +292,9 @@ func (w *Worker) handleImport(ctx context.Context, jobID string, args any) (any,
 		return nil, fmt.Errorf("parse %s: %w", kind, err)
 	}
 	w.progress(ctx, jobID, 70)
+	for _, warning := range parsed.Warnings {
+		log.Printf("import warning (%s): %s", uploadID, warning)
+	}
 	var title, author, folderID, folderPath string
 	if v, ok := up.Metadata["title"].(string); ok {
 		title = v
@@ -316,7 +319,11 @@ func (w *Worker) handleImport(ctx context.Context, jobID string, args any) (any,
 		return nil, fmt.Errorf("persist book: %w", err)
 	}
 	cleanupUpload()
-	return map[string]any{"book_id": bookID, "duplicate": duplicate}, nil
+	result := map[string]any{"book_id": bookID, "duplicate": duplicate}
+	if len(parsed.Warnings) > 0 {
+		result["warnings"] = parsed.Warnings
+	}
+	return result, nil
 }
 
 func (w *Worker) handleExport(ctx context.Context, jobID string, args any) (any, error) {
@@ -358,11 +365,8 @@ func (w *Worker) CleanupOnce(ctx context.Context) {
 	ups, err := w.Store.ListExpiredUploads(ctx, now)
 	if err == nil {
 		for _, u := range ups {
-			if u.MultipartID != "" && u.MultipartID != "local" {
+			if u.MultipartID != "" && u.MultipartID != "staged" {
 				_ = w.Blobs.AbortMultipartUpload(ctx, u.ObjectKey, u.MultipartID)
-			}
-			if u.MultipartID == "local" {
-				_ = os.Remove(filepath.Join(w.CacheDir, "uploads", u.ID))
 			}
 			_ = w.Blobs.Delete(ctx, u.ObjectKey)
 			_ = w.Store.DeleteUpload(ctx, u.ID)

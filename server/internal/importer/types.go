@@ -33,6 +33,17 @@ type ParsedBook struct {
 	Tags       []string
 	Folder     string
 	CoverKey   string
+	Warnings   []string
+	Elements   []ParsedElement
+}
+
+type ParsedElement struct {
+	PageIdx    int
+	ElemID     string
+	Kind       string
+	Data       any
+	LWWCounter uint64
+	LWWHash    string
 }
 
 type AssetSink interface {

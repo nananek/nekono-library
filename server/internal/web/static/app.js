@@ -231,29 +231,43 @@ async function renderLibrary() {
   const params = new URLSearchParams();
   if (state.folder) params.set('folder', state.folder);
   if (state.tag) params.set('tag', state.tag);
-  if (state.q) params.set('q', state.q);
-  if (!state.folder && location.hash.startsWith('#/lib/') && state.folder) {
-    location.hash = `#/lib/${encodeURIComponent(state.folder)}`;
-  }
-  let books = [], folders = [], tags = [];
+  let books = [], folders = [], tags = [], hits = [];
   try {
-    const [b, f, t] = await Promise.all([
-      api(`/api/v1/books?${params.toString()}`),
-      api('/api/v1/folders'),
-      api('/api/v1/tags'),
-    ]);
-    books = b.books || [];
-    folders = f.folders || [];
-    tags = t.tags || [];
+    if (state.q) {
+      const sp = new URLSearchParams();
+      sp.set('q', state.q);
+      sp.set('limit', '50');
+      if (state.folder) sp.set('folder', state.folder);
+      if (state.tag) sp.set('tag', state.tag);
+      const [sr, f, t] = await Promise.all([
+        api(`/api/v1/search?${sp.toString()}`),
+        api('/api/v1/folders'),
+        api('/api/v1/tags'),
+      ]);
+      hits = sr.hits || [];
+      folders = f.folders || [];
+      tags = t.tags || [];
+    } else {
+      params.set('sort', 'title');
+      const [b, f, t] = await Promise.all([
+        api(`/api/v1/books?${params.toString()}`),
+        api('/api/v1/folders'),
+        api('/api/v1/tags'),
+      ]);
+      books = b.books || [];
+      folders = f.folders || [];
+      tags = t.tags || [];
+    }
   } catch (e) {
     root.innerHTML = `${topbarHtml()}<div class="loading">読み込みに失敗しました: ${esc(e.message)}</div>`;
     bindTopbar();
     return;
   }
-  state.books = books; state.folders = folders; state.tags = tags;
+  state.books = books; state.folders = folders; state.tags = tags; state.hits = hits;
   root.innerHTML = `
     ${topbarHtml(`
       <input id="search-input" type="search" placeholder="蔵書・本文を検索" value="${esc(state.q)}">
+      <button id="search-button">検索</button>
       <button id="upload-button">アップロード</button>
     `)}
     <div class="layout">
@@ -272,7 +286,15 @@ async function renderLibrary() {
       </aside>
       <main>
         <div class="drophint" id="dropzone">ここに PDF / .goodnotes / スキャン本 ZIP をドロップしてアップロード</div>
-        ${books.length ? `<div class="book-grid" id="book-grid">${books.map((b) => `
+        ${state.q ? `
+          <h2>検索結果: ${hits.length} 件</h2>
+          ${hits.length ? `<div class="search-results">${hits.map((h) => `
+            <a class="search-hit" href="${esc(h.viewer_url)}">
+              <div class="search-title">${esc(h.book_title)} <span class="muted">p.${h.page + 1}</span></div>
+              <div class="search-snippet">${esc(h.snippet || h.text || '')}</div>
+              <div class="muted">${esc(h.viewer_url)}</div>
+            </a>`).join('')}</div>` : '<div class="empty">一致する本文はありません。</div>'}
+        ` : (books.length ? `<div class="book-grid" id="book-grid">${books.map((b) => `
           <a class="book-card" href="#/doc/${encodeURIComponent(b.id)}/0">
             <img loading="lazy" src="/api/v1/books/${encodeURIComponent(b.id)}/pages/0/image?w=400" alt="">
             <div class="meta">
@@ -280,7 +302,7 @@ async function renderLibrary() {
               <div class="sub">${esc(b.author || '著者不明')} · ${b.page_count} ページ</div>
               ${b.tags?.length ? `<div class="sub">${b.tags.map((t) => `<span class="badge">${esc(t)}</span>`).join(' ')}</div>` : ''}
             </div>
-          </a>`).join('')}</div>` : '<div class="empty">該当する蔵書はありません。アップロードするか条件を変えてください。</div>'}
+          </a>`).join('')}</div>` : '<div class="empty">該当する蔵書はありません。アップロードするか条件を変えてください。</div>')}
       </main>
     </div>`;
   bindTopbar();
@@ -299,9 +321,11 @@ async function renderLibrary() {
     });
   });
   const search = document.getElementById('search-input');
+  const runSearch = () => { state.q = search.value.trim(); renderLibrary(); };
   search?.addEventListener('keydown', (ev) => {
-    if (ev.key === 'Enter') { state.q = search.value.trim(); renderLibrary(); }
+    if (ev.key === 'Enter') runSearch();
   });
+  document.getElementById('search-button')?.addEventListener('click', runSearch);
   document.getElementById('upload-button')?.addEventListener('click', () => {
     const input = document.createElement('input');
     input.type = 'file';

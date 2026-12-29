@@ -119,3 +119,9 @@ a { color: var(--accent); }
 .hidden { display: none !important; }
 .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .muted { color: var(--muted); font-size: 13px; }
+
+.search-results { display: flex; flex-direction: column; gap: 10px; }
+.search-hit { display: block; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 12px 14px; text-decoration: none; color: inherit; box-shadow: var(--shadow); }
+.search-hit:hover { border-color: #cdbfa9; }
+.search-title { font-weight: 600; margin-bottom: 4px; }
+.search-snippet { white-space: pre-wrap; margin-bottom: 4px; }

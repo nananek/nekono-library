@@ -793,6 +793,8 @@ func hexVal(c byte) int {
 	return -1
 }
 
+const uploadStagedMode = "staged"
+
 func (s *Server) handlePutUpload(w http.ResponseWriter, r *http.Request, _ model.Session) {
 	id := r.PathValue("id")
 	u, err := s.store.GetUpload(r.Context(), id)
@@ -838,46 +840,35 @@ func (s *Server) handlePutUpload(w http.ResponseWriter, r *http.Request, _ model
 		return
 	}
 	aligned := offset%u.ChunkSize == 0 && (int64(len(data)) == u.ChunkSize || offset+int64(len(data)) == u.Size)
-	if u.MultipartID != "local" && !aligned {
-		// Small or arbitrary-offset chunks are staged locally and uploaded as one
-		// object on complete. S3 multipart cannot hold tiny non-final parts.
+	if u.MultipartID != uploadStagedMode && !aligned {
+		// Switch to a single staged object at uploads/<id> for arbitrary offsets.
+		// Existing multipart parts are first completed into the object so no data
+		// lives outside the object store.
 		if len(u.Parts) > 0 {
-			writeError(w, http.StatusBadRequest, "invalid_offset", "offset must align to chunk_size after multipart parts exist")
-			return
-		}
-		if u.MultipartID != "" {
+			if err := s.finalizeMultipartPrefix(r.Context(), u); err != nil {
+				writeError(w, http.StatusConflict, "invalid_offset", err.Error())
+				return
+			}
+		} else if u.MultipartID != "" {
 			_ = s.blobs.AbortMultipartUpload(r.Context(), u.ObjectKey, u.MultipartID)
 		}
-		if err := s.store.SetUploadMultipartID(r.Context(), id, "local"); err != nil {
+		if err := s.store.SetUploadMultipartID(r.Context(), id, uploadStagedMode); err != nil {
 			writeError(w, http.StatusInternalServerError, "internal", err.Error())
 			return
 		}
-		u.MultipartID = "local"
+		u.MultipartID = uploadStagedMode
 	}
 	var received int64
-	if u.MultipartID == "local" {
-		dir := filepath.Join(s.cfg.CacheDir, "uploads")
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			writeError(w, http.StatusInternalServerError, "internal", err.Error())
+	if u.MultipartID == uploadStagedMode {
+		if err := s.writeStagedObject(r.Context(), u.ObjectKey, offset, data); err != nil {
+			log.Printf("stage upload chunk: %v", err)
+			writeError(w, http.StatusInternalServerError, "storage_error", "failed to store chunk")
 			return
 		}
-		stagePath := filepath.Join(dir, u.ID)
-		f, err := os.OpenFile(stagePath, os.O_CREATE|os.O_WRONLY, 0o600)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "internal", err.Error())
-			return
-		}
-		if _, err := f.WriteAt(data, offset); err != nil {
-			f.Close()
-			writeError(w, http.StatusInternalServerError, "internal", err.Error())
-			return
-		}
-		if err := f.Close(); err != nil {
-			writeError(w, http.StatusInternalServerError, "internal", err.Error())
-			return
-		}
-		received, err = s.store.SetUploadPart(r.Context(), id, int(offset), model.UploadPartInfo{
-			ETag: "local", Size: int64(len(data)), Offset: offset,
+		// Negative part keys keep staged chunks separate from multipart part keys.
+		partKey := -(int(offset) + 1)
+		received, err = s.store.SetUploadPart(r.Context(), id, partKey, model.UploadPartInfo{
+			ETag: "staged", Size: int64(len(data)), Offset: offset,
 		})
 	} else {
 		if u.MultipartID == "" {
@@ -900,6 +891,71 @@ func (s *Server) handlePutUpload(w http.ResponseWriter, r *http.Request, _ model
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"upload_id": id, "received": received, "size": u.Size})
+}
+
+// finalizeMultipartPrefix completes uploaded S3 multipart parts into uploads/<id>
+// so a later arbitrary-offset chunk can continue from the object store.
+func (s *Server) finalizeMultipartPrefix(ctx context.Context, u model.Upload) error {
+	maxPart := 0
+	for k := range u.Parts {
+		n, err := strconv.Atoi(k)
+		if err != nil || n < 1 {
+			continue
+		}
+		if n > maxPart {
+			maxPart = n
+		}
+	}
+	if maxPart == 0 {
+		return errors.New("no contiguous multipart parts available")
+	}
+	parts := make([]storage.CompletedPart, 0, maxPart)
+	for i := 1; i <= maxPart; i++ {
+		info, ok := u.Parts[strconv.Itoa(i)]
+		if !ok {
+			return errors.New("multipart parts are not contiguous; cannot switch to arbitrary offsets")
+		}
+		parts = append(parts, storage.CompletedPart{PartNumber: int32(i), ETag: info.ETag})
+	}
+	if err := s.blobs.CompleteMultipartUpload(ctx, u.ObjectKey, u.MultipartID, parts); err != nil {
+		return fmt.Errorf("complete multipart prefix: %w", err)
+	}
+	return nil
+}
+
+func (s *Server) writeStagedObject(ctx context.Context, key string, offset int64, data []byte) error {
+	tmp, err := os.CreateTemp("", "library-upload-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	defer tmp.Close()
+	var oldSize int64
+	rc, err := s.blobs.Get(ctx, key)
+	if err == nil {
+		oldSize, err = io.Copy(tmp, rc)
+		rc.Close()
+		if err != nil {
+			return err
+		}
+	} else if !errors.Is(err, storage.ErrNotFound) {
+		return err
+	}
+	if _, err := tmp.WriteAt(data, offset); err != nil {
+		return err
+	}
+	newSize := oldSize
+	if offset+int64(len(data)) > newSize {
+		newSize = offset + int64(len(data))
+	}
+	if err := tmp.Truncate(newSize); err != nil {
+		return err
+	}
+	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	return s.blobs.Put(ctx, key, tmp, newSize, "application/octet-stream")
 }
 
 func (s *Server) handleCompleteUpload(w http.ResponseWriter, r *http.Request, _ model.Session) {
@@ -957,8 +1013,7 @@ func (s *Server) handleCompleteUpload(w http.ResponseWriter, r *http.Request, _ 
 			return
 		}
 	}
-	if u.MultipartID == "local" {
-		stagePath := filepath.Join(s.cfg.CacheDir, "uploads", u.ID)
+	if u.MultipartID == uploadStagedMode {
 		type span struct{ off, size int64 }
 		spans := make([]span, 0, len(u.Parts))
 		for _, p := range u.Parts {
@@ -979,25 +1034,11 @@ func (s *Server) handleCompleteUpload(w http.ResponseWriter, r *http.Request, _ 
 			writeError(w, http.StatusConflict, "incomplete_upload", "received size does not match declared size")
 			return
 		}
-		f, err := os.Open(stagePath)
-		if err != nil {
-			writeError(w, http.StatusConflict, "incomplete_upload", "staged upload is missing")
+		st, err := s.blobs.Stat(r.Context(), u.ObjectKey)
+		if err != nil || st.Size != u.Size {
+			writeError(w, http.StatusConflict, "incomplete_upload", "staged upload is missing or has wrong size")
 			return
 		}
-		st, err := f.Stat()
-		if err != nil || st.Size() != u.Size {
-			f.Close()
-			writeError(w, http.StatusConflict, "incomplete_upload", "staged upload size mismatch")
-			return
-		}
-		err = s.blobs.Put(r.Context(), u.ObjectKey, f, u.Size, "application/octet-stream")
-		f.Close()
-		if err != nil {
-			log.Printf("put staged upload: %v", err)
-			writeError(w, http.StatusInternalServerError, "storage_error", "failed to store upload")
-			return
-		}
-		_ = os.Remove(stagePath)
 	} else {
 		chunk := u.ChunkSize
 		if chunk <= 0 {
@@ -1055,11 +1096,8 @@ func (s *Server) handleDeleteUpload(w http.ResponseWriter, r *http.Request, _ mo
 		writeError(w, http.StatusInternalServerError, "internal", err.Error())
 		return
 	}
-	if u.MultipartID != "" && u.MultipartID != "local" {
+	if u.MultipartID != "" && u.MultipartID != uploadStagedMode {
 		_ = s.blobs.AbortMultipartUpload(r.Context(), u.ObjectKey, u.MultipartID)
-	}
-	if u.MultipartID == "local" {
-		_ = os.Remove(filepath.Join(s.cfg.CacheDir, "uploads", u.ID))
 	}
 	_ = s.blobs.Delete(r.Context(), u.ObjectKey)
 	if err := s.store.DeleteUpload(r.Context(), id); err != nil {
@@ -1227,36 +1265,49 @@ func (s *Server) handlePageImage(w http.ResponseWriter, r *http.Request, _ model
 	base := filepath.Base(ref.ObjectKey)
 	switch ref.Kind {
 	case "image":
-		if r.URL.Query().Get("v") == base {
-			w.Header().Set("ETag", `"`+base+`"`)
-			if r.Header.Get("If-None-Match") == `"`+base+`"` {
+		cacheKey := fmt.Sprintf("%s_img_w%d.jpg", base, wPx)
+		etagBase := strings.TrimSuffix(cacheKey, ".jpg")
+		etag := `"` + etagBase + `"`
+		if r.Header.Get("If-None-Match") == etag || r.URL.Query().Get("v") == etagBase {
+			w.Header().Set("ETag", etag)
+			w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+			if r.Header.Get("If-None-Match") == etag {
 				w.WriteHeader(http.StatusNotModified)
 				return
 			}
 		}
-		rc, err := s.blobs.Get(r.Context(), ref.ObjectKey)
-		if err != nil {
-			writeError(w, http.StatusNotFound, "not_found", "background image not found")
-			return
+		cacheDir := filepath.Join(s.cfg.CacheDir, "pages")
+		_ = os.MkdirAll(cacheDir, 0o755)
+		cachePath := filepath.Join(cacheDir, cacheKey)
+		data, err := os.ReadFile(cachePath)
+		if err != nil || len(data) == 0 {
+			src, err := s.readBlob(r.Context(), ref.ObjectKey)
+			if err != nil {
+				if errors.Is(err, storage.ErrNotFound) {
+					writeError(w, http.StatusNotFound, "not_found", "background image not found")
+					return
+				}
+				writeError(w, http.StatusInternalServerError, "internal", err.Error())
+				return
+			}
+			data, err = renderImageJPEG(src, wPx)
+			if err != nil {
+				log.Printf("render scan image %s/%d: %v", bookID, idx, err)
+				writeError(w, http.StatusInternalServerError, "render_failed", "failed to render page")
+				return
+			}
+			tmp := cachePath + ".tmp-" + uuid.NewString()
+			if err := os.WriteFile(tmp, data, 0o644); err == nil {
+				_ = os.Rename(tmp, cachePath)
+			}
 		}
-		defer rc.Close()
-		data, err := io.ReadAll(rc)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "internal", err.Error())
-			return
-		}
-		ct := http.DetectContentType(data)
-		if !strings.HasPrefix(ct, "image/") {
-			ct = "application/octet-stream"
-		}
-		etag := `"` + base + `"`
+		w.Header().Set("Content-Type", "image/jpeg")
 		w.Header().Set("ETag", etag)
 		w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
 		if r.Header.Get("If-None-Match") == etag {
 			w.WriteHeader(http.StatusNotModified)
 			return
 		}
-		w.Header().Set("Content-Type", ct)
 		_, _ = w.Write(data)
 	case "pdf":
 		page := ref.Page
