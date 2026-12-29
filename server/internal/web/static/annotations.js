@@ -6,6 +6,9 @@
 
 const DEVICE_KEY = 'nekono-device-id';
 const POLL_INTERVAL_MS = 8000;
+const CHANGES_LIMIT = 1000;
+const RETRY_BASE_MS = 500;
+const RETRY_MAX_MS = 30000;
 const SIMPLIFY_TOLERANCE_PT = 0.75;
 const ERASER_HIT_PADDING_PT = 5;
 const HISTORY_LIMIT = 200;
@@ -59,8 +62,17 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements 
     fontSize: 16,
     deviceId: getOrCreateDeviceId(),
     devicePromise: null,
+    deviceRegistered: false,
     pendingOps: [],
+    failedOps: [],
     sending: false,
+    syncingChanges: false,
+    refreshingSnapshot: false,
+    stateVersion: 0,
+    serverLww: new Map(Object.entries(pageData?.element_lww || {})),
+    cursor: Math.max(0, Number(pageData?.annotation_cursor) || 0),
+    retryTimer: 0,
+    retryDelay: RETRY_BASE_MS,
     undoStack: [],
     redoStack: [],
     active: null,
@@ -175,6 +187,7 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements 
     if (!statusEl) return;
     statusEl.textContent = text;
     statusEl.dataset.pending = String(editor.pendingOps.length);
+    statusEl.dataset.failed = String(editor.failedOps.length);
   }
 
   function updateUI() {
@@ -182,7 +195,10 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements 
       countEl.textContent = `${editor.elements.size} 件`;
       countEl.dataset.count = String(editor.elements.size);
     }
-    if (statusEl) statusEl.dataset.pending = String(editor.pendingOps.length);
+    if (statusEl) {
+      statusEl.dataset.pending = String(editor.pendingOps.length);
+      statusEl.dataset.failed = String(editor.failedOps.length);
+    }
     if (undoBtn) undoBtn.disabled = editor.undoStack.length === 0;
     if (redoBtn) redoBtn.disabled = editor.redoStack.length === 0;
     if (widthValue) widthValue.textContent = `${editor.width}`;
@@ -201,8 +217,8 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements 
         x: Number(p[0]) || 0,
         y: Number(p[1]) || 0,
         pressure: p.length > 2 ? clamp01(Number(p[2])) : 1,
-        tiltX: 0,
-        tiltY: 0,
+        tiltX: p.length > 3 ? clamp(Number(p[3]) || 0, -90, 90) : 0,
+        tiltY: p.length > 4 ? clamp(Number(p[4]) || 0, -90, 90) : 0,
       };
     }
     return {
@@ -230,10 +246,12 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements 
     const baseWidth = Math.max(0.1, Number(el.width) || 1);
     const baseAlpha = Number(color[3] ?? 1);
 
+    const tiltAt = (p) => Math.min(1, Math.hypot((p.tiltX || 0) / 90, (p.tiltY || 0) / 90));
     const widthAt = (p) => {
       const pressure = clamp01(p.pressure);
       const factor = isMarker ? 0.8 + 0.2 * pressure : 0.4 + 0.6 * pressure;
-      return Math.max(0.1, baseWidth * factor);
+      const tiltFactor = 1 + (isMarker ? 0.08 : 0.25) * tiltAt(p);
+      return Math.max(0.1, baseWidth * factor * tiltFactor);
     };
     const alphaAt = (p) => {
       if (!isMarker) return baseAlpha;
@@ -452,11 +470,17 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements 
   }
 
   function serializeStrokePoints(points) {
-    return points.map((p) => [
-      Math.round(p.x * 1000) / 1000,
-      Math.round(p.y * 1000) / 1000,
-      Math.round(clamp01(p.pressure) * 1000) / 1000,
-    ]);
+    return points.map((p) => {
+      const out = [
+        Math.round(p.x * 1000) / 1000,
+        Math.round(p.y * 1000) / 1000,
+        Math.round(clamp01(p.pressure) * 1000) / 1000,
+      ];
+      const tiltX = Math.round(clamp(Number(p.tiltX) || 0, -90, 90) * 10) / 10;
+      const tiltY = Math.round(clamp(Number(p.tiltY) || 0, -90, 90) * 10) / 10;
+      if (tiltX !== 0 || tiltY !== 0) out.push(tiltX, tiltY);
+      return out;
+    });
   }
 
   function elementForStorage(el) {
@@ -507,35 +531,191 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements 
     processQueue();
   }
 
+  function compareLWW(ac, ah, ad, bc, bh, bd) {
+    if (ac !== bc) return ac > bc ? 1 : -1;
+    const ahs = String(ah ?? '');
+    const bhs = String(bh ?? '');
+    if (ahs !== bhs) return ahs > bhs ? 1 : -1;
+    const ads = String(ad ?? '');
+    const bds = String(bd ?? '');
+    if (ads !== bds) return ads > bds ? 1 : -1;
+    return 0;
+  }
+
+  function mergeServerLww(elemId, winner) {
+    const cur = editor.serverLww.get(elemId);
+    const next = {
+      counter: Number(winner.counter) || 0,
+      hash: String(winner.hash ?? ''),
+      device_id: String(winner.device_id ?? ''),
+      deleted: !!winner.deleted,
+    };
+    if (!cur || compareLWW(next.counter, next.hash, next.device_id, cur.counter, cur.hash, cur.device_id) > 0) {
+      editor.serverLww.set(elemId, next);
+      return true;
+    }
+    return false;
+  }
+
+  function recordOwnResult(op, result) {
+    if (result?.status === 'stale') {
+      if (result.winner) mergeServerLww(op.elem_id, result.winner);
+      return;
+    }
+    mergeServerLww(op.elem_id, {
+      counter: op.lww.counter,
+      hash: op.lww.hash,
+      device_id: op.device_id,
+      deleted: op.kind === 'delete',
+    });
+  }
+
+  function isPermanentError(e) {
+    const status = Number(e?.status) || 0;
+    return status >= 400 && status < 500;
+  }
+
+  function clearRetryTimer() {
+    if (editor.retryTimer) {
+      clearTimeout(editor.retryTimer);
+      editor.retryTimer = 0;
+    }
+  }
+
+  function resetRetryDelay() {
+    editor.retryDelay = RETRY_BASE_MS;
+  }
+
+  function scheduleRetry(message) {
+    if (editor.destroyed) return;
+    clearRetryTimer();
+    const delay = editor.retryDelay;
+    editor.retryDelay = Math.min(editor.retryDelay * 2, RETRY_MAX_MS);
+    const seconds = Math.round(delay / 100) / 10;
+    setStatus(`${message || '同期に失敗しました'} ${seconds} 秒後に再試行します`);
+    editor.retryTimer = window.setTimeout(() => {
+      editor.retryTimer = 0;
+      processQueue();
+    }, delay);
+  }
+
+  function setFailedStatus() {
+    const count = editor.failedOps.length;
+    const last = editor.failedOps[count - 1];
+    if (statusEl) {
+      statusEl.title = editor.failedOps.map((f) => `${f.code || f.status}: ${f.message}`).join('\n');
+    }
+    setStatus(`保存に失敗しました（失敗 ${count} 件）${last ? `: ${last.message}` : ''}`);
+  }
+
+  function showStatusWithFailures(base) {
+    const count = editor.failedOps.length;
+    if (statusEl) {
+      statusEl.title = count ? editor.failedOps.map((f) => `${f.code || f.status}: ${f.message}`).join('\n') : '';
+    }
+    setStatus(count ? `${base}（失敗 ${count} 件）` : base);
+  }
+
+  async function ensureDevice({ force = false } = {}) {
+    if (editor.deviceRegistered && !force) return editor.deviceId;
+    if (!force && editor.devicePromise) return editor.devicePromise;
+    const p = (async () => {
+      try {
+        await api('/api/v1/devices', {
+          method: 'POST',
+          body: { id: editor.deviceId, name: deviceName() },
+        });
+        editor.deviceRegistered = true;
+        return editor.deviceId;
+      } catch (e) {
+        editor.deviceRegistered = false;
+        if (e?.status === 400 && e?.code === 'invalid_device_id') {
+          editor.deviceId = newUuid();
+          try { localStorage.setItem(DEVICE_KEY, editor.deviceId); } catch { /* ignore */ }
+        }
+        throw e;
+      } finally {
+        if (editor.devicePromise === p) editor.devicePromise = null;
+      }
+    })();
+    editor.devicePromise = p;
+    return p;
+  }
+
   async function processQueue() {
     if (editor.sending || editor.destroyed) return;
     editor.sending = true;
     try {
-      await editor.devicePromise;
+      try {
+        await ensureDevice();
+      } catch (e) {
+        if (!editor.destroyed) {
+          scheduleRetry(`端末登録に失敗しました（${e?.message || e}）`);
+        }
+        return;
+      }
+      if (editor.destroyed) return;
+      if (!editor.pendingOps.length) {
+        resetRetryDelay();
+        if (statusEl?.textContent?.includes('再試行')) showStatusWithFailures('準備完了');
+        return;
+      }
       while (!editor.destroyed && editor.pendingOps.length) {
         const rec = editor.pendingOps[0];
+        let result = null;
         try {
-          setStatus('保存中…');
+          setStatus(editor.failedOps.length ? `保存中…（失敗 ${editor.failedOps.length} 件）` : '保存中…');
           const res = await api(`/api/v1/books/${encodeURIComponent(bookId)}/ops`, {
             method: 'POST',
             body: rec.op,
           });
-          const result = res?.results?.[0];
-          editor.pendingOps.shift();
-          if (result?.status === 'stale') {
-            setStatus('他の端末の変更を反映しました');
+          if (editor.destroyed) return;
+          result = res?.results?.[0];
+        } catch (e) {
+          if (editor.destroyed) return;
+          if (e?.status === 400 && e?.code === 'unknown_device' && !rec.deviceRetried) {
+            rec.deviceRetried = true;
+            editor.deviceRegistered = false;
+            try {
+              await ensureDevice({ force: true });
+              rec.op.device_id = editor.deviceId;
+              continue;
+            } catch (re) {
+              scheduleRetry(`端末の再登録に失敗しました（${re?.message || re}）`);
+              break;
+            }
+          }
+          if (isPermanentError(e)) {
+            editor.pendingOps.shift();
+            editor.failedOps.push({
+              op: rec.op,
+              status: Number(e?.status) || 0,
+              code: e?.code || '',
+              message: e?.message || String(e),
+            });
+            if (editor.failedOps.length > 100) editor.failedOps.shift();
             await refreshSnapshot({ force: true });
             reapplyPending();
-          } else if (result?.status === 'duplicate') {
-            setStatus('保存済み');
-          } else {
-            setStatus('保存済み');
+            setFailedStatus();
+            updateUI();
+            continue;
           }
-          updateUI();
-        } catch (e) {
-          setStatus(`同期に失敗しました: ${e?.message || e}`);
+          scheduleRetry(`同期に失敗しました（${e?.message || e}）`);
           break;
         }
+
+        editor.pendingOps.shift();
+        clearRetryTimer();
+        resetRetryDelay();
+        recordOwnResult(rec.op, result);
+        if (result?.status === 'stale') {
+          await refreshSnapshot({ force: true });
+          reapplyPending();
+          showStatusWithFailures('他の端末の変更を反映しました');
+        } else {
+          showStatusWithFailures('保存済み');
+        }
+        updateUI();
       }
     } finally {
       editor.sending = false;
@@ -555,16 +735,75 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements 
     redrawCommitted();
   }
 
+  async function syncChanges() {
+    if (editor.destroyed || editor.sending || editor.refreshingSnapshot || editor.syncingChanges) return;
+    editor.syncingChanges = true;
+    let changedPage = false;
+    try {
+      for (;;) {
+        if (editor.destroyed) break;
+        const since = editor.cursor;
+        const data = await api(`/api/v1/books/${encodeURIComponent(bookId)}/changes?since=${since}&limit=${CHANGES_LIMIT}`);
+        if (editor.destroyed) break;
+        const ops = Array.isArray(data?.ops) ? data.ops : [];
+        for (const op of ops) {
+          if (!op || !op.elem_id) continue;
+          const lww = {
+            counter: Number(op.lww?.counter) || 0,
+            hash: String(op.lww?.hash ?? ''),
+            device_id: String(op.device_id ?? ''),
+          };
+          const current = editor.serverLww.get(op.elem_id);
+          const wins = !current || compareLWW(lww.counter, lww.hash, lww.device_id, current.counter, current.hash, current.device_id) > 0;
+          if (!wins) continue;
+          editor.serverLww.set(op.elem_id, { ...lww, deleted: op.kind === 'delete' });
+          editor.stateVersion += 1;
+          if (op.page_idx !== pageIdx) continue;
+          if (op.kind === 'upsert' && op.element) {
+            editor.elements.set(op.elem_id, clone(op.element));
+            changedPage = true;
+          } else if (op.kind === 'delete') {
+            editor.elements.delete(op.elem_id);
+            changedPage = true;
+          }
+        }
+        const next = Number(data?.next_cursor);
+        if (Number.isFinite(next) && next >= 0) editor.cursor = Math.max(editor.cursor, next);
+        if (!data?.has_more || (Number.isFinite(next) && next <= since)) break;
+      }
+      if (changedPage) {
+        if (editor.pendingOps.length) reapplyPending();
+        else redrawCommitted();
+        updateUI();
+      }
+    } catch {
+      // Keep the current state; the next poll, focus, or online event retries.
+    } finally {
+      editor.syncingChanges = false;
+    }
+  }
+
+  async function syncNow() {
+    await processQueue();
+    await syncChanges();
+  }
+
   async function refreshSnapshot({ force = false } = {}) {
-    if (editor.destroyed) return;
+    if (editor.destroyed || editor.refreshingSnapshot) return;
     if (!force && (editor.active || editor.textEditing || editor.pendingOps.length)) return;
+    editor.refreshingSnapshot = true;
     try {
       const data = await api(`/api/v1/books/${encodeURIComponent(bookId)}/pages/${pageIdx}`);
       if (editor.destroyed) return;
       if (!force && (editor.active || editor.textEditing || editor.pendingOps.length)) return;
       const next = new Map((data.elements || []).filter((el) => el && el.id).map((el) => [el.id, el]));
+      const nextLww = new Map(Object.entries(data.element_lww || {}));
+      const cursor = Number(data.annotation_cursor);
+      if (Number.isFinite(cursor) && cursor >= 0) editor.cursor = cursor;
       const before = stableStringify(Array.from(editor.elements.entries()).sort(([a], [b]) => a.localeCompare(b)));
       const after = stableStringify(Array.from(next.entries()).sort(([a], [b]) => a.localeCompare(b)));
+      editor.serverLww = nextLww;
+      editor.stateVersion += 1;
       if (before !== after) {
         editor.elements = next;
         redrawCommitted();
@@ -572,6 +811,8 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements 
       }
     } catch {
       // Keep the optimistic state; the next sync attempt or reload will retry.
+    } finally {
+      editor.refreshingSnapshot = false;
     }
   }
 
@@ -958,16 +1199,10 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements 
     editor.lastSize = { w: 0, h: 0 };
     setupCanvas();
   }, { signal });
-  window.addEventListener('focus', () => {
-    processQueue();
-    refreshSnapshot();
-  }, { signal });
-  window.addEventListener('online', () => processQueue(), { signal });
+  window.addEventListener('focus', () => { syncNow(); }, { signal });
+  window.addEventListener('online', () => { syncNow(); }, { signal });
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') {
-      processQueue();
-      refreshSnapshot();
-    }
+    if (document.visibilityState === 'visible') syncNow();
   }, { signal });
   window.addEventListener('keydown', (ev) => {
     if (!(ev.ctrlKey || ev.metaKey) || ev.altKey) return;
@@ -985,17 +1220,18 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements 
   // --- initialize ---
   editor.color = colorInput?.value || editor.color;
   if (widthValue) widthValue.textContent = String(editor.width);
-  editor.devicePromise = api('/api/v1/devices', {
-    method: 'POST',
-    body: { id: editor.deviceId, name: deviceName() },
-  }).catch(() => null);
+  ensureDevice().catch((e) => {
+    if (!editor.destroyed) {
+      scheduleRetry(`端末登録に失敗しました（${e?.message || e}）`);
+    }
+  });
 
   updateUI();
   setStatus('準備完了');
   setupCanvas();
   if (img && img.complete && img.naturalWidth > 0) setupCanvas();
   editor.pollTimer = window.setInterval(() => {
-    if (document.visibilityState === 'visible') refreshSnapshot();
+    if (document.visibilityState === 'visible') syncChanges();
   }, POLL_INTERVAL_MS);
 
   return {
@@ -1004,10 +1240,11 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements 
       ac.abort();
       if (editor.raf) cancelAnimationFrame(editor.raf);
       if (editor.pollTimer) clearInterval(editor.pollTimer);
+      clearRetryTimer();
       editor.resizeObserver?.disconnect();
       editor.active = null;
       editor.textEditing = null;
     },
-    refresh: () => refreshSnapshot({ force: true }),
+    refresh: () => syncChanges(),
   };
 }

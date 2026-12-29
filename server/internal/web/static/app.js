@@ -2,6 +2,12 @@ import { initAnnotationEditor } from './annotations.js';
 
 const root = document.getElementById('app');
 let currentAnnotationEditor = null;
+
+function destroyAnnotationEditor() {
+  if (!currentAnnotationEditor) return;
+  currentAnnotationEditor.destroy();
+  currentAnnotationEditor = null;
+}
 const state = {
   me: null,
   route: null,
@@ -192,10 +198,7 @@ async function route() {
   if (!state.me?.authenticated) { renderLogin(); return; }
   const r = parseHash();
   state.route = r;
-  if (currentAnnotationEditor) {
-    currentAnnotationEditor.destroy();
-    currentAnnotationEditor = null;
-  }
+  destroyAnnotationEditor();
   if (r.name === 'viewer') {
     await renderViewer(r.bookId, r.page);
   } else {
@@ -216,9 +219,13 @@ function topbarHtml(extra = '') {
 }
 function bindTopbar() {
   document.getElementById('logout')?.addEventListener('click', async () => {
-    await api('/api/v1/auth/logout', { method: 'POST' });
-    state.me = { authenticated: false, has_passkeys: state.me.has_passkeys };
-    renderLogin();
+    try {
+      await api('/api/v1/auth/logout', { method: 'POST' });
+    } finally {
+      destroyAnnotationEditor();
+      state.me = { authenticated: false, has_passkeys: state.me.has_passkeys };
+      renderLogin();
+    }
   });
   document.getElementById('register-passkey')?.addEventListener('click', async () => {
     try { await registerPasskey(); } catch (e) { alert('パスキー登録に失敗しました: ' + e.message); }
@@ -581,10 +588,7 @@ async function renderViewer(bookId, page) {
   document.querySelectorAll('.viewer-side [data-page]').forEach((el) => {
     el.addEventListener('click', () => go(parseInt(el.getAttribute('data-page'), 10)));
   });
-  if (currentAnnotationEditor) {
-    currentAnnotationEditor.destroy();
-    currentAnnotationEditor = null;
-  }
+  destroyAnnotationEditor();
   currentAnnotationEditor = initAnnotationEditor({
     api,
     bookId,

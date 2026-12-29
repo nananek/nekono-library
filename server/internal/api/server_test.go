@@ -291,6 +291,47 @@ func (f *fakeStore) ListElements(_ context.Context, bookID string, pageIdx int) 
 	return nil, nil
 }
 
+func (f *fakeStore) ListPageAnnotationState(_ context.Context, bookID string, pageIdx int) ([]json.RawMessage, map[string]model.OpWinner, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	lww := map[string]model.OpWinner{}
+	if pages := f.annotationElements[bookID]; pages != nil {
+		if elems, ok := pages[pageIdx]; ok {
+			ids := make([]string, 0, len(elems))
+			for id := range elems {
+				ids = append(ids, id)
+			}
+			sort.Strings(ids)
+			out := []json.RawMessage{}
+			for _, id := range ids {
+				el := elems[id]
+				lww[id] = model.OpWinner{Counter: el.lww.Counter, Hash: el.lww.Hash, DeviceID: el.deviceID, Deleted: el.deleted}
+				if el.deleted {
+					continue
+				}
+				out = append(out, append(json.RawMessage(nil), el.data...))
+			}
+			return out, lww, nil
+		}
+	}
+	if m := f.elements[bookID]; m != nil {
+		return m[pageIdx], lww, nil
+	}
+	return nil, lww, nil
+}
+
+func (f *fakeStore) LatestOpCursor(_ context.Context, bookID string) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var max int64
+	for _, rec := range f.opLog {
+		if rec.bookID == bookID && rec.cursor > max {
+			max = rec.cursor
+		}
+	}
+	return max, nil
+}
+
 func (f *fakeStore) RegisterDevice(_ context.Context, id, name string) (model.Device, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

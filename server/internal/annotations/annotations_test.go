@@ -33,6 +33,28 @@ func TestValidateElementStrokeDefaultsPressure(t *testing.T) {
 	}
 }
 
+func TestValidateElementStrokeTilt(t *testing.T) {
+	id := uuid.NewString()
+	raw := json.RawMessage(`{"id":"` + id + `","type":"stroke","tool":"pen","color":[0.1,0.1,0.1,1],"width":2,"points":[[10,20,0.8,30,-15],[1,2,1,-45],[1,3]]}`)
+	kind, canonical, err := ValidateElement(raw, id)
+	if err != nil || kind != "stroke" {
+		t.Fatalf("ValidateElement kind=%q err=%v", kind, err)
+	}
+	var got struct {
+		Points [][]float64 `json:"points"`
+	}
+	if err := json.Unmarshal(canonical, &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Points) != 3 || len(got.Points[0]) != 5 || len(got.Points[1]) != 4 || len(got.Points[2]) != 3 {
+		t.Fatalf("points=%v canonical=%s", got.Points, canonical)
+	}
+	if got.Points[0][2] != 0.8 || got.Points[0][3] != 30 || got.Points[0][4] != -15 ||
+		got.Points[1][3] != -45 || got.Points[2][2] != 1 {
+		t.Fatalf("points=%v", got.Points)
+	}
+}
+
 func TestValidateElementTextAndImage(t *testing.T) {
 	textID := uuid.NewString()
 	text := json.RawMessage(`{"id":"` + textID + `","type":"text","frame":[10,20,100,30],"text":"本文","font_size":10,"color":[0,0,0,1]}`)
@@ -69,6 +91,9 @@ func TestValidateElementRejectsInvalid(t *testing.T) {
 		"empty points":     `{"id":"` + id + `","type":"stroke","tool":"pen","color":[0,0,0,1],"width":2,"points":[]}`,
 		"bad pressure":     `{"id":"` + id + `","type":"stroke","tool":"pen","color":[0,0,0,1],"width":2,"points":[[0,0,1.5]]}`,
 		"point null":       `{"id":"` + id + `","type":"stroke","tool":"pen","color":[0,0,0,1],"width":2,"points":[[null,0]]}`,
+		"point too long":   `{"id":"` + id + `","type":"stroke","tool":"pen","color":[0,0,0,1],"width":2,"points":[[0,0,1,0,0,0]]}`,
+		"bad tilt x":       `{"id":"` + id + `","type":"stroke","tool":"pen","color":[0,0,0,1],"width":2,"points":[[0,0,1,91]]}`,
+		"bad tilt y":       `{"id":"` + id + `","type":"stroke","tool":"pen","color":[0,0,0,1],"width":2,"points":[[0,0,1,0,-91]]}`,
 		"frame zero width": `{"id":"` + id + `","type":"text","frame":[0,0,0,10],"text":"x","font_size":10,"color":[0,0,0,1]}`,
 		"bad align":        `{"id":"` + id + `","type":"text","frame":[0,0,10,10],"text":"x","font_size":10,"color":[0,0,0,1],"align":"justify"}`,
 		"null text":        `{"id":"` + id + `","type":"text","frame":[0,0,10,10],"text":null,"font_size":10,"color":[0,0,0,1]}`,

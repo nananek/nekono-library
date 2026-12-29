@@ -1,6 +1,7 @@
 import { test, expect, Page, BrowserContext } from '@playwright/test';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 
 const BASE_URL = process.env.E2E_BASE_URL || 'http://localhost:8080';
 const USERNAME = process.env.E2E_USERNAME || 'owner';
@@ -253,30 +254,67 @@ test.describe('M1 browser E2E', () => {
     expect(boxAfterReload).toBeTruthy();
     const b2 = boxAfterReload!;
 
+    // An operation from another device is merged through GET /changes?since=<cursor>.
+    const urlMatch = page.url().match(/#\/doc\/([^/]+)\/(\d+)/);
+    expect(urlMatch).toBeTruthy();
+    const bookId = decodeURIComponent(urlMatch![1]);
+    const currentPage = Number(urlMatch![2]);
+    const otherDevice = `e2e-other-${Date.now()}`;
+    const devResp = await page.request.post(`${BASE_URL}/api/v1/devices`, {
+      data: { id: otherDevice, name: 'Other device' },
+    });
+    expect([200, 201]).toContain(devResp.status());
+    const remoteElemId = randomUUID();
+    const opResp = await page.request.post(`${BASE_URL}/api/v1/books/${bookId}/ops`, {
+      data: {
+        op_id: randomUUID(),
+        page_idx: currentPage,
+        elem_id: remoteElemId,
+        kind: 'upsert',
+        element: {
+          id: remoteElemId,
+          type: 'stroke',
+          tool: 'pen',
+          color: [0.2, 0.6, 0.4, 1],
+          width: 2,
+          points: [[20, 20, 1], [60, 40, 1], [90, 30, 1]],
+        },
+        lww: { counter: 1, hash: 'remote-1' },
+        device_id: otherDevice,
+      },
+    });
+    expect(opResp.status()).toBe(200);
+    const changesResponse = page.waitForResponse(
+      (resp) => resp.url().includes('/changes?since=') && resp.request().method() === 'GET' && resp.status() === 200,
+    );
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await changesResponse;
+    await expect(page.locator('#annot-count')).toHaveAttribute('data-count', '4');
+
     // Eraser deletes an element; undo restores it; redo deletes it again.
     await page.click('[data-tool="eraser"]');
     opsPromise = waitOpsResponse(page);
     await page.mouse.click(b2.x + b2.width * 0.2, b2.y + b2.height * 0.06);
     await opsPromise;
     await waitAnnotationSaved(page);
-    await expect(page.locator('#annot-count')).toHaveAttribute('data-count', '2');
+    await expect(page.locator('#annot-count')).toHaveAttribute('data-count', '3');
 
     opsPromise = waitOpsResponse(page);
     await page.click('#annot-undo');
     await opsPromise;
     await waitAnnotationSaved(page);
-    await expect(page.locator('#annot-count')).toHaveAttribute('data-count', '3');
+    await expect(page.locator('#annot-count')).toHaveAttribute('data-count', '4');
 
     opsPromise = waitOpsResponse(page);
     await page.click('#annot-redo');
     await opsPromise;
     await waitAnnotationSaved(page);
-    await expect(page.locator('#annot-count')).toHaveAttribute('data-count', '2');
+    await expect(page.locator('#annot-count')).toHaveAttribute('data-count', '3');
 
     await page.reload();
     await waitForPageImage(page, 1);
     await page.evaluate(() => window.scrollTo(0, 0));
-    await page.waitForFunction(() => document.getElementById('annot-count')?.getAttribute('data-count') === '2');
+    await page.waitForFunction(() => document.getElementById('annot-count')?.getAttribute('data-count') === '3');
     expect(await paintedPixels(page)).toBeGreaterThan(100);
 
     // 5) Export annotated-free PDF and verify the download.
@@ -289,5 +327,21 @@ test.describe('M1 browser E2E', () => {
     const bytes = await fs.readFile(downloadedPath as string);
     expect(bytes.subarray(0, 5).toString()).toBe('%PDF-');
     expect(bytes.length).toBeGreaterThan(300);
+
+    // Logout must tear down annotation polling and focus/visibility/online listeners.
+    const bookRequests: string[] = [];
+    let trackRequests = false;
+    page.on('request', (req) => {
+      if (trackRequests && req.url().includes('/api/v1/books/')) bookRequests.push(req.url());
+    });
+    await page.click('#logout');
+    await expect(page.locator('#passkey-login')).toBeVisible();
+    trackRequests = true;
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event('focus'));
+      window.dispatchEvent(new Event('online'));
+    });
+    await page.waitForTimeout(8_500);
+    expect(bookRequests).toEqual([]);
   });
 });

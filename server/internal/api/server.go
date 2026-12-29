@@ -45,6 +45,8 @@ type Store interface {
 	DeleteBook(ctx context.Context, id string) error
 	GetPage(ctx context.Context, bookID string, idx int) (model.Page, error)
 	ListElements(ctx context.Context, bookID string, pageIdx int) ([]json.RawMessage, error)
+	ListPageAnnotationState(ctx context.Context, bookID string, pageIdx int) ([]json.RawMessage, map[string]model.OpWinner, error)
+	LatestOpCursor(ctx context.Context, bookID string) (int64, error)
 	ListOutlines(ctx context.Context, bookID string) ([]model.OutlineNode, error)
 	ListFolders(ctx context.Context) ([]model.Folder, error)
 	CreateFolder(ctx context.Context, parentID *string, name string) (model.Folder, error)
@@ -549,7 +551,15 @@ func (s *Server) handleGetPage(w http.ResponseWriter, r *http.Request, _ model.S
 		writeError(w, http.StatusInternalServerError, "internal", err.Error())
 		return
 	}
-	elements, err := s.store.ListElements(r.Context(), p.BookID, p.Idx)
+	// Read the cursor before the element state so the snapshot can only be
+	// newer than the returned cursor; changes since the cursor may replay an
+	// op already present here, which is harmless via LWW.
+	cursor, err := s.store.LatestOpCursor(r.Context(), p.BookID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", err.Error())
+		return
+	}
+	elements, lww, err := s.store.ListPageAnnotationState(r.Context(), p.BookID, p.Idx)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal", err.Error())
 		return
@@ -557,12 +567,15 @@ func (s *Server) handleGetPage(w http.ResponseWriter, r *http.Request, _ model.S
 	if elements == nil {
 		elements = []json.RawMessage{}
 	}
+	if lww == nil {
+		lww = map[string]model.OpWinner{}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"book_id": p.BookID, "idx": p.Idx, "page": p.Idx,
 		"width_pt": p.WidthPt, "height_pt": p.HeightPt,
 		"text": p.Text, "text_source": p.TextSource, "text_revision": p.TextRevision,
 		"words": p.Words, "bg_ref": json.RawMessage(p.BgRef),
-		"elements": elements,
+		"elements": elements, "element_lww": lww, "annotation_cursor": cursor,
 	})
 }
 
