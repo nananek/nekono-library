@@ -63,6 +63,16 @@ library-server auth clear-passkeys      # 全パスキー・セッション・�
 library-server                          # HTTP サーバーとジョブワーカーを起動
 ```
 
+## Docker イメージ
+
+GitHub Actions で `main` への push と `v*` タグの push 時に `ghcr.io/nananek/nekono-library` へイメージを push します。Pull Request ではビルドのみ行います。
+
+```sh
+docker pull ghcr.io/nananek/nekono-library:latest
+```
+
+初回 push 後、パッケージは既定で非公開です。公開するにはリポジトリまたはアカウント/Organization の Packages ページで `nekono-library` を開き、Package settings → Danger Zone → Change visibility から `Public` に変更します。
+
 ## テスト
 
 Go のツールチェーンは 1.26 が必要です。CGO を使うため gcc のある環境で実行します。GitHub Actions（`.github/workflows/ci.yml`）では、unit テスト（gofmt / go vet / go test）、PGroonga + VersityGW を UDS で立てた統合テスト、Playwright によるブラウザ E2E、`server/Dockerfile` のビルドを実行します。
