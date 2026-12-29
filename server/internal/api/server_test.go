@@ -17,6 +17,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -153,28 +155,52 @@ type fakeStore struct {
 	Store
 	mu sync.Mutex
 
-	books      []model.Book
-	bookByID   map[string]model.Book
-	pages      map[string]map[int]model.Page
-	elements   map[string]map[int][]json.RawMessage
-	outlines   map[string][]model.OutlineNode
-	folders    []model.Folder
-	tags       []map[string]any
-	uploads    map[string]model.Upload
-	jobs       map[string]model.Job
-	lastList   map[string]string
-	lastUpdate map[string]any
-	nextJobID  int
+	books              []model.Book
+	bookByID           map[string]model.Book
+	pages              map[string]map[int]model.Page
+	elements           map[string]map[int][]json.RawMessage
+	outlines           map[string][]model.OutlineNode
+	folders            []model.Folder
+	tags               []map[string]any
+	uploads            map[string]model.Upload
+	jobs               map[string]model.Job
+	lastList           map[string]string
+	lastUpdate         map[string]any
+	nextJobID          int
+	devices            map[string]model.Device
+	annotationElements map[string]map[int]map[string]*fakeAnnotationElement
+	opLog              []fakeOpRecord
+	opByID             map[string]int
+	nextCursor         int64
+}
+
+type fakeAnnotationElement struct {
+	kind      string
+	data      json.RawMessage
+	lww       model.LWW
+	deviceID  string
+	deleted   bool
+	updatedAt time.Time
+}
+
+type fakeOpRecord struct {
+	cursor int64
+	bookID string
+	input  model.OpInput
+	ts     time.Time
 }
 
 func newFakeStore() *fakeStore {
 	return &fakeStore{
-		bookByID: map[string]model.Book{},
-		pages:    map[string]map[int]model.Page{},
-		elements: map[string]map[int][]json.RawMessage{},
-		outlines: map[string][]model.OutlineNode{},
-		uploads:  map[string]model.Upload{},
-		jobs:     map[string]model.Job{},
+		bookByID:           map[string]model.Book{},
+		pages:              map[string]map[int]model.Page{},
+		elements:           map[string]map[int][]json.RawMessage{},
+		outlines:           map[string][]model.OutlineNode{},
+		uploads:            map[string]model.Upload{},
+		jobs:               map[string]model.Job{},
+		devices:            map[string]model.Device{},
+		annotationElements: map[string]map[int]map[string]*fakeAnnotationElement{},
+		opByID:             map[string]int{},
 	}
 }
 
@@ -241,10 +267,192 @@ func (f *fakeStore) GetPage(_ context.Context, bookID string, idx int) (model.Pa
 func (f *fakeStore) ListElements(_ context.Context, bookID string, pageIdx int) ([]json.RawMessage, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if pages := f.annotationElements[bookID]; pages != nil {
+		if elems, ok := pages[pageIdx]; ok {
+			ids := make([]string, 0, len(elems))
+			for id := range elems {
+				ids = append(ids, id)
+			}
+			sort.Strings(ids)
+			out := []json.RawMessage{}
+			for _, id := range ids {
+				el := elems[id]
+				if el.deleted {
+					continue
+				}
+				out = append(out, append(json.RawMessage(nil), el.data...))
+			}
+			return out, nil
+		}
+	}
 	if m := f.elements[bookID]; m != nil {
 		return m[pageIdx], nil
 	}
 	return nil, nil
+}
+
+func (f *fakeStore) RegisterDevice(_ context.Context, id, name string) (model.Device, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	now := time.Now()
+	d, ok := f.devices[id]
+	created := !ok
+	if ok && name == "" {
+		name = d.Name
+	}
+	d = model.Device{ID: id, Name: name, LastSeen: now}
+	f.devices[id] = d
+	return d, created, nil
+}
+
+func (f *fakeStore) ListDevices(context.Context) ([]model.Device, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]model.Device, 0, len(f.devices))
+	for _, d := range f.devices {
+		out = append(out, d)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
+}
+
+func fakeJSONEqual(a, b []byte) bool {
+	var av, bv any
+	if json.Unmarshal(a, &av) != nil || json.Unmarshal(b, &bv) != nil {
+		return false
+	}
+	return reflect.DeepEqual(av, bv)
+}
+
+func fakeOpMatches(rec fakeOpRecord, bookID string, in model.OpInput) bool {
+	if rec.bookID != bookID || rec.input.PageIdx != in.PageIdx || rec.input.ElemID != in.ElemID ||
+		rec.input.Kind != in.Kind || rec.input.LWW != in.LWW || rec.input.DeviceID != in.DeviceID {
+		return false
+	}
+	want := []byte(`{}`)
+	if in.Kind == "upsert" {
+		want = in.Element
+	}
+	got := []byte(`{}`)
+	if rec.input.Kind == "upsert" {
+		got = rec.input.Element
+	}
+	return fakeJSONEqual(got, want)
+}
+
+func (f *fakeStore) AppendOps(_ context.Context, bookID string, ops []model.OpInput) ([]model.OpResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.bookByID[bookID]; !ok {
+		return nil, db.ErrNotFound
+	}
+	// Validate device and page existence before applying any op (atomic batch).
+	for _, op := range ops {
+		if _, ok := f.devices[op.DeviceID]; !ok {
+			return nil, db.ErrUnknownDevice
+		}
+		pages := f.pages[bookID]
+		if pages == nil {
+			return nil, db.ErrPageNotFound
+		}
+		if _, ok := pages[op.PageIdx]; !ok {
+			return nil, db.ErrPageNotFound
+		}
+	}
+	for _, op := range ops {
+		d := f.devices[op.DeviceID]
+		d.LastSeen = time.Now()
+		f.devices[op.DeviceID] = d
+	}
+	results := make([]model.OpResult, 0, len(ops))
+	for _, op := range ops {
+		if idx, ok := f.opByID[op.OpID]; ok {
+			rec := f.opLog[idx]
+			if !fakeOpMatches(rec, bookID, op) {
+				return nil, db.ErrOpConflict
+			}
+			results = append(results, model.OpResult{OpID: op.OpID, Cursor: rec.cursor, Status: "duplicate"})
+			continue
+		}
+		f.nextCursor++
+		now := time.Now()
+		rec := fakeOpRecord{cursor: f.nextCursor, bookID: bookID, input: op, ts: now}
+		f.opByID[op.OpID] = len(f.opLog)
+		f.opLog = append(f.opLog, rec)
+
+		if f.annotationElements[bookID] == nil {
+			f.annotationElements[bookID] = map[int]map[string]*fakeAnnotationElement{}
+		}
+		if f.annotationElements[bookID][op.PageIdx] == nil {
+			f.annotationElements[bookID][op.PageIdx] = map[string]*fakeAnnotationElement{}
+		}
+		cur := f.annotationElements[bookID][op.PageIdx][op.ElemID]
+		wins := cur == nil || model.CompareLWW(op.LWW.Counter, op.LWW.Hash, op.DeviceID,
+			cur.lww.Counter, cur.lww.Hash, cur.deviceID) > 0
+		if wins {
+			if cur == nil {
+				cur = &fakeAnnotationElement{}
+				f.annotationElements[bookID][op.PageIdx][op.ElemID] = cur
+			}
+			cur.lww = op.LWW
+			cur.deviceID = op.DeviceID
+			cur.updatedAt = now
+			if op.Kind == "upsert" {
+				cur.kind = op.ElementKind
+				cur.data = append(json.RawMessage(nil), op.Element...)
+				cur.deleted = false
+			} else {
+				if cur.kind == "" && cur.data == nil {
+					cur.kind = ""
+				}
+				cur.data = json.RawMessage(`{}`)
+				cur.deleted = true
+			}
+			results = append(results, model.OpResult{OpID: op.OpID, Cursor: f.nextCursor, Status: "applied"})
+			continue
+		}
+		results = append(results, model.OpResult{
+			OpID: op.OpID, Cursor: f.nextCursor, Status: "stale",
+			Winner: &model.OpWinner{Counter: cur.lww.Counter, Hash: cur.lww.Hash, DeviceID: cur.deviceID, Deleted: cur.deleted},
+		})
+	}
+	return results, nil
+}
+
+func (f *fakeStore) ListChanges(_ context.Context, bookID string, since int64, limit int) ([]model.ChangeOp, int64, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.bookByID[bookID]; !ok {
+		return nil, 0, false, db.ErrNotFound
+	}
+	out := []model.ChangeOp{}
+	for _, rec := range f.opLog {
+		if rec.bookID != bookID || rec.cursor <= since {
+			continue
+		}
+		if len(out) == limit+1 {
+			break
+		}
+		op := model.ChangeOp{
+			Cursor: rec.cursor, OpID: rec.input.OpID, PageIdx: rec.input.PageIdx,
+			ElemID: rec.input.ElemID, Kind: rec.input.Kind, LWW: rec.input.LWW,
+			DeviceID: rec.input.DeviceID, TS: rec.ts,
+		}
+		if rec.input.Kind == "upsert" {
+			op.Element = append(json.RawMessage(nil), rec.input.Element...)
+		}
+		out = append(out, op)
+	}
+	hasMore := false
+	if len(out) > limit {
+		hasMore = true
+		out = out[:limit]
+	}
+	next := since
+	if len(out) > 0 {
+		next = out[len(out)-1].Cursor
+	}
+	return out, next, hasMore, nil
 }
 
 func (f *fakeStore) ListOutlines(_ context.Context, bookID string) ([]model.OutlineNode, error) {

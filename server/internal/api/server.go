@@ -60,6 +60,10 @@ type Store interface {
 	CreateJob(ctx context.Context, kind string, args any) (string, error)
 	GetJob(ctx context.Context, id string) (model.Job, error)
 	ListPages(ctx context.Context, bookID string) ([]model.Page, error)
+	RegisterDevice(ctx context.Context, id, name string) (model.Device, bool, error)
+	ListDevices(ctx context.Context) ([]model.Device, error)
+	AppendOps(ctx context.Context, bookID string, ops []model.OpInput) ([]model.OpResult, error)
+	ListChanges(ctx context.Context, bookID string, since int64, limit int) ([]model.ChangeOp, int64, bool, error)
 }
 
 type Server struct {
@@ -147,6 +151,12 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("DELETE /api/v1/folders/{id}", s.authed(s.handleDeleteFolder))
 	s.mux.HandleFunc("GET /api/v1/tags", s.authed(s.handleListTags))
 	s.mux.HandleFunc("GET /api/v1/search", s.authed(s.handleSearch))
+
+	// Devices and annotation sync
+	s.mux.HandleFunc("POST /api/v1/devices", s.authed(s.handleRegisterDevice))
+	s.mux.HandleFunc("GET /api/v1/devices", s.authed(s.handleListDevices))
+	s.mux.HandleFunc("POST /api/v1/books/{id}/ops", s.authed(s.handlePostOps))
+	s.mux.HandleFunc("GET /api/v1/books/{id}/changes", s.authed(s.handleGetChanges))
 
 	// Uploads
 	s.mux.HandleFunc("POST /api/v1/uploads", s.authed(s.handleCreateUpload))
