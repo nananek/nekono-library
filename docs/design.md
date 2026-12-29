@@ -39,24 +39,24 @@ nekono-library は、PDF と GoodNotes 6 の `.goodnotes` を同じ蔵書とし�
 ## 3. 全体構成
 
 ```
- [Web UI / iPad PWA]   [Flutter (Android / Linux)]   [AI エージェント (MCP)]
-          │ HTTPS / HTTP (tailnet)
-          ▼
- ┌─ tailscale (hostname: library) ────────────────────────────┐
- │  443: TLS 終端 → unix:/run/library/app.sock                │
- │  Caddy（この netns で 80 を待受）→ https:// へリダイレクト  │
- └───────────────┬───────────────────────────────────────────┘
-                 │ UDS（run-edge ボリューム）
-                 ▼
-   app: Go 単一バイナリ（network_mode: none）
-        API / SSE / MCP / PWA 埋め込み / ジョブ実行
-        │ UDS                            │ UDS
-        ▼                                ▼
-   db: PostgreSQL + PGroonga      storage: VersityGW（POSIX + xattr）
-   /var/run/postgresql            /run/storage/s3.sock
-   （network_mode: none）          （network_mode: none）
+ [Web UI / iPad PWA]   [Flutter (Android / Linux)]   [AI agent (MCP)]
+          | HTTPS / HTTP (tailnet)
+          v
+ +-- tailscale (hostname: library) ----------------------------+
+ |  443: TLS terminate -> unix:/run/library/app.sock            |
+ |  Caddy (shares this netns): :80 -> https:// redirect         |
+ +----------------+-------------------------------------------+
+                  | UDS (run-edge volume)
+                  v
+   app: Go single binary (network_mode: none)
+        API / SSE / MCP / embedded PWA / job worker
+        | UDS                             | UDS
+        v                                 v
+   db: PostgreSQL + PGroonga       storage: VersityGW (POSIX + xattr)
+   /var/run/postgresql             /run/storage/s3.sock
+   (network_mode: none)            (network_mode: none)
 
-   ローカルボリューム: app-cache/（ページ画像などの派生キャッシュ、再生成可）
+   local volume: app-cache/ (page image cache, rebuildable)
 ```
 
 - コンテナは `app`、`db`、`storage`、`caddy`、`tailscale` の5つです。`caddy` だけが `network_mode: service:tailscale` で tailscale のネットワーク名前空間を共有し、80 番で待ち受けます。`app`、`db`、`storage` は `network_mode: none` で、共有ボリューム上の UDS だけで通信します。
