@@ -1,4 +1,4 @@
-const CACHE = 'nekono-shell-v3';
+const CACHE = 'nekono-shell-v4';
 const SHELL = ['/', '/index.html', '/app.js', '/annotations.js', '/styles.css', '/manifest.webmanifest', '/icon.svg'];
 self.addEventListener('install', (event) => {
   event.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
@@ -18,7 +18,7 @@ self.addEventListener('fetch', (event) => {
   if (url.pathname.startsWith('/assets/')) return;
   event.respondWith(
     caches.match(req).then((cached) => cached || fetch(req).then((res) => {
-      if (res.ok && (url.pathname === '/' || url.pathname.endsWith('.js') || url.pathname.endsWith('.css') || url.pathname.endsWith('.svg'))) {
+      if (res.ok && (url.pathname === '/' || url.pathname.endsWith('.js') || url.pathname.endsWith('.css') || url.pathname.endsWith('.svg') || url.pathname.endsWith('.woff2'))) {
         const copy = res.clone();
         caches.open(CACHE).then((c) => c.put(req, copy));
       }

@@ -36,6 +36,10 @@ body {
   min-height: 100vh;
 }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.sr-only {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+}
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; }
 }
@@ -283,11 +287,12 @@ a { color: var(--accent); }
 .viewer-side-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding-right: 2px; }
 .viewer-main { min-width: 0; display: flex; flex-direction: column; gap: 12px; align-items: center; }
 .viewer-pagebar {
+  position: sticky; top: calc(var(--topbar-height) + 8px); z-index: 8;
   display: flex; align-items: center; justify-content: center; gap: 4px; flex-wrap: wrap;
-  max-width: 100%; min-height: 40px; padding: 2px 6px;
+  max-width: 100%; min-height: 44px; padding: 2px 8px;
   background: var(--surface); border: 1px solid var(--line); border-radius: 999px; box-shadow: var(--shadow);
 }
-.viewer-pagebar .icon-button { width: 36px; height: 36px; border-radius: 50%; }
+.viewer-pagebar .icon-button { width: 40px; height: 40px; border-radius: 50%; }
 .pagebar-sep { width: 1px; height: 22px; background: var(--line); margin: 0 4px; }
 .page-indicator { min-width: 5em; text-align: center; font-size: 14px; font-weight: 600; white-space: nowrap; font-variant-numeric: tabular-nums; }
 #page-input { width: 64px; padding: 5px 6px; border-radius: 8px; text-align: center; }
@@ -392,8 +397,9 @@ a { color: var(--accent); }
   width: 28px; height: 26px; padding: 1px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface);
 }
 .annot-unit { font-size: 11px; color: var(--muted); }
-.annot-count { margin-left: auto; white-space: nowrap; font-size: 11px; color: var(--muted); }
-.annot-status { min-width: 0; max-width: 13em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: var(--muted); }
+.annot-meta { margin-left: auto; display: inline-flex; align-items: center; }
+.annot-sync-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); flex: 0 0 auto; }
+.annot-sync-dot.failed { background: var(--danger); }
 .page-canvas-wrap {
   position: relative;
   display: inline-block;
@@ -483,8 +489,6 @@ a { color: var(--accent); }
   .annot-toolbar { gap: 3px 4px; padding: 5px 6px; }
   .annot-toolbar .annot-tool, .annot-toolbar .annot-icon-btn, .annot-toolbar .annot-width-btn { width: 34px; height: 34px; }
   .annot-palette { gap: 5px; }
-  .annot-count { margin-left: 0; }
-  .annot-status { max-width: 100%; }
 }
 
 /* Viewer dark theme chrome (library/settings keep the light theme). */
@@ -556,7 +560,8 @@ body.viewer-mode { background: #1b1c1f; color: #e6e3de; color-scheme: dark; }
 .viewer .annot-palette-btn { border-color: rgba(255, 255, 255, 0.24); }
 .viewer .annot-palette-btn:hover { border-color: #e8d5bd; }
 .viewer .annot-palette-btn.active { outline-color: #f0ede7; }
-.viewer .annot-count, .viewer .annot-status { color: #9f9a92; }
+.viewer .annot-sync-dot { background: #d8b78f; }
+.viewer .annot-sync-dot.failed { background: #e08a7f; }
 .viewer .annot-text-options input[type="number"],
 .viewer .annot-text-options select,
 .viewer .annot-text-options input[type="color"] {

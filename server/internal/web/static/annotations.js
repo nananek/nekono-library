@@ -118,6 +118,7 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements 
   const toolbar = $('annot-toolbar');
   const countEl = $('annot-count');
   const statusEl = $('annot-status');
+  const syncDot = $('annot-sync-dot');
   const undoBtn = $('annot-undo');
   const redoBtn = $('annot-redo');
   const paletteEl = $('annot-palette');
@@ -554,6 +555,14 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements 
     if (statusEl) {
       statusEl.dataset.pending = String(editor.pendingOps.length);
       statusEl.dataset.failed = String(editor.failedOps.length);
+    }
+    if (syncDot) {
+      const pending = editor.pendingOps.length > 0;
+      const failed = editor.failedOps.length > 0;
+      syncDot.classList.toggle('hidden', !pending && !failed);
+      syncDot.classList.toggle('pending', pending && !failed);
+      syncDot.classList.toggle('failed', failed);
+      syncDot.title = failed ? '同期に失敗した変更があります' : pending ? '未同期の変更があります' : '';
     }
     if (undoBtn) undoBtn.disabled = editor.undoStack.length === 0;
     if (redoBtn) redoBtn.disabled = editor.redoStack.length === 0;

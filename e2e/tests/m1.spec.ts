@@ -333,6 +333,18 @@ test.describe('M1 browser E2E', () => {
     expect(await page.evaluate(() => localStorage.getItem('nekono-viewer-outline-collapsed'))).toBe('0');
     await expect.poll(async () => page.locator('#annot-committed').evaluate((c: HTMLCanvasElement) => c.width)).toBeGreaterThanOrEqual(canvasWidthBefore);
 
+    // The compact page navigation stays inside the viewport while scrolling.
+    await page.evaluate(() => window.scrollTo(0, 500));
+    await expect(page.locator('.viewer-pagebar')).toBeVisible();
+    const stickyPagebarBox = await page.locator('.viewer-pagebar').boundingBox();
+    const stickyTopbarBox = await page.locator('.topbar').boundingBox();
+    expect(stickyPagebarBox).toBeTruthy();
+    expect(stickyTopbarBox).toBeTruthy();
+    expect(stickyPagebarBox!.y).toBeGreaterThanOrEqual(stickyTopbarBox!.y + stickyTopbarBox!.height - 1);
+    expect(stickyPagebarBox!.y + stickyPagebarBox!.height).toBeLessThanOrEqual(page.viewportSize()!.height);
+    await expect(page.locator('#page-indicator')).toHaveText('1 / 2');
+    await page.evaluate(() => window.scrollTo(0, 0));
+
     // 4b) Annotation UI: icon toolbar, pen, marker, text, reload persistence, eraser, undo/redo.
     await page.waitForFunction(() => document.getElementById('annot-drawing')?.getAttribute('data-ready') === '1');
     await page.evaluate(() => window.scrollTo(0, 0));
@@ -356,6 +368,12 @@ test.describe('M1 browser E2E', () => {
     await expect(page.locator('#annot-redo')).toHaveAttribute('title', 'やり直し');
     await expect(page.locator('#annot-redo svg')).toHaveCount(1);
     await expect(page.locator('#annot-text-size-control')).toBeHidden();
+    await expect(page.locator('#annot-count')).toHaveCSS('position', 'absolute');
+    await expect(page.locator('#annot-status')).toHaveAttribute('role', 'status');
+    await expect(page.locator('#annot-status')).toHaveAttribute('aria-live', 'polite');
+    expect(await page.locator('#annot-count').evaluate((el) => el.getBoundingClientRect().width)).toBeLessThanOrEqual(1);
+    expect(await page.locator('#annot-status').evaluate((el) => el.getBoundingClientRect().width)).toBeLessThanOrEqual(1);
+    await expect(page.locator('#annot-sync-dot')).toBeHidden();
     await expect(page.locator('#annot-toolbar')).not.toContainText('色');
     await expect(page.locator('#annot-toolbar')).not.toContainText('太さ');
 
@@ -574,7 +592,7 @@ test.describe('M1 browser E2E', () => {
     await page.selectOption('#annot-font-family', 'sans');
     await page.fill('#text-inline-editor', 'E2E 注釈テキスト 編集');
     opsPromise = waitOpsResponse(page);
-    await page.click('#annot-status');
+    await page.click('.viewer-side-head h2');
     await opsPromise;
     await waitAnnotationSaved(page);
     await expect(inlineEditor).toBeHidden();
@@ -583,7 +601,7 @@ test.describe('M1 browser E2E', () => {
     // The edit button opens inline editing too, and the delete button removes with undo.
     await page.click('#text-edit-btn');
     await expect(inlineEditor).toBeVisible();
-    await page.click('#annot-status');
+    await page.click('.viewer-side-head h2');
     await expect(inlineEditor).toBeHidden();
     opsPromise = waitOpsResponse(page);
     await page.click('#text-delete-btn');

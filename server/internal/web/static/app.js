@@ -1227,8 +1227,11 @@ async function renderViewer(bookId, page) {
             <button type="button" class="annot-icon-btn" id="annot-undo" aria-label="取り消し" title="取り消し" disabled>${ICON.undo}</button>
             <button type="button" class="annot-icon-btn" id="annot-redo" aria-label="やり直し" title="やり直し" disabled>${ICON.redo}</button>
           </div>
-          <span class="muted annot-count" id="annot-count" data-count="0">0 件</span>
-          <span class="muted annot-status" id="annot-status" data-pending="0">準備中…</span>
+          <span class="annot-meta">
+            <span class="sr-only annot-count" id="annot-count" data-count="0">0 件</span>
+            <span class="sr-only annot-status" id="annot-status" data-pending="0" role="status" aria-live="polite">準備中…</span>
+            <span class="annot-sync-dot hidden" id="annot-sync-dot" aria-hidden="true"></span>
+          </span>
         </div>
         <div class="annot-slot-popover hidden" id="annot-slot-popover" role="dialog" aria-label="スロット調整"></div>
         <div class="viewer-pagebar" aria-label="ページ移動">
