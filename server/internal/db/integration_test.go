@@ -45,7 +45,7 @@ func TestIntegrationStoreAuthImportAndSearch(t *testing.T) {
 	// Idempotent reruns against the same test database.
 	_, err = store.Pool().Exec(ctx, `TRUNCATE books, folders, tags, book_tags, pages, page_text_revisions,
 		elements, ops, outlines, jobs, uploads, users, passkeys, auth_challenges, sessions,
-		agent_tokens, approvals, audit_log RESTART IDENTITY CASCADE`)
+		agent_tokens, approvals, audit_log, devices RESTART IDENTITY CASCADE`)
 	if err != nil {
 		t.Fatalf("truncate: %v", err)
 	}

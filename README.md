@@ -2,7 +2,7 @@
 
 PDF・GoodNotes 6（`.goodnotes`）・スキャン本 ZIP を同じ蔵書として管理する電子書籍ライブラリです。設計書は [docs/design.md](docs/design.md) にあります。
 
-現在は M1（サーバー骨格、認証、アップロードと取り込み、検索、ビューア PWA、書き出し PDF）を実装しています。
+現在は M1（サーバー骨格、認証、アップロードと取り込み、検索、ビューア PWA、書き出し PDF）に加え、M2 の第1スライスとして注釈モデルと操作ログ同期 API を実装しています。
 
 ## 構成
 
@@ -13,6 +13,7 @@ server/                    Go 単一バイナリ
   internal/db/             pgx/v5 と埋め込み SQL マイグレーション
   internal/storage/        BlobStore（ローカル / VersityGW S3 UDS）
   internal/auth/           Argon2id・セッション・WebAuthn パスキー
+  internal/annotations/    注釈要素モデルの検証と正規化
   internal/api/            /api/v1 と go:embed した PWA
   internal/jobs/           取り込み・書き出し・期限切れ掃除のワーカー
   internal/importer/       中身判定、PDF / .goodnotes / スキャン本 ZIP 解析
@@ -73,6 +74,40 @@ docker pull ghcr.io/nananek/nekono-library:latest
 
 初回 push 後、パッケージは既定で非公開です。公開するにはリポジトリまたはアカウント/Organization の Packages ページで `nekono-library` を開き、Package settings → Danger Zone → Change visibility から `Public` に変更します。
 
+## 注釈同期 API（M2 第1スライス）
+
+注釈は PDF pt の座標（原点左上、y 下向き）で表し、色は RGBA の `[0,1]` です。ストロークの点は `[x, y, pressure]` で、筆圧を省略すると `1` として正規化します。保存する要素は `stroke` / `text` / `image` の3種類で、`id` は操作の `elem_id` と一致する UUID でなければなりません。
+
+```json
+{"id":"uuid","type":"stroke","tool":"pen","color":[0.1,0.1,0.1,1.0],"width":2.0,"points":[[x,y,0.8]]}
+{"id":"uuid","type":"text","frame":[x,y,w,h],"text":"本文","font_size":10.0,"color":[0,0,0,1],"align":"left"}
+{"id":"uuid","type":"image","attachment":"<sha256 hex>","frame":[x,y,w,h]}
+```
+
+| メソッド・パス | 用途 |
+|---|---|
+| `POST /api/v1/devices` | 端末を登録・更新する。`{id?, name}` を受け取り、`id` 省略時は UUID を発行する |
+| `GET /api/v1/devices` | 登録済み端末の一覧 |
+| `POST /api/v1/books/{id}/ops` | 操作を1件または配列で追記する（認証必須、1リクエスト最大1000件・16MiB） |
+| `GET /api/v1/books/{id}/changes?since=<cursor>&limit=` | カーソルより後の操作ログを返す。`limit` は既定200・最大1000 |
+| `GET /api/v1/books/{id}/pages/{n}` | ページ情報と、`elements` テーブルの現在状態から作った注釈スナップショット |
+
+端末 ID は 1〜64 文字の `[A-Za-z0-9][A-Za-z0-9._:-]*` です。操作の `device_id` は事前に登録済みでなければ拒否します。操作は `{op_id, page_idx, elem_id, kind, element?, lww: {counter, hash}, device_id}` で、`kind` は `upsert` または `delete` です。`delete` では `element` を省略するか `null` にします。1件のリクエストに不正な操作や要素が含まれる場合は、バッチ全体を拒否して何も追記しません。
+
+`op_id` は冪等キーです。同じ内容の再送は新しい操作を追記せず `duplicate` と元の `cursor` を返し、同じ `op_id` に違う内容を送ると `409 op_conflict` になります。新規操作は必ず `ops` に追記し、要素単位の LWW を `(counter, hash, device_id)` の順で比較します。勝った場合は `elements` を更新して `status: "applied"`、負けた場合は `elements` を変えずに `status: "stale"` と現在の勝者 `winner` を返します。同一 `(counter, hash, device_id)` は勝敗なしとして `stale` です。要素の書き込みは書籍単位の行ロックとトランザクションで直列化します。
+
+```json
+{
+  "results": [
+    {"op_id":"uuid","cursor":12,"status":"applied"},
+    {"op_id":"uuid","cursor":13,"status":"stale","winner":{"counter":11,"hash":"h","device_id":"dev-b","deleted":false}},
+    {"op_id":"uuid","cursor":12,"status":"duplicate"}
+  ]
+}
+```
+
+`GET /changes` は `{"book_id","ops","next_cursor","has_more"}` を返します。各操作には `cursor`, `op_id`, `page_idx`, `elem_id`, `kind`, `lww`, `device_id`, `ts` が入り、`upsert` では正規化済みの `element` も入ります。古い操作も操作ログとして返すため、クライアントは受け取った順に LWW を適用します。現在状態だけが必要な場合はページの `elements` スナップショットを使えます。削除済みの要素はスナップショットに含まれず、古い upsert が後から来ても LWW で復活しません。
+
 ## テスト
 
 Go のツールチェーンは 1.26 が必要です。CGO を使うため gcc のある環境で実行します。GitHub Actions（`.github/workflows/ci.yml`）では、unit テスト（gofmt / go vet / go test）、PGroonga + VersityGW を UDS で立てた統合テスト、Playwright によるブラウザ E2E、`server/Dockerfile` のビルドを実行します。
@@ -114,3 +149,8 @@ bash e2e/scripts/run-e2e.sh npm --prefix e2e test
 - **アップロード**: 通常のチャンクは S3 マルチパートで `uploads/<id>` に向けて組み立て、任意オフセットの小チャンクは `uploads/<id>` オブジェクト自体に Read-Modify-Write で永続化します（`app-cache` には依存しません）。途中でモードを切り替える場合は既存マルチパートを完了してオブジェクト化します。再起動後も `complete` できます。連続追記はシーク可能な一時ファイル経由で書き戻し、重複レンジの再送は完了時に区間の和集合で検証します。
 - **スキャン本**: 宣言寸法と実画像寸法の不一致は警告（ジョブ結果の `warnings` とログ）に留めます。ZIP の実展開合計サイズも読みながら再検証します。ページ画像 API は `w` に応じて縮小描画し `app-cache` にキャッシュします。
 - **PWA**: 蔵書一覧の検索は `/api/v1/search`（PGroonga）を使い、スニペットと `viewer_url` を表示します。オフライン保存とキャッシュの本格対応は M5 の範囲です。
+
+## M2 の範囲と既知の差分
+
+- **第1スライス（実装済み）**: 注釈要素の検証、`devices` 登録、`ops` への冪等追記と要素単位 LWW、`changes` のカーソル差分、ページ注釈スナップショット。`.goodnotes` 取り込みが `elements` に保存した既存要素は `lww_device_id = ''` として互換に扱います。
+- **今後のスライス**: ペン・マーカー・テキスト・消しゴムの編集 UI、注釈あり PDF 書き出し、目次の編集 API、OCR テキスト層の修正 API はまだ実装していません。
