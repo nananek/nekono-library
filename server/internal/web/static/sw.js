@@ -1,4 +1,4 @@
-const CACHE = 'nekono-shell-v4';
+const CACHE = 'nekono-shell-v6';
 const SHELL = ['/', '/index.html', '/app.js', '/annotations.js', '/styles.css', '/manifest.webmanifest', '/icon.svg'];
 self.addEventListener('install', (event) => {
   event.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));

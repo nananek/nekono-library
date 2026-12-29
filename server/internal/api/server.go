@@ -1334,24 +1334,58 @@ func (s *Server) handlePageImage(w http.ResponseWriter, r *http.Request, _ model
 		return
 	}
 	base := filepath.Base(ref.ObjectKey)
-	switch ref.Kind {
-	case "image":
-		cacheKey := fmt.Sprintf("%s_img_w%d.jpg", base, wPx)
-		etagBase := strings.TrimSuffix(cacheKey, ".jpg")
-		etag := `"` + etagBase + `"`
-		if r.Header.Get("If-None-Match") == etag || r.URL.Query().Get("v") == etagBase {
-			w.Header().Set("ETag", etag)
-			w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
-			if r.Header.Get("If-None-Match") == etag {
-				w.WriteHeader(http.StatusNotModified)
+	pdfPage := ref.Page
+	if pdfPage < 0 {
+		pdfPage = 0
+	}
+	cacheControl := "private, max-age=31536000, immutable"
+	var cacheDir, cacheKey, etag string
+	if idx == 0 && (wPx == 120 || wPx == 400) {
+		book, err := s.store.GetBook(r.Context(), bookID)
+		if err != nil {
+			if errors.Is(err, db.ErrNotFound) {
+				writeError(w, http.StatusNotFound, "not_found", "book not found")
 				return
 			}
+			writeError(w, http.StatusInternalServerError, "internal", err.Error())
+			return
 		}
-		cacheDir := filepath.Join(s.cfg.CacheDir, "pages")
-		_ = os.MkdirAll(cacheDir, 0o755)
-		cachePath := filepath.Join(cacheDir, cacheKey)
-		data, err := os.ReadFile(cachePath)
-		if err != nil || len(data) == 0 {
+		thumbKey := strings.ToLower(strings.TrimSpace(book.SHA256))
+		if thumbKey == "" || strings.ContainsAny(thumbKey, "/\\") {
+			thumbKey = book.ID
+		}
+		cacheDir = filepath.Join(s.cfg.CacheDir, "thumbs")
+		cacheKey = fmt.Sprintf("%s_w%d.jpg", thumbKey, wPx)
+		etag = fmt.Sprintf(`"thumb_%s_w%d"`, thumbKey, wPx)
+	} else {
+		switch ref.Kind {
+		case "image":
+			cacheDir = filepath.Join(s.cfg.CacheDir, "pages")
+			cacheKey = fmt.Sprintf("%s_img_w%d.jpg", base, wPx)
+			etag = fmt.Sprintf(`"%s_img_w%d"`, base, wPx)
+		case "pdf":
+			cacheDir = filepath.Join(s.cfg.CacheDir, "pages")
+			cacheKey = fmt.Sprintf("%s_p%d_w%d.jpg", base, pdfPage, wPx)
+			etag = fmt.Sprintf(`"%s_p%d_w%d"`, base, pdfPage, wPx)
+		default:
+			writeError(w, http.StatusNotFound, "no_background", "unsupported background kind")
+			return
+		}
+	}
+	if r.Header.Get("If-None-Match") == etag || r.URL.Query().Get("v") == strings.Trim(etag, `"`) {
+		w.Header().Set("ETag", etag)
+		w.Header().Set("Cache-Control", cacheControl)
+		if r.Header.Get("If-None-Match") == etag {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+	}
+	_ = os.MkdirAll(cacheDir, 0o755)
+	cachePath := filepath.Join(cacheDir, cacheKey)
+	data, err := os.ReadFile(cachePath)
+	if err != nil || len(data) == 0 {
+		switch ref.Kind {
+		case "image":
 			src, err := s.readBlob(r.Context(), ref.ObjectKey)
 			if err != nil {
 				if errors.Is(err, storage.ErrNotFound) {
@@ -1367,68 +1401,32 @@ func (s *Server) handlePageImage(w http.ResponseWriter, r *http.Request, _ model
 				writeError(w, http.StatusInternalServerError, "render_failed", "failed to render page")
 				return
 			}
-			tmp := cachePath + ".tmp-" + uuid.NewString()
-			if err := os.WriteFile(tmp, data, 0o644); err == nil {
-				_ = os.Rename(tmp, cachePath)
-			}
-		}
-		w.Header().Set("Content-Type", "image/jpeg")
-		w.Header().Set("ETag", etag)
-		w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
-		if r.Header.Get("If-None-Match") == etag {
-			w.WriteHeader(http.StatusNotModified)
-			return
-		}
-		_, _ = w.Write(data)
-	case "pdf":
-		page := ref.Page
-		if page < 0 {
-			page = 0
-		}
-		cacheKey := fmt.Sprintf("%s_p%d_w%d.jpg", base, page, wPx)
-		etag := `"` + strings.TrimSuffix(cacheKey, ".jpg") + `"`
-		if r.Header.Get("If-None-Match") == etag || r.URL.Query().Get("v") == strings.Trim(etag, `"`) {
-			w.Header().Set("ETag", etag)
-			if r.Header.Get("If-None-Match") == etag {
-				w.WriteHeader(http.StatusNotModified)
-				return
-			}
-		}
-		cacheDir := filepath.Join(s.cfg.CacheDir, "pages")
-		_ = os.MkdirAll(cacheDir, 0o755)
-		cachePath := filepath.Join(cacheDir, cacheKey)
-		var data []byte
-		if b, err := os.ReadFile(cachePath); err == nil && len(b) > 0 {
-			data = b
-		} else {
+		case "pdf":
 			pdfBytes, err := s.readBlob(r.Context(), ref.ObjectKey)
 			if err != nil {
 				writeError(w, http.StatusNotFound, "not_found", "background PDF not found")
 				return
 			}
-			rendered, err := pdf.RenderJPEG(pdfBytes, page, wPx)
+			data, err = pdf.RenderJPEG(pdfBytes, pdfPage, wPx)
 			if err != nil {
 				log.Printf("render page %s/%d: %v", bookID, idx, err)
 				writeError(w, http.StatusInternalServerError, "render_failed", "failed to render page")
 				return
 			}
-			data = rendered
-			tmp := cachePath + ".tmp-" + uuid.NewString()
-			if err := os.WriteFile(tmp, data, 0o644); err == nil {
-				_ = os.Rename(tmp, cachePath)
-			}
 		}
-		w.Header().Set("Content-Type", "image/jpeg")
-		w.Header().Set("ETag", etag)
-		w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
-		if r.Header.Get("If-None-Match") == etag {
-			w.WriteHeader(http.StatusNotModified)
-			return
+		tmp := cachePath + ".tmp-" + uuid.NewString()
+		if err := os.WriteFile(tmp, data, 0o644); err == nil {
+			_ = os.Rename(tmp, cachePath)
 		}
-		_, _ = w.Write(data)
-	default:
-		writeError(w, http.StatusNotFound, "no_background", "unsupported background kind")
 	}
+	w.Header().Set("Content-Type", "image/jpeg")
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Cache-Control", cacheControl)
+	if r.Header.Get("If-None-Match") == etag {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	_, _ = w.Write(data)
 }
 
 func (s *Server) readBlob(ctx context.Context, key string) ([]byte, error) {

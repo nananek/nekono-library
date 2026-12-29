@@ -25,8 +25,9 @@ const TOOL_DEFAULT_COLORS = {
 };
 const DEFAULT_TOOL_WIDTHS = {
   pen: [2, 4, 8],
-  marker: [12, 24, 36],
+  marker: [3.5, 9, 14],
 };
+const LEGACY_MARKER_WIDTHS = [12, 24, 36];
 const WIDTH_SLOT_META = [
   { id: 'thin', label: '細', title: '細い線' },
   { id: 'medium', label: '中', title: '中くらいの線' },
@@ -70,6 +71,7 @@ function loadAnnotationSettings() {
     const widths = { pen: [...defaults.widths.pen], marker: [...defaults.widths.marker] };
     const colorSlots = { ...defaults.colorSlots };
     const widthSlots = { ...defaults.widthSlots };
+    let migrated = false;
     for (const tool of ['pen', 'marker']) {
       if (Array.isArray(data?.colors?.[tool])) {
         for (let i = 0; i < colors[tool].length; i++) {
@@ -77,9 +79,16 @@ function loadAnnotationSettings() {
         }
       }
       if (Array.isArray(data?.widths?.[tool])) {
-        for (let i = 0; i < 3; i++) {
-          const w = Number(data.widths[tool][i]);
-          if (Number.isFinite(w) && w > 0) widths[tool][i] = w;
+        const savedWidths = data.widths[tool];
+        const isLegacyMarker = tool === 'marker' && savedWidths.length === 3 &&
+          LEGACY_MARKER_WIDTHS.every((value, i) => Number(savedWidths[i]) === value);
+        if (isLegacyMarker) {
+          migrated = true;
+        } else {
+          for (let i = 0; i < 3; i++) {
+            const w = Number(savedWidths[i]);
+            if (Number.isFinite(w) && w > 0) widths[tool][i] = w;
+          }
         }
       }
       const ci = Number(data?.colorSlots?.[tool]);
@@ -87,6 +96,7 @@ function loadAnnotationSettings() {
       const wi = Number(data?.widthSlots?.[tool]);
       if (Number.isInteger(wi) && wi >= 0 && wi < 3) widthSlots[tool] = wi;
     }
+    if (migrated) saveAnnotationSettings({ colors, widths, colorSlots, widthSlots });
     return { colors, widths, colorSlots, widthSlots };
   } catch {
     return defaults;
@@ -109,8 +119,11 @@ function loadDefaultTextFont() {
   try { return localStorage.getItem(TEXT_FONT_KEY) === 'serif' ? 'serif' : 'sans'; } catch { return 'sans'; }
 }
 
-export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements }) {
+export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements, onDataChanged }) {
   const $ = (id) => document.getElementById(id);
+  const notifyDataChanged = () => {
+    try { onDataChanged?.(); } catch { /* ignore callback errors */ }
+  };
   const committedCanvas = $('annot-committed');
   const drawingCanvas = $('annot-drawing');
   const wrap = $('page-canvas-wrap');
@@ -1172,6 +1185,7 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements 
         if (!data?.has_more || (Number.isFinite(next) && next <= since)) break;
       }
       if (changedPage) {
+        notifyDataChanged();
         if (editor.pendingOps.length) reapplyPending();
         else redrawCommitted();
         updateUI();
@@ -1206,6 +1220,7 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements 
       editor.stateVersion += 1;
       if (before !== after) {
         editor.elements = next;
+        notifyDataChanged();
         redrawCommitted();
         updateUI();
       }
@@ -1219,6 +1234,7 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements 
   function commitUpsert(element, before, { drawOnly = false } = {}) {
     const stored = elementForStorage(clone(element));
     editor.elements.set(stored.id, stored);
+    notifyDataChanged();
     pushHistory({ elemId: stored.id, before: before ? clone(before) : null, after: clone(stored) });
     if (drawOnly && committedCanvas.width && committedCanvas.height) {
       applyPageTransform(committedCtx);
@@ -1235,6 +1251,7 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements 
     if (!prior) return;
     if (editor.selectedTextId === elemId) editor.selectedTextId = null;
     editor.elements.delete(elemId);
+    notifyDataChanged();
     pushHistory({ elemId, before: clone(prior), after: null });
     redrawCommitted();
     updateUI();
@@ -1245,6 +1262,7 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements 
     if (target) {
       const stored = elementForStorage(clone(target));
       editor.elements.set(elemId, stored);
+      notifyDataChanged();
       if (drawOnly && committedCanvas.width && committedCanvas.height) {
         applyPageTransform(committedCtx);
         drawElement(committedCtx, stored);
@@ -1254,6 +1272,7 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements 
       enqueueOp('upsert', elemId, stored);
     } else {
       editor.elements.delete(elemId);
+      notifyDataChanged();
       redrawCommitted();
       enqueueOp('delete', elemId);
     }
@@ -1602,12 +1621,16 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements 
       ev.preventDefault();
       try { drawingCanvas.setPointerCapture(ev.pointerId); } catch { /* ignore */ }
       wrap.classList.add('panning');
+      const scroller = wrap.closest('.page-stage');
       editor.active = {
         mode: 'pan',
         pointerId: ev.pointerId,
         pointerType: ev.pointerType,
         startX: ev.clientX,
         startY: ev.clientY,
+        scroller,
+        scrollLeft: scroller ? scroller.scrollLeft : 0,
+        scrollTop: scroller ? scroller.scrollTop : 0,
         scrollX: window.scrollX,
         scrollY: window.scrollY,
       };
@@ -1695,7 +1718,12 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements 
       ev.preventDefault();
       const dx = ev.clientX - active.startX;
       const dy = ev.clientY - active.startY;
-      window.scrollTo(active.scrollX - dx, active.scrollY - dy);
+      if (active.scroller) {
+        active.scroller.scrollLeft = active.scrollLeft - dx;
+        active.scroller.scrollTop = active.scrollTop - dy;
+      } else {
+        window.scrollTo(active.scrollX - dx, active.scrollY - dy);
+      }
       return;
     }
 
@@ -2076,5 +2104,8 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements 
       editor.textEditing = null;
     },
     refresh: () => syncChanges(),
+    cancelActive() {
+      if (editor.active) abortActivePointer();
+    },
   };
 }

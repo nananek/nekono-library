@@ -729,6 +729,17 @@ func TestStaticServesPWA(t *testing.T) {
 			t.Errorf("PWA app.js lacks search integration %q", want)
 		}
 	}
+	rr = e.request(t, "GET", "/sw.js", nil, "")
+	if rr.Code != 200 {
+		t.Fatalf("sw.js status=%d", rr.Code)
+	}
+	sw := rr.Body.String()
+	if !strings.Contains(sw, "nekono-shell-v6") {
+		t.Errorf("sw.js should bump shell cache to v6")
+	}
+	if strings.Contains(sw, "/pages/") || strings.Contains(sw, "PAGE_IMAGE") {
+		t.Errorf("sw.js must not cache authenticated page images")
+	}
 }
 
 func TestAuthFlow(t *testing.T) {
@@ -934,6 +945,65 @@ func TestLibraryEndpoints(t *testing.T) {
 	rr = e.request(t, "DELETE", "/api/v1/books/"+bookID, nil, cookie)
 	if rr.Code != 204 {
 		t.Fatalf("delete book status=%d", rr.Code)
+	}
+}
+
+func TestThumbnailCache(t *testing.T) {
+	e := newTestEnv(t)
+	cookie := e.login(t)
+	bookID := uuid.NewString()
+	sha := strings.Repeat("ab", 32)
+	e.store.bookByID[bookID] = model.Book{ID: bookID, Title: "Thumb", SourceKind: "images", SHA256: sha, PageCount: 1}
+	e.store.books = []model.Book{e.store.bookByID[bookID]}
+	e.store.pages[bookID] = map[int]model.Page{
+		0: {BookID: bookID, Idx: 0, WidthPt: 300, HeightPt: 200, BgRef: json.RawMessage(`{"kind":"image","object_key":"assets/thumb"}`)},
+	}
+	imgData := testJPEG(t, 300, 200)
+	if err := e.blobs.Put(context.Background(), "assets/thumb", bytes.NewReader(imgData), int64(len(imgData)), "image/jpeg"); err != nil {
+		t.Fatal(err)
+	}
+	rr := e.request(t, "GET", "/api/v1/books/"+bookID+"/pages/0/image?w=400", nil, cookie)
+	if rr.Code != 200 {
+		t.Fatalf("thumb 400 status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	if cc := rr.Header().Get("Cache-Control"); !strings.Contains(cc, "immutable") {
+		t.Fatalf("cache-control=%q", cc)
+	}
+	etag := rr.Header().Get("ETag")
+	if etag == "" {
+		t.Fatal("missing etag")
+	}
+	thumbPath := filepath.Join(e.srv.cfg.CacheDir, "thumbs", sha+"_w400.jpg")
+	if _, err := os.Stat(thumbPath); err != nil {
+		t.Fatalf("thumb cache not written: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(e.srv.cfg.CacheDir, "pages", "thumb_img_w400.jpg")); !os.IsNotExist(err) {
+		t.Fatalf("thumbnail should not use pages cache: %v", err)
+	}
+	firstBody := append([]byte(nil), rr.Body.Bytes()...)
+	// A later request must be served from the thumbnail cache without re-reading the blob.
+	changed := testJPEG(t, 50, 50)
+	if err := e.blobs.Put(context.Background(), "assets/thumb", bytes.NewReader(changed), int64(len(changed)), "image/jpeg"); err != nil {
+		t.Fatal(err)
+	}
+	rr = e.request(t, "GET", "/api/v1/books/"+bookID+"/pages/0/image?w=400", nil, cookie)
+	if rr.Code != 200 || !bytes.Equal(rr.Body.Bytes(), firstBody) {
+		t.Fatalf("thumb cache reuse failed: status=%d len=%d want=%d", rr.Code, rr.Body.Len(), len(firstBody))
+	}
+	req := httptest.NewRequest("GET", "/api/v1/books/"+bookID+"/pages/0/image?w=400", nil)
+	req.Header.Set("Cookie", cookie)
+	req.Header.Set("If-None-Match", etag)
+	rr2 := httptest.NewRecorder()
+	e.srv.ServeHTTP(rr2, req)
+	if rr2.Code != http.StatusNotModified {
+		t.Fatalf("expected 304, got %d", rr2.Code)
+	}
+	rr = e.request(t, "GET", "/api/v1/books/"+bookID+"/pages/0/image?w=120", nil, cookie)
+	if rr.Code != 200 {
+		t.Fatalf("thumb 120 status=%d", rr.Code)
+	}
+	if _, err := os.Stat(filepath.Join(e.srv.cfg.CacheDir, "thumbs", sha+"_w120.jpg")); err != nil {
+		t.Fatalf("thumb 120 cache not written: %v", err)
 	}
 }
 
