@@ -18,14 +18,29 @@ async function uploadBook(
   const chooser = await chooserPromise;
   await chooser.setFiles(filePath);
   await expect(page.locator('.modal')).toBeVisible();
+  await expect(page.locator('#up-cancel')).toBeVisible();
+  await expect(page.locator('#up-open')).toBeHidden();
+  await expect(page.locator('#up-complete')).toBeHidden();
   await page.fill('#up-title', meta.title);
   if (meta.author) await page.fill('#up-author', meta.author);
   await page.fill('#up-folder', meta.folder);
   await page.fill('#up-tags', meta.tags);
   await page.click('#up-start');
   await expect(page.locator('#up-status')).toContainText('取り込み完了', { timeout: 90_000 });
-  await page.click('#up-cancel');
+  const complete = page.locator('#up-complete');
+  await expect(complete).toBeVisible();
+  await expect(complete).toHaveText('✅ アップロード完了！');
+  await expect(complete).toHaveAttribute('role', 'status');
+  await expect(page.locator('#up-cancel')).toBeHidden();
+  const openBtn = page.locator('#up-open');
+  await expect(openBtn).toBeVisible();
+  await expect(openBtn).toHaveText('開く');
+  await expect(openBtn).toHaveClass(/primary/);
+  await openBtn.click();
   await expect(page.locator('.modal-backdrop')).toHaveCount(0);
+  await page.waitForURL(/#\/doc\/.+\/0$/);
+  await page.locator('.topbar .brand').click();
+  await expect(page.locator('#upload-button')).toBeVisible();
   await expect(page.locator('.book-card .title').filter({ hasText: meta.title })).toBeVisible();
 }
 

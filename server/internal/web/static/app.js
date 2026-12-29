@@ -890,17 +890,22 @@ function openUploadModal(file) {
       <label for="up-tags">タグ（カンマ区切り）</label>
       <input id="up-tags" type="text">
       <div class="progress"><div id="up-progress"></div></div>
-      <div class="muted" id="up-status">準備中…</div>
+      <div class="muted" id="up-status" role="status" aria-live="polite">準備中…</div>
       <div class="error" id="up-error"></div>
-      <div class="actions">
-        <button id="up-cancel" type="button">キャンセル</button>
-        <button id="up-pause" type="button" class="hidden">一時停止</button>
-        <button id="up-start" class="primary" type="button">アップロード開始</button>
+      <div class="modal-footer">
+        <div class="upload-complete hidden" id="up-complete" role="status" aria-live="polite">✅ アップロード完了！</div>
+        <div class="actions">
+          <button id="up-cancel" type="button">キャンセル</button>
+          <button id="up-pause" type="button" class="hidden">一時停止</button>
+          <button id="up-start" class="primary" type="button">アップロード開始</button>
+          <button id="up-open" class="primary hidden" type="button">開く</button>
+        </div>
       </div>
     </div>`;
   document.body.appendChild(backdrop);
   const $ = (id) => document.getElementById(id);
   let aborted = false, paused = false, uploadId = null, offset = 0, closed = false;
+  let completedBookId = null;
   let resumeWaiters = [];
   const waitIfPaused = () => new Promise((resolve) => {
     const check = () => { if (!paused || aborted) resolve(); else resumeWaiters.push(resolve); };
@@ -910,14 +915,14 @@ function openUploadModal(file) {
     const pct = total ? Math.min(100, Math.round(done / total * 100)) : 0;
     $('up-progress').style.width = pct + '%';
   };
-  const closeModal = async () => {
+  const closeModal = async ({ deleteUpload = true } = {}) => {
     if (closed) return;
     closed = true;
     aborted = true;
     paused = false;
     resumeWaiters.forEach((r) => r());
     document.removeEventListener('keydown', onKey, true);
-    if (uploadId) {
+    if (deleteUpload && uploadId && !completedBookId) {
       try { await api(`/api/v1/uploads/${encodeURIComponent(uploadId)}`, { method: 'DELETE' }); } catch {}
     }
     backdrop.remove();
@@ -930,7 +935,12 @@ function openUploadModal(file) {
   };
   document.addEventListener('keydown', onKey, true);
   backdrop.addEventListener('click', (ev) => { if (ev.target === backdrop) closeModal(); });
-  $('up-cancel').addEventListener('click', closeModal);
+  $('up-cancel').addEventListener('click', () => closeModal());
+  $('up-open').addEventListener('click', async () => {
+    const bookId = completedBookId;
+    await closeModal({ deleteUpload: false });
+    if (bookId) location.hash = `#/doc/${encodeURIComponent(bookId)}/0`;
+  });
   $('up-pause').addEventListener('click', () => {
     paused = !paused;
     $('up-pause').textContent = paused ? '再開' : '一時停止';
@@ -990,9 +1000,15 @@ function openUploadModal(file) {
         $('up-status').textContent = `取り込み中… ${job.progress || 0}%`;
       }
       const bookId = job.result?.book_id;
+      completedBookId = bookId || null;
       $('up-progress').style.width = '100%';
-      $('up-status').innerHTML = `取り込み完了: <a href="#/doc/${encodeURIComponent(bookId || '')}/0">開く</a>${job.result?.duplicate ? '（既存の蔵書と重複）' : ''}`;
+      $('up-status').textContent = `取り込み完了${job.result?.duplicate ? '（既存の蔵書と重複）' : ''}`;
       $('up-start').classList.add('hidden');
+      $('up-pause').classList.add('hidden');
+      $('up-cancel').classList.add('hidden');
+      $('up-open').classList.remove('hidden');
+      $('up-complete').classList.remove('hidden');
+      $('up-open').focus();
       if (location.hash.startsWith('#/doc/')) route(); else renderLibrary();
     } catch (e) {
       $('up-error').textContent = e.message || String(e);

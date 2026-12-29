@@ -148,6 +148,9 @@ a { color: var(--accent); }
 .modal h2 { margin-top: 0; font-size: 18px; }
 .edit-modal { max-width: 560px; }
 .modal .actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 18px; }
+.modal-footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 18px; flex-wrap: wrap; }
+.modal-footer .actions { margin-top: 0; }
+.upload-complete { font-weight: 600; color: var(--accent); }
 .confirm-message { margin: 8px 0 0; overflow-wrap: anywhere; }
 .context-menu {
   position: fixed; z-index: 200; min-width: 180px; padding: 4px;
