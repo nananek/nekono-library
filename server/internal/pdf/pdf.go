@@ -125,29 +125,39 @@ func decodePDFString(s string) string {
 	if len(b) >= 2 {
 		switch {
 		case b[0] == 0xFE && b[1] == 0xFF:
-			return decodeUTF16(b[2:], binary.BigEndian)
+			return decodeUTF16BEWithBOM(s)
 		case b[0] == 0xFF && b[1] == 0xFE:
-			return decodeUTF16(b[2:], binary.LittleEndian)
+			return decodeUTF16LEWithBOM(s)
 		}
 	}
-	if utf8.ValidString(s) && !hasDisallowedControl(s) {
+	if utf8.ValidString(s) && !hasDisallowedControl(s) && hasNonASCII(s) {
 		return s
 	}
-	candidates := []string{strings.ToValidUTF8(s, "\uFFFD")}
-	if len(b) > 0 && len(b)%2 == 0 {
-		candidates = append(candidates,
-			decodeUTF16(b, binary.BigEndian),
-			decodeUTF16(b, binary.LittleEndian),
-		)
-	}
-	best := candidates[0]
+	best := strings.ToValidUTF8(s, "\uFFFD")
 	bestScore := textScore(best)
-	for _, candidate := range candidates[1:] {
-		if score := textScore(candidate); score > bestScore {
-			best, bestScore = candidate, score
+	if len(b) > 0 && len(b)%2 == 0 {
+		be := decodeUTF16(b, binary.BigEndian)
+		if score := textScore(be); score >= bestScore {
+			best = be
 		}
 	}
 	return best
+}
+
+func decodeUTF16BEWithBOM(s string) string {
+	b := []byte(s)
+	if len(b) >= 2 && b[0] == 0xFE && b[1] == 0xFF {
+		b = b[2:]
+	}
+	return decodeUTF16(b, binary.BigEndian)
+}
+
+func decodeUTF16LEWithBOM(s string) string {
+	b := []byte(s)
+	if len(b) >= 2 && b[0] == 0xFF && b[1] == 0xFE {
+		b = b[2:]
+	}
+	return decodeUTF16(b, binary.LittleEndian)
 }
 
 func decodeUTF16(b []byte, order binary.ByteOrder) string {
@@ -156,6 +166,15 @@ func decodeUTF16(b []byte, order binary.ByteOrder) string {
 		u[i] = order.Uint16(b[2*i:])
 	}
 	return string(utf16.Decode(u))
+}
+
+func hasNonASCII(s string) bool {
+	for _, r := range s {
+		if r >= utf8.RuneSelf {
+			return true
+		}
+	}
+	return false
 }
 
 func hasDisallowedControl(s string) bool {
@@ -174,9 +193,12 @@ func isDisallowedControl(r rune) bool {
 	return (r >= 0x00 && r <= 0x1F) || (r >= 0x7F && r <= 0x9F)
 }
 
-func isJapaneseTextRune(r rune) bool {
-	return (r >= 0x3000 && r <= 0x30FF) ||
-		(r >= 0x4E00 && r <= 0x9FFF) ||
+func isKanaOrCJKPunctuation(r rune) bool {
+	return r >= 0x3000 && r <= 0x30FF
+}
+
+func isHanTextRune(r rune) bool {
+	return (r >= 0x4E00 && r <= 0x9FFF) ||
 		(r >= 0xF900 && r <= 0xFAFF) ||
 		(r >= 0xFF00 && r <= 0xFFEF)
 }
@@ -192,10 +214,12 @@ func textScore(s string) int {
 			score -= 2
 		case !unicode.IsPrint(r):
 			score -= 1000
-		case isJapaneseTextRune(r):
+		case isKanaOrCJKPunctuation(r):
+			score += 7
+		case isHanTextRune(r):
 			score += 5
-		case r >= 0x20 && r <= 0x7E:
-			score += 2
+		case unicode.IsLetter(r) || unicode.IsNumber(r) || unicode.IsPunct(r) || unicode.IsSymbol(r):
+			score += 3
 		}
 	}
 	return score

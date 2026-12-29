@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	ledpdf "github.com/ledongthuc/pdf"
@@ -110,6 +111,16 @@ func buildTwoPagePDF() []byte {
 	return b.Bytes()
 }
 
+func rawUTF16BE(s string) string {
+	u := utf16.Encode([]rune(s))
+	b := make([]byte, len(u)*2)
+	for i, v := range u {
+		b[2*i] = byte(v >> 8)
+		b[2*i+1] = byte(v)
+	}
+	return string(b)
+}
+
 func TestDecodePDFString(t *testing.T) {
 	rawJP := string([]byte{0x53, 0xF8, 0x6C, 0xD5, 0x8A, 0x66, 0x9A, 0x13})
 	utf16BEJP := string([]byte{0xFE, 0xFF, 0x53, 0xF8, 0x6C, 0xD5, 0x8A, 0x66, 0x9A, 0x13})
@@ -124,9 +135,12 @@ func TestDecodePDFString(t *testing.T) {
 		{"raw utf-16be full stop", string([]byte{0x30, 0x02}), "。"},
 		{"raw utf-16be one", string([]byte{0x4E, 0x00}), "一"},
 		{"raw utf-16be ascii with nul", string([]byte{0x00, 'A', 0x00, 'B'}), "AB"},
-		{"raw utf-16le full stop no bom", string([]byte{0x02, 0x30}), "。"},
+		{"raw utf-16be sentence", rawUTF16BE("とができなかったこと"), "とができなかったこと"},
+		{"raw utf-16be url", rawUTF16BE("https://example.com"), "https://example.com"},
+		{"raw utf-16be symbols", rawUTF16BE("=百選No.37①★☆ⅱ"), "=百選No.37①★☆ⅱ"},
 		{"ascii", "Hello World", "Hello World"},
 		{"ascii even length", "AB", "AB"},
+		{"ascii even length cjk-range bytes", "NZ", "NZ"},
 		{"ascii with control", "A\x02BC", "A\x02BC"},
 		{"utf-8 japanese", "司法試験", "司法試験"},
 		{"utf-16be bom", utf16BEJP, "司法試験"},
@@ -252,6 +266,61 @@ func TestParseRashomonFixture(t *testing.T) {
 		if !strings.Contains(normalized, want) {
 			t.Fatalf("extracted text missing %q: %q", want, normalized)
 		}
+	}
+}
+
+func buildUniJISUTF16PDF(lines []string) []byte {
+	var b bytes.Buffer
+	var offsets []int
+	b.WriteString("%PDF-1.4\n")
+	add := func(s string) {
+		offsets = append(offsets, b.Len())
+		b.WriteString(s)
+	}
+	add("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+	add("2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n")
+	add("3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 842] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n")
+	var stream strings.Builder
+	y := 790
+	for _, line := range lines {
+		fmt.Fprintf(&stream, "BT /F1 12 Tf 50 %d Td <%X> Tj ET\n", y, rawUTF16BE(line))
+		y -= 22
+	}
+	s := stream.String()
+	add(fmt.Sprintf("4 0 obj\n<< /Length %d >>\nstream\n%sendstream\nendobj\n", len(s), s))
+	add("5 0 obj\n<< /Type /Font /Subtype /Type0 /BaseFont /HeiseiMin-W3 /Encoding /UniJIS-UTF16-H /DescendantFonts [6 0 R] >>\nendobj\n")
+	add("6 0 obj\n<< /Type /Font /Subtype /CIDFontType0 /BaseFont /HeiseiMin-W3 /CIDSystemInfo << /Registry (Adobe) /Ordering (Japan1) /Supplement 6 >> /FontDescriptor 7 0 R /DW 1000 >>\nendobj\n")
+	add("7 0 obj\n<< /Type /FontDescriptor /FontName /HeiseiMin-W3 /Flags 6 /FontBBox [-123 -257 1001 910] /ItalicAngle 0 /Ascent 880 /Descent -120 /CapHeight 718 /StemV 93 >>\nendobj\n")
+	xref := b.Len()
+	fmt.Fprintf(&b, "xref\n0 8\n0000000000 65535 f \n")
+	for _, o := range offsets {
+		fmt.Fprintf(&b, "%010d 00000 n \n", o)
+	}
+	fmt.Fprintf(&b, "trailer\n<< /Size 8 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", xref)
+	return b.Bytes()
+}
+
+func TestParseUniJISUTF16Encoding(t *testing.T) {
+	lines := []string{
+		"とができなかったこと",
+		"https://example.com",
+		"=百選No.37①★☆ⅱ",
+	}
+	doc, err := Parse(buildUniJISUTF16PDF(lines))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if len(doc.Pages) != 1 {
+		t.Fatalf("pages=%d", len(doc.Pages))
+	}
+	text := strings.ReplaceAll(doc.Pages[0].Text, "\n", "")
+	for _, want := range lines {
+		if !strings.Contains(text, want) {
+			t.Fatalf("text missing %q: %q", want, text)
+		}
+	}
+	if strings.ContainsRune(text, utf8.RuneError) {
+		t.Fatalf("text contains U+FFFD: %q", text)
 	}
 }
 

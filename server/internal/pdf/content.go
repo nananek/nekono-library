@@ -27,18 +27,46 @@ func (x pdfMatrix) mul(y pdfMatrix) pdfMatrix {
 	return z
 }
 
+type pdfStringEncoding uint8
+
+const (
+	pdfStringAuto pdfStringEncoding = iota
+	pdfStringUTF16BE
+	pdfStringUTF16LE
+)
+
+// Predefined CJK CMaps such as UniJIS-UTF16-H store text as big-endian
+// UTF-16; ledongthuc/pdf returns those strings raw instead of decoding them.
+func detectPDFStringEncoding(f ledpdf.Font) pdfStringEncoding {
+	enc := f.V.Key("Encoding")
+	name := enc.Name()
+	if name == "" && enc.Kind() == ledpdf.Dict {
+		name = enc.Key("BaseEncoding").Name()
+	}
+	normalized := strings.ToUpper(strings.NewReplacer("-", "", "_", "").Replace(name))
+	switch {
+	case strings.Contains(normalized, "UTF16LE") || strings.Contains(normalized, "UCS2LE"):
+		return pdfStringUTF16LE
+	case strings.Contains(normalized, "UTF16") || strings.Contains(normalized, "UCS2"):
+		return pdfStringUTF16BE
+	default:
+		return pdfStringAuto
+	}
+}
+
 type textGState struct {
-	Tc    float64
-	Tw    float64
-	Th    float64
-	Tl    float64
-	Tf    ledpdf.Font
-	Tfs   float64
-	Tmode int
-	Trise float64
-	Tm    pdfMatrix
-	Tlm   pdfMatrix
-	CTM   pdfMatrix
+	Tc     float64
+	Tw     float64
+	Th     float64
+	Tl     float64
+	Tf     ledpdf.Font
+	Tfs    float64
+	Tmode  int
+	Trise  float64
+	Tm     pdfMatrix
+	Tlm    pdfMatrix
+	CTM    pdfMatrix
+	strEnc pdfStringEncoding
 }
 
 func popArgs(stk *ledpdf.Stack) []ledpdf.Value {
@@ -61,12 +89,23 @@ func extractText(p ledpdf.Page) []ledpdf.Text {
 	var gstack []textGState
 	var text []ledpdf.Text
 
-	showText := func(s string) {
+	showText := func(s string, encoded bool) {
 		decoded := s
-		if enc != nil {
-			decoded = enc.Decode(s)
+		if encoded {
+			switch g.strEnc {
+			case pdfStringUTF16BE:
+				decoded = decodeUTF16BEWithBOM(s)
+			case pdfStringUTF16LE:
+				decoded = decodeUTF16LEWithBOM(s)
+			default:
+				if enc != nil {
+					decoded = enc.Decode(s)
+				}
+				decoded = decodePDFString(decoded)
+			}
+		} else {
+			decoded = decodePDFString(decoded)
 		}
-		decoded = decodePDFString(decoded)
 		n := 0
 		for _, ch := range decoded {
 			var w0 float64
@@ -196,6 +235,7 @@ func extractText(p ledpdf.Page) []ledpdf.Text {
 			f := args[0].Name()
 			g.Tf = p.Font(f)
 			enc = g.Tf.Encoder()
+			g.strEnc = detectPDFStringEncoding(g.Tf)
 			g.Tfs = args[1].Float64()
 
 		case "\"":
@@ -218,20 +258,20 @@ func extractText(p ledpdf.Page) []ledpdf.Text {
 			if len(args) != 1 {
 				panic("bad Tj")
 			}
-			showText(args[0].RawString())
+			showText(args[0].RawString(), true)
 
 		case "TJ":
 			v := args[0]
 			for i := 0; i < v.Len(); i++ {
 				x := v.Index(i)
 				if x.Kind() == ledpdf.String {
-					showText(x.RawString())
+					showText(x.RawString(), true)
 				} else {
 					tx := -x.Float64() / 1000 * g.Tfs * g.Th
 					g.Tm = pdfMatrix{{1, 0, 0}, {0, 1, 0}, {tx, 0, 1}}.mul(g.Tm)
 				}
 			}
-			showText("\n")
+			showText("\n", false)
 		}
 	})
 	return text
