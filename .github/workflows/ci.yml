@@ -125,6 +125,51 @@ jobs:
         working-directory: .
         run: docker rm -f library-pg library-sgw || true
 
+  e2e:
+    name: Browser E2E (Playwright)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: server/go.mod
+          cache: true
+          cache-dependency-path: server/go.sum
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: e2e/package-lock.json
+      - name: Install Playwright dependencies and Chromium
+        working-directory: e2e
+        run: |
+          npm ci --no-audit --no-fund
+          npx playwright install --with-deps chromium
+      - name: Build library-server
+        working-directory: server
+        env:
+          CGO_ENABLED: "1"
+        run: go build -o "$RUNNER_TEMP/library-server" ./cmd/library-server
+      - name: Run browser E2E
+        env:
+          LIBRARY_SERVER_BIN: ${{ runner.temp }}/library-server
+          E2E_PORT: "8080"
+        run: bash e2e/scripts/run-e2e.sh npm --prefix e2e test
+      - name: Upload Playwright artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-artifacts
+          path: |
+            e2e/test-results
+            e2e/playwright-report
+            e2e/service-logs
+          if-no-files-found: ignore
+      - name: Cleanup E2E services
+        if: always()
+        run: docker ps -aq --filter name=nekono-e2e- | xargs -r docker rm -f
+
   docker:
     name: Docker image build
     runs-on: ubuntu-latest

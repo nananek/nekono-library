@@ -65,7 +65,7 @@ library-server                          # HTTP サーバーとジョブワーカ
 
 ## テスト
 
-Go のツールチェーンは 1.26 が必要です。CGO を使うため gcc のある環境で実行します。GitHub Actions（`.github/workflows/ci.yml`）では、unit テスト（gofmt / go vet / go test）、PGroonga + VersityGW を UDS で立てた統合テスト、`server/Dockerfile` のビルドを実行します。
+Go のツールチェーンは 1.26 が必要です。CGO を使うため gcc のある環境で実行します。GitHub Actions（`.github/workflows/ci.yml`）では、unit テスト（gofmt / go vet / go test）、PGroonga + VersityGW を UDS で立てた統合テスト、Playwright によるブラウザ E2E、`server/Dockerfile` のビルドを実行します。
 
 ```sh
 cd server
@@ -83,6 +83,18 @@ LIBRARY_TEST_DATABASE_DSN='host=/path/to/socket user=library dbname=library sslm
 LIBRARY_TEST_S3_SOCKET=/path/to/s3.sock LIBRARY_TEST_S3_ACCESS_KEY=... LIBRARY_TEST_S3_SECRET_KEY=... \
   go test ./internal/storage ./internal/api
 ```
+
+ブラウザ E2E は `e2e/` にあり、Node.js 22 と Playwright（Chromium）を使います。アプリ本体・PostgreSQL/PGroonga・VersityGW を実際に起動し、WebAuthn は CDP の virtual authenticator で検証します。
+
+```sh
+cd e2e
+npm ci
+npx playwright install --with-deps chromium
+cd ..
+bash e2e/scripts/run-e2e.sh npm --prefix e2e test
+```
+
+`e2e/fixtures/` の小さな PDF とスキャン本 ZIP は `python3 e2e/fixtures/generate_fixtures.py` で再生成できます。
 
 ## M1 の範囲と既知の差分
 

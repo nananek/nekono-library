@@ -1,0 +1,12 @@
+{
+  "name": "nekono-library-e2e",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Browser E2E tests for nekono-library (Playwright + Chromium)",
+  "scripts": {
+    "test": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.1"
+  }
+}
