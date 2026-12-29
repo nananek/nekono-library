@@ -729,6 +729,17 @@ func TestStaticServesPWA(t *testing.T) {
 			t.Errorf("PWA app.js lacks search integration %q", want)
 		}
 	}
+	rr = e.request(t, "GET", "/sw.js", nil, "")
+	if rr.Code != 200 {
+		t.Fatalf("sw.js status=%d", rr.Code)
+	}
+	sw := rr.Body.String()
+	if !strings.Contains(sw, "nekono-shell-v6") {
+		t.Errorf("sw.js should bump shell cache to v6")
+	}
+	if strings.Contains(sw, "/pages/") || strings.Contains(sw, "PAGE_IMAGE") {
+		t.Errorf("sw.js must not cache authenticated page images")
+	}
 }
 
 func TestAuthFlow(t *testing.T) {

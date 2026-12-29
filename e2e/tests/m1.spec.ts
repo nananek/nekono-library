@@ -970,9 +970,30 @@ test.describe('M1 browser E2E', () => {
     await page.waitForURL(/#\/$/);
     await expect(page.locator('#book-grid')).toBeVisible();
     const pdfCardOpen = page.locator('.book-card').filter({ hasText: 'E2E PDF 本' });
+    // Regression: high-res resolving before low-res must win and not be overwritten later.
+    let releaseSlowLow!: () => void;
+    const slowLowGate = new Promise<void>((resolve) => { releaseSlowLow = resolve; });
+    let slowLowRequests = 0;
+    const slowLowPattern = /\/api\/v1\/books\/[^/]+\/pages\/1\/image\?w=450$/;
+    const holdSlowLow = async (route: Route) => {
+      slowLowRequests++;
+      await slowLowGate;
+      await route.continue();
+    };
+    await page.route(slowLowPattern, holdSlowLow);
     await pdfCardOpen.locator('.book-card-link').click();
     await expect(page.locator('#topbar-title')).toHaveText('E2E PDF 本');
     await waitForPageImage(page, 1);
+    await page.click('#next-btn');
+    await waitForPageImage(page, 2);
+    await expect.poll(() => slowLowRequests).toBeGreaterThan(0);
+    await expect(page.locator('#page-image')).toHaveAttribute('data-quality', 'high');
+    await expect(page.locator('#page-image')).toHaveAttribute('src', /\/pages\/1\/image\?w=1600$/);
+    releaseSlowLow();
+    await page.waitForTimeout(350);
+    await expect(page.locator('#page-image')).toHaveAttribute('data-quality', 'high');
+    await expect(page.locator('#page-image')).toHaveAttribute('src', /\/pages\/1\/image\?w=1600$/);
+    await page.unroute(slowLowPattern, holdSlowLow);
     await page.click('#open-books-btn');
     await expect(page.locator('#open-books-menu')).toBeVisible();
     await expect(page.locator('#open-books-menu .open-book-item')).toHaveCount(2);

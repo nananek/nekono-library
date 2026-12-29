@@ -1719,18 +1719,19 @@ async function renderViewer(bookId, page) {
     const base = `/api/v1/books/${encodeURIComponent(bookId)}/pages/${idx}/image`;
     const lowUrl = `${base}?w=450`;
     const highUrl = `${base}?w=1600`;
-    let lowSettled = false;
-    let lowLoading = false;
-    let highApplied = false;
-    const finishLowLoading = () => {
-      if (!lowLoading) return;
-      lowLoading = false;
+    let lowState = 'pending';
+    let highState = 'pending';
+    let highDisplayed = false;
+    let readySignaled = false;
+    let loadingActive = true;
+    const finishLoading = () => {
+      if (!loadingActive) return;
+      loadingActive = false;
       endLoading();
     };
-    const markLowReady = () => {
-      if (lowSettled) return;
-      lowSettled = true;
-      finishLowLoading();
+    const signalReady = () => {
+      if (readySignaled) return;
+      readySignaled = true;
       onLowReady?.();
     };
     pageImage.dataset.quality = 'low';
@@ -1741,65 +1742,95 @@ async function renderViewer(bookId, page) {
       pageErrorEl.classList.add('hidden');
       pageErrorEl.textContent = 'ページ画像を読み込めませんでした';
     }
-    lowLoading = true;
+    loadingActive = true;
     beginLoading();
-    pageImage.addEventListener('load', () => {
-      if (pageImage.dataset.quality === 'low') {
-        markLowReady();
-      } else if (pageImage.dataset.quality === 'low-error') {
-        pageImage.dataset.quality = 'high';
-        markLowReady();
-      }
-    }, { signal });
-    pageImage.addEventListener('error', () => {
-      if (pageImage.dataset.quality === 'low') {
-        pageImage.dataset.quality = 'low-error';
-        markLowReady();
-        pageImage.src = highUrl;
-      } else if (pageImage.dataset.quality === 'high-loading') {
-        pageImage.dataset.quality = 'low-fallback';
-        pageImage.title = '高画質画像を読み込めませんでした';
-        pageImage.src = lowUrl;
-      } else if (pageImage.dataset.quality === 'low-error' || pageImage.dataset.quality === 'high') {
+    pageImage.src = lowUrl;
+
+    const maybeShowError = () => {
+      if (lowState === 'failed' && highState === 'failed') {
         pageImage.dataset.quality = 'error';
-        finishLowLoading();
+        finishLoading();
         pageErrorEl?.classList.remove('hidden');
       }
-    }, { signal });
-    pageImage.src = lowUrl;
-    if (pageImage.complete && pageImage.naturalWidth > 0 && pageImage.dataset.quality === 'low') {
-      markLowReady();
-    }
-    const highResImage = new Image();
-    highResImage.decoding = 'async';
-    highResImage.onload = async () => {
-      if (signal.aborted || highApplied || !pageImage.isConnected) return;
-      highApplied = true;
+    };
+    const applyHigh = async () => {
+      if (signal.aborted || !pageImage.isConnected || highDisplayed) return;
+      highDisplayed = true;
       pageImage.dataset.quality = 'high-loading';
       pageImage.src = highUrl;
-      try { await pageImage.decode(); } catch { /* keep the current bitmap if decode fails */ }
+      try {
+        await pageImage.decode();
+      } catch {
+        if (!signal.aborted) {
+          pageImage.dataset.quality = lowState === 'loaded' ? 'low-fallback' : 'error';
+          pageImage.title = '高画質画像を読み込めませんでした';
+          if (lowState === 'loaded') pageImage.src = lowUrl;
+          else pageErrorEl?.classList.remove('hidden');
+        }
+        return;
+      }
       if (signal.aborted || !pageImage.isConnected) return;
-      if (pageImage.dataset.quality === 'error' || pageImage.dataset.quality === 'low-fallback') return;
       pageImage.dataset.quality = 'high';
       pageImage.removeAttribute('title');
       pageImage.classList.remove('fade-in');
       void pageImage.offsetWidth;
       pageImage.classList.add('fade-in');
     };
-    highResImage.onerror = () => {
-      if (signal.aborted || !pageImage.isConnected) return;
-      if (pageImage.dataset.quality === 'low-error') {
-        pageImage.dataset.quality = 'error';
-        finishLowLoading();
-        pageErrorEl?.classList.remove('hidden');
-      } else if (pageImage.dataset.quality !== 'error') {
-        pageImage.dataset.quality = 'low-fallback';
-        pageImage.title = '高画質画像を読み込めませんでした';
+
+    const lowLoader = new Image();
+    lowLoader.decoding = 'async';
+    lowLoader.onload = () => {
+      if (signal.aborted) return;
+      lowState = 'loaded';
+      finishLoading();
+      signalReady();
+      if (highDisplayed) {
+        if (pageImage.dataset.quality === 'error' || pageImage.dataset.quality === 'low-fallback') {
+          highDisplayed = false;
+          pageImage.dataset.quality = 'low';
+          pageImage.src = lowUrl;
+          pageImage.removeAttribute('title');
+          pageErrorEl?.classList.add('hidden');
+        }
+        return;
+      }
+      if (pageImage.dataset.quality !== 'high' && pageImage.dataset.quality !== 'high-loading') {
+        pageImage.dataset.quality = 'low';
       }
     };
-    highResImage.src = highUrl;
+    lowLoader.onerror = () => {
+      if (signal.aborted) return;
+      lowState = 'failed';
+      if (highState === 'pending') return;
+      if (highState === 'loaded') return;
+      maybeShowError();
+    };
+    lowLoader.src = lowUrl;
+
+    const highLoader = new Image();
+    highLoader.decoding = 'async';
+    highLoader.onload = () => {
+      if (signal.aborted) return;
+      highState = 'loaded';
+      finishLoading();
+      signalReady();
+      void applyHigh();
+    };
+    highLoader.onerror = () => {
+      if (signal.aborted) return;
+      highState = 'failed';
+      if (highDisplayed) return;
+      if (lowState === 'loaded') {
+        pageImage.dataset.quality = 'low-fallback';
+        pageImage.title = '高画質画像を読み込めませんでした';
+        finishLoading();
+        return;
+      }
+      if (lowState === 'failed') maybeShowError();
+    };
+    highLoader.src = highUrl;
     signal.addEventListener('abort', () => {
-      if (lowLoading) finishLowLoading();
+      if (loadingActive) finishLoading();
     }, { once: true });
   };
   const mountPage = (idx, data, usedCache) => {
