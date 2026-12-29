@@ -350,9 +350,13 @@ func (w *Worker) handleExport(ctx context.Context, jobID string, args any) (any,
 		_ = json.Unmarshal(p.BgRef, &ref)
 		pe = append(pe, pageForExport{Idx: p.Idx, WidthPt: p.WidthPt, HeightPt: p.HeightPt, BgRef: ref})
 	}
+	outlines, err := w.Store.ListOutlines(ctx, bookID)
+	if err != nil {
+		return nil, err
+	}
 	runner := &exportRunner{blobs: w.Blobs, cacheDir: w.CacheDir}
 	w.progress(ctx, jobID, 40)
-	key, err := runner.run(ctx, jobID, bookID, book.SourceKind, pe)
+	key, err := runner.run(ctx, jobID, bookID, book.SourceKind, pe, outlines)
 	if err != nil {
 		return nil, err
 	}

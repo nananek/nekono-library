@@ -11,16 +11,19 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/pdfcpu/pdfcpu/pkg/api"
-	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/model"
+	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu"
+	pcmodel "github.com/pdfcpu/pdfcpu/pkg/pdfcpu/model"
 
+	"github.com/nananek/nekono-library/server/internal/model"
 	"github.com/nananek/nekono-library/server/internal/storage"
 )
 
 func init() {
-	model.ConfigPath = "disable"
+	pcmodel.ConfigPath = "disable"
 }
 
 type imagePage struct {
@@ -159,42 +162,37 @@ type exportRunner struct {
 	cacheDir string
 }
 
-func (r *exportRunner) run(ctx context.Context, jobID string, bookID string, sourceKind string, pages []pageForExport) (string, error) {
+func (r *exportRunner) run(ctx context.Context, jobID string, bookID string, sourceKind string, pages []pageForExport, outlines []model.OutlineNode) (string, error) {
 	if err := os.MkdirAll(filepath.Join(r.cacheDir, "exports"), 0o755); err != nil {
 		return "", err
+	}
+	pages = append([]pageForExport(nil), pages...)
+	sort.SliceStable(pages, func(i, j int) bool { return pages[i].Idx < pages[j].Idx })
+	if len(pages) == 0 {
+		return "", errors.New("book has no pages")
 	}
 	var out []byte
 	switch sourceKind {
 	case "pdf":
-		if len(pages) == 0 {
-			return "", errors.New("book has no pages")
-		}
-		key, page := bgInfo(pages[0].BgRef)
+		key, _ := bgInfo(pages[0].BgRef)
 		if key == "" {
 			return "", errors.New("book has no background PDF")
 		}
-		rc, err := r.blobs.Get(ctx, key)
+		data, err := r.readBlob(ctx, key)
 		if err != nil {
 			return "", err
 		}
-		defer rc.Close()
-		out, err = io.ReadAll(rc)
-		if err != nil {
-			return "", err
-		}
-		_ = page
+		out = data
 	case "images":
 		ip := make([]imagePage, 0, len(pages))
 		for _, p := range pages {
 			key, _ := bgInfo(p.BgRef)
-			rc, err := r.blobs.Get(ctx, key)
+			if key == "" {
+				return "", fmt.Errorf("page %d has no image", p.Idx)
+			}
+			data, err := r.readBlob(ctx, key)
 			if err != nil {
 				return "", fmt.Errorf("page %d image: %w", p.Idx, err)
-			}
-			data, err := io.ReadAll(rc)
-			rc.Close()
-			if err != nil {
-				return "", err
 			}
 			ip = append(ip, imagePage{Data: data, WidthPt: p.WidthPt, HeightPt: p.HeightPt})
 		}
@@ -204,66 +202,83 @@ func (r *exportRunner) run(ctx context.Context, jobID string, bookID string, sou
 			return "", err
 		}
 	case "goodnotes":
-		var streams [][]byte
-		seenPDF := map[string]bool{}
-		var imageBatch []imagePage
-		flushImages := func() error {
-			if len(imageBatch) == 0 {
-				return nil
+		sources := map[string]*pcmodel.Context{}
+		pageCache := map[string][]byte{}
+		loadSource := func(key string) (*pcmodel.Context, error) {
+			if c, ok := sources[key]; ok {
+				return c, nil
 			}
-			b, err := buildImagePDF(imageBatch)
+			data, err := r.readBlob(ctx, key)
 			if err != nil {
-				return err
+				return nil, err
 			}
-			streams = append(streams, b)
-			imageBatch = nil
-			return nil
+			srcCtx, err := api.ReadAndValidate(ctx, bytes.NewReader(data), pcmodel.NewDefaultConfiguration())
+			if err != nil {
+				return nil, fmt.Errorf("read background pdf %s: %w", key, err)
+			}
+			sources[key] = srcCtx
+			return srcCtx, nil
 		}
+		extractPDFPage := func(key string, pageIdx int) ([]byte, error) {
+			cacheKey := fmt.Sprintf("%s#%d", key, pageIdx)
+			if b, ok := pageCache[cacheKey]; ok {
+				return b, nil
+			}
+			srcCtx, err := loadSource(key)
+			if err != nil {
+				return nil, err
+			}
+			if pageIdx < 0 {
+				return nil, fmt.Errorf("invalid background page %d", pageIdx)
+			}
+			pageCtx, err := pdfcpu.ExtractPages(ctx, srcCtx, []int{pageIdx + 1}, false)
+			if err != nil {
+				return nil, fmt.Errorf("extract %s page %d: %w", key, pageIdx, err)
+			}
+			var buf bytes.Buffer
+			if err := api.WriteContext(ctx, pageCtx, &buf); err != nil {
+				return nil, fmt.Errorf("write extracted page: %w", err)
+			}
+			pageCache[cacheKey] = buf.Bytes()
+			return buf.Bytes(), nil
+		}
+		streams := make([][]byte, 0, len(pages))
 		for _, p := range pages {
+			kind, pageIdx := bgKind(p.BgRef)
 			key, _ := bgInfo(p.BgRef)
 			if key == "" {
-				continue
+				return "", fmt.Errorf("page %d has no background reference", p.Idx)
 			}
-			if strings.HasPrefix(key, "assets/") {
-				// Determine kind by probing Stat and reading; PDF backgrounds use bg kind.
+			switch kind {
+			case "pdf":
+				b, err := extractPDFPage(key, pageIdx)
+				if err != nil {
+					return "", err
+				}
+				streams = append(streams, b)
+			case "image":
+				data, err := r.readBlob(ctx, key)
+				if err != nil {
+					return "", fmt.Errorf("page %d image: %w", p.Idx, err)
+				}
+				b, err := buildImagePDF([]imagePage{{Data: data, WidthPt: p.WidthPt, HeightPt: p.HeightPt}})
+				if err != nil {
+					return "", fmt.Errorf("page %d image pdf: %w", p.Idx, err)
+				}
+				streams = append(streams, b)
+			default:
+				return "", fmt.Errorf("page %d has unsupported background kind %q", p.Idx, kind)
 			}
-			kind, _ := bgKind(p.BgRef)
-			rc, err := r.blobs.Get(ctx, key)
-			if err != nil {
-				return "", err
-			}
-			data, err := io.ReadAll(rc)
-			rc.Close()
-			if err != nil {
-				return "", err
-			}
-			if kind == "image" || (kind == "" && detectImageType(data) != "") {
-				imageBatch = append(imageBatch, imagePage{Data: data, WidthPt: p.WidthPt, HeightPt: p.HeightPt})
-				continue
-			}
-			if err := flushImages(); err != nil {
-				return "", err
-			}
-			if !seenPDF[key] {
-				seenPDF[key] = true
-				streams = append(streams, data)
-			}
-		}
-		if err := flushImages(); err != nil {
-			return "", err
-		}
-		if len(streams) == 0 {
-			return "", errors.New("book has no background pages")
 		}
 		if len(streams) == 1 {
 			out = streams[0]
 		} else {
-			var rs []io.ReadSeeker
-			for _, s := range streams {
-				rs = append(rs, bytes.NewReader(s))
+			rs := make([]io.ReadSeeker, 0, len(streams))
+			for _, st := range streams {
+				rs = append(rs, bytes.NewReader(st))
 			}
 			var merged bytes.Buffer
-			if err := api.MergeRaw(ctx, rs, &merged, false, model.NewDefaultConfiguration()); err != nil {
+			if err := api.MergeRaw(ctx, rs, &merged, false, pcmodel.NewDefaultConfiguration()); err != nil {
 				return "", fmt.Errorf("merge pdf: %w", err)
 			}
 			out = merged.Bytes()
@@ -271,11 +286,75 @@ func (r *exportRunner) run(ctx context.Context, jobID string, bookID string, sou
 	default:
 		return "", fmt.Errorf("unsupported source kind %q", sourceKind)
 	}
+	out, err := applyOutlines(ctx, out, outlines, len(pages))
+	if err != nil {
+		return "", fmt.Errorf("write outlines: %w", err)
+	}
 	key := storage.ExportKey(jobID)
 	if err := r.blobs.Put(ctx, key, bytes.NewReader(out), int64(len(out)), "application/pdf"); err != nil {
 		return "", err
 	}
 	return key, nil
+}
+
+func (r *exportRunner) readBlob(ctx context.Context, key string) ([]byte, error) {
+	rc, err := r.blobs.Get(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	defer rc.Close()
+	return io.ReadAll(rc)
+}
+
+func buildBookmarks(nodes []model.OutlineNode, pageCount int) []pdfcpu.Bookmark {
+	if pageCount <= 0 {
+		return nil
+	}
+	var out []pdfcpu.Bookmark
+	for _, n := range nodes {
+		page := n.PageIdx
+		if page < 0 {
+			page = 0
+		}
+		if page >= pageCount {
+			page = pageCount - 1
+		}
+		title := n.Title
+		if strings.TrimSpace(title) == "" {
+			title = "Untitled"
+		}
+		bm := pdfcpu.Bookmark{Title: title, PageFrom: page + 1}
+		if len(n.Children) > 0 {
+			bm.Kids = buildBookmarks(n.Children, pageCount)
+		}
+		out = append(out, bm)
+	}
+	return out
+}
+
+func applyOutlines(ctx context.Context, data []byte, outlines []model.OutlineNode, pageCount int) ([]byte, error) {
+	if pageCount <= 0 {
+		return nil, errors.New("no pages")
+	}
+	pdfCtx, err := api.ReadAndValidate(ctx, bytes.NewReader(data), pcmodel.NewDefaultConfiguration())
+	if err != nil {
+		return nil, err
+	}
+	bms := buildBookmarks(outlines, pageCount)
+	if len(bms) > 0 {
+		if err := pdfcpu.AddBookmarks(ctx, pdfCtx, bms, true); err != nil {
+			return nil, err
+		}
+	} else {
+		if _, err := pdfcpu.RemoveBookmarks(ctx, pdfCtx); err != nil && !errors.Is(err, pdfcpu.ErrNoBookmarks) {
+			return nil, err
+		}
+	}
+	var buf bytes.Buffer
+	if err := api.WriteContext(ctx, pdfCtx, &buf); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
 }
 
 type pageForExport struct {
