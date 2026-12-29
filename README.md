@@ -66,6 +66,8 @@ library-server                          # HTTP サーバーとジョブワーカ
 
 ## Docker イメージ
 
+実行イメージは `gcr.io/distroless/cc-debian12` ベースで、shell や `docker-entrypoint.sh` を含みません。`ENTRYPOINT` は `/usr/local/bin/library-server` を直接起動し、root で起動後に `/run/library` と `/var/cache/library` の所有権を整えて uid/gid `10001:10001` へ降権します。`/usr/local/bin/library-server` 以外の CLI も同じエントリポイント経由で実行できます。
+
 GitHub Actions で `main` への push と `v*` タグの push 時に `ghcr.io/nananek/nekono-library` へイメージを push します。Pull Request ではビルドのみ行います。
 
 ```sh
