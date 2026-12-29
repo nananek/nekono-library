@@ -61,6 +61,25 @@ func TestIntegrationS3UDS(t *testing.T) {
 	if !bytes.Equal(got, data) {
 		t.Fatalf("Get=%q", got)
 	}
+	// Non-seekable bodies are spooled internally so S3 PutObject over plain HTTP
+	// (UDS) still works with Content-Length without TLS trailing checksums.
+	type nonSeekable struct{ io.Reader }
+	nsData := []byte("non-seekable body")
+	nsKey := "assets/test-s3-nonseekable"
+	if err := st.Put(ctx, nsKey, nonSeekable{strings.NewReader(string(nsData))}, int64(len(nsData)), "application/octet-stream"); err != nil {
+		t.Fatalf("Put non-seekable: %v", err)
+	}
+	rc, err = st.Get(ctx, nsKey)
+	if err != nil {
+		t.Fatalf("Get non-seekable: %v", err)
+	}
+	nsGot, _ := io.ReadAll(rc)
+	rc.Close()
+	if !bytes.Equal(nsGot, nsData) {
+		t.Fatalf("nonseekable Get=%q", nsGot)
+	}
+	_ = st.Delete(ctx, nsKey)
+
 	// Multipart upload.
 	mpKey := "uploads/test-s3-multipart"
 	uid, err := st.CreateMultipartUpload(ctx, mpKey, "application/octet-stream")

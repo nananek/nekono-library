@@ -115,9 +115,40 @@ func TestIntegrationUploadRestartWithS3(t *testing.T) {
 		return w
 	}
 
+	// 0) Sequential staged append offset=0 -> offset=5 via the real S3 client (F14).
+	srv0 := newServer(t.TempDir())
+	w := req(srv0, "POST", "/api/v1/uploads", []byte(`{"filename":"seq.bin","size":10}`))
+	if w.Code != 201 {
+		t.Fatalf("create sequential upload: %d %s", w.Code, w.Body.String())
+	}
+	var seqUp struct {
+		ID string `json:"upload_id"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &seqUp); err != nil {
+		t.Fatal(err)
+	}
+	if w := req(srv0, "PUT", "/api/v1/uploads/"+seqUp.ID+"?offset=0", []byte("hello")); w.Code != 200 {
+		t.Fatalf("put sequential offset0: %d %s", w.Code, w.Body.String())
+	}
+	if w := req(srv0, "PUT", "/api/v1/uploads/"+seqUp.ID+"?offset=5", []byte("world")); w.Code != 200 {
+		t.Fatalf("put sequential offset5: %d %s", w.Code, w.Body.String())
+	}
+	if w := req(srv0, "POST", "/api/v1/uploads/"+seqUp.ID+"/complete", []byte(`{"title":"Sequential"}`)); w.Code != 202 {
+		t.Fatalf("complete sequential: %d %s", w.Code, w.Body.String())
+	}
+	rc, err := blobs.Get(ctx, storage.UploadKey(seqUp.ID))
+	if err != nil {
+		t.Fatalf("sequential object missing: %v", err)
+	}
+	seqBytes, _ := io.ReadAll(rc)
+	rc.Close()
+	if string(seqBytes) != "helloworld" {
+		t.Fatalf("sequential object=%q", seqBytes)
+	}
+
 	// 1) Arbitrary-offset upload survives a "restart" with a fresh, empty app cache.
 	srv1 := newServer(t.TempDir())
-	w := req(srv1, "POST", "/api/v1/uploads", []byte(`{"filename":"split.bin","size":10}`))
+	w = req(srv1, "POST", "/api/v1/uploads", []byte(`{"filename":"split.bin","size":10}`))
 	if w.Code != 201 {
 		t.Fatalf("create staged upload: %d %s", w.Code, w.Body.String())
 	}
@@ -138,7 +169,7 @@ func TestIntegrationUploadRestartWithS3(t *testing.T) {
 	if w := req(srv2, "POST", "/api/v1/uploads/"+up.ID+"/complete", []byte(`{"title":"Staged","tags":["it"]}`)); w.Code != 202 {
 		t.Fatalf("complete staged after restart: %d %s", w.Code, w.Body.String())
 	}
-	rc, err := blobs.Get(ctx, storage.UploadKey(up.ID))
+	rc, err = blobs.Get(ctx, storage.UploadKey(up.ID))
 	if err != nil {
 		t.Fatalf("staged object missing in S3: %v", err)
 	}

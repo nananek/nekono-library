@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -70,14 +71,54 @@ func (s *S3) EnsureBucket(ctx context.Context) error {
 	return nil
 }
 
+// seekableBody spools non-seekable readers to a temporary file because S3
+// PutObject/UploadPart over plain HTTP requires a seekable body to compute
+// input checksums without TLS trailing checksums.
+func seekableBody(r io.Reader, size int64) (io.Reader, int64, func(), error) {
+	if _, ok := r.(io.Seeker); ok {
+		return r, size, func() {}, nil
+	}
+	tmp, err := os.CreateTemp("", "library-s3-body-*")
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	name := tmp.Name()
+	cleanup := func() {
+		tmp.Close()
+		os.Remove(name)
+	}
+	n, err := io.Copy(tmp, r)
+	if err != nil {
+		cleanup()
+		return nil, 0, nil, err
+	}
+	if size >= 0 && n != size {
+		cleanup()
+		return nil, 0, nil, fmt.Errorf("body size mismatch: read %d, expected %d", n, size)
+	}
+	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+		cleanup()
+		return nil, 0, nil, err
+	}
+	return tmp, n, cleanup, nil
+}
+
 func (s *S3) Put(ctx context.Context, key string, r io.Reader, size int64, contentType string) error {
 	if err := ValidateKey(key); err != nil {
 		return err
 	}
+	body, bodySize, cleanup, err := seekableBody(r, size)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	if bodySize >= 0 {
+		size = bodySize
+	}
 	in := &s3.PutObjectInput{
 		Bucket: aws.String(s.bucket),
 		Key:    aws.String(key),
-		Body:   r,
+		Body:   body,
 	}
 	if size >= 0 {
 		in.ContentLength = aws.Int64(size)
@@ -85,7 +126,7 @@ func (s *S3) Put(ctx context.Context, key string, r io.Reader, size int64, conte
 	if contentType != "" {
 		in.ContentType = aws.String(contentType)
 	}
-	_, err := s.client.PutObject(ctx, in)
+	_, err = s.client.PutObject(ctx, in)
 	return err
 }
 
@@ -154,12 +195,20 @@ func (s *S3) CreateMultipartUpload(ctx context.Context, key, contentType string)
 }
 
 func (s *S3) UploadPart(ctx context.Context, key, uploadID string, partNumber int32, r io.Reader, size int64) (string, error) {
+	body, bodySize, cleanup, err := seekableBody(r, size)
+	if err != nil {
+		return "", err
+	}
+	defer cleanup()
+	if bodySize >= 0 {
+		size = bodySize
+	}
 	in := &s3.UploadPartInput{
 		Bucket:     aws.String(s.bucket),
 		Key:        aws.String(key),
 		UploadId:   aws.String(uploadID),
 		PartNumber: aws.Int32(partNumber),
-		Body:       r,
+		Body:       body,
 	}
 	if size >= 0 {
 		in.ContentLength = aws.Int64(size)

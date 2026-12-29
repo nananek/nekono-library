@@ -940,17 +940,34 @@ func (s *Server) writeStagedObject(ctx context.Context, key string, offset int64
 	if statErr != nil && !errors.Is(statErr, storage.ErrNotFound) {
 		return statErr
 	}
-	// Fast path for the common sequential-append pattern: stream the old object
-	// and the new chunk together without a local temporary file.
+	// Append path for the common sequential pattern. The body passed to
+	// BlobStore.Put must be seekable (S3 PutObject over plain HTTP computes a
+	// seekable input checksum), so stage old+new in a seekable temp file.
 	if statErr == nil && info.Size == offset {
+		tmp, err := os.CreateTemp("", "library-upload-*")
+		if err != nil {
+			return err
+		}
+		tmpName := tmp.Name()
+		defer os.Remove(tmpName)
+		defer tmp.Close()
 		rc, err := s.blobs.Get(ctx, key)
 		if err != nil {
 			return err
 		}
-		size := offset + int64(len(data))
-		err = s.blobs.Put(ctx, key, io.MultiReader(rc, bytes.NewReader(data)), size, "application/octet-stream")
+		n, copyErr := io.Copy(tmp, rc)
 		rc.Close()
-		return err
+		if copyErr != nil {
+			return copyErr
+		}
+		if _, err := tmp.Write(data); err != nil {
+			return err
+		}
+		size := n + int64(len(data))
+		if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+			return err
+		}
+		return s.blobs.Put(ctx, key, tmp, size, "application/octet-stream")
 	}
 	tmp, err := os.CreateTemp("", "library-upload-*")
 	if err != nil {
