@@ -8,20 +8,56 @@ function destroyAnnotationEditor() {
   currentAnnotationEditor.destroy();
   currentAnnotationEditor = null;
 }
+const VIEW_KEY = 'nekono-library-view';
+function loadView() {
+  try { return localStorage.getItem(VIEW_KEY) === 'list' ? 'list' : 'grid'; } catch { return 'grid'; }
+}
 const state = {
   me: null,
   route: null,
   folder: null,
   tag: null,
   q: '',
+  view: loadView(),
   books: [],
   folders: [],
   tags: [],
+  hits: [],
+};
+
+const ICON = {
+  settings: `<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.03 1.56V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 9 19.34a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.56-1.03H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.66 9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.66a1.7 1.7 0 0 0 1.03-1.56V3a2 2 0 1 1 4 0v.09A1.7 1.7 0 0 0 15 4.66a1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.34 9c.14.6.68 1.03 1.56 1.03H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1z"/></svg>`,
+  logout: `<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>`,
+  grid: `<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>`,
+  list: `<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>`,
 };
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
 }[c]));
+
+function formatDate(value) {
+  if (!value) return '—';
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return String(value);
+  return d.toLocaleString('ja-JP', {
+    year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
+  });
+}
+
+function splitTags(value) {
+  return String(value || '').split(/[,、]/).map((s) => s.trim()).filter(Boolean);
+}
+
+function triggerDownload(url) {
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'nekono-library.pdf';
+  a.style.display = 'none';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
 
 async function api(path, opts = {}) {
   const init = {
@@ -173,21 +209,22 @@ function renderLogin() {
   }
 }
 
-async function registerPasskey() {
-  const label = prompt('パスキーの名前（例: iPad）', 'この端末') || '';
+async function registerPasskey(label) {
   const data = await api('/api/v1/auth/passkeys/register/options', { method: 'POST' });
   const cred = await navigator.credentials.create({ publicKey: prepareCreationOptions(data.options.publicKey) });
-  await api(`/api/v1/auth/passkeys/register/verify?challenge_id=${encodeURIComponent(data.challenge_id)}&label=${encodeURIComponent(label)}`, {
+  if (!cred) throw new Error('パスキーの作成がキャンセルされました');
+  const pk = await api(`/api/v1/auth/passkeys/register/verify?challenge_id=${encodeURIComponent(data.challenge_id)}&label=${encodeURIComponent(label || '')}`, {
     method: 'POST', body: serializeCredential(cred),
   });
   state.me.has_passkeys = true;
-  alert('パスキーを登録しました。次回からパスキーでログインします。');
-  await route();
+  return pk;
 }
 
 function parseHash() {
   const h = location.hash || '#/';
-  let m = h.match(/^#\/doc\/([^/]+)(?:\/(\d+))?/);
+  let m = h.match(/^#\/settings(?:\/|$)/);
+  if (m) return { name: 'settings' };
+  m = h.match(/^#\/doc\/([^/]+)(?:\/(\d+))?/);
   if (m) return { name: 'viewer', bookId: decodeURIComponent(m[1]), page: Math.max(0, parseInt(m[2] || '0', 10)) };
   m = h.match(/^#\/lib\/(.+)$/);
   if (m) return { name: 'library', folder: decodeURIComponent(m[1]) };
@@ -199,7 +236,9 @@ async function route() {
   const r = parseHash();
   state.route = r;
   destroyAnnotationEditor();
-  if (r.name === 'viewer') {
+  if (r.name === 'settings') {
+    await renderSettings();
+  } else if (r.name === 'viewer') {
     await renderViewer(r.bookId, r.page);
   } else {
     state.folder = r.folder || null;
@@ -207,18 +246,22 @@ async function route() {
   }
 }
 
-function topbarHtml(extra = '') {
+function topbarHtml() {
   return `
-    <div class="topbar">
-      <h1><a href="#/" style="color:inherit;text-decoration:none">nekono-library</a></h1>
-      ${extra}
+    <header class="topbar">
+      <h1><a class="brand" href="#/" aria-label="nekono-library" title="nekono-library"><img src="/icon.svg" alt="" width="36" height="36"></a></h1>
       <div class="spacer"></div>
-      <button id="register-passkey">${state.me.has_passkeys ? 'パスキーを追加' : 'パスキーを登録'}</button>
-      <button id="logout">ログアウト</button>
-    </div>`;
+      <button id="settings-button" type="button" class="icon-button" aria-label="設定" title="設定">${ICON.settings}</button>
+      <button id="logout" type="button" class="icon-button" aria-label="ログアウト" title="ログアウト">${ICON.logout}</button>
+    </header>`;
 }
 function bindTopbar() {
+  document.getElementById('settings-button')?.addEventListener('click', () => {
+    closeContextMenu();
+    location.hash = '#/settings';
+  });
   document.getElementById('logout')?.addEventListener('click', async () => {
+    closeContextMenu();
     try {
       await api('/api/v1/auth/logout', { method: 'POST' });
     } finally {
@@ -226,9 +269,6 @@ function bindTopbar() {
       state.me = { authenticated: false, has_passkeys: state.me.has_passkeys };
       renderLogin();
     }
-  });
-  document.getElementById('register-passkey')?.addEventListener('click', async () => {
-    try { await registerPasskey(); } catch (e) { alert('パスキー登録に失敗しました: ' + e.message); }
   });
 }
 
@@ -240,8 +280,156 @@ function folderTreeHtml(nodes, activeId, depth = 0) {
     </li>`).join('');
 }
 
+function passkeyListHtml(passkeys) {
+  if (!passkeys.length) return '<div class="empty-inline">パスキーはまだ登録されていません。</div>';
+  return `<ul class="passkey-list">${passkeys.map((p) => `
+    <li class="passkey-item" data-passkey-id="${esc(p.id)}">
+      <div class="passkey-info">
+        <div class="passkey-label">${esc(p.label || '名称未設定')}</div>
+        <div class="muted">登録: ${esc(formatDate(p.created_at))}</div>
+      </div>
+      <button type="button" class="danger" data-delete-passkey="${esc(p.id)}">削除</button>
+    </li>`).join('')}</ul>`;
+}
+
+async function renderSettings() {
+  document.title = '設定 - nekono-library';
+  let passkeys = [];
+  try {
+    const data = await api('/api/v1/auth/passkeys');
+    passkeys = data.passkeys || [];
+  } catch (e) {
+    root.innerHTML = `${topbarHtml()}<div class="loading">読み込みに失敗しました: ${esc(e.message)}</div>`;
+    bindTopbar();
+    return;
+  }
+  root.innerHTML = `
+    ${topbarHtml()}
+    <main class="settings-page">
+      <div class="settings-card panel">
+        <div class="settings-head">
+          <div>
+            <h2>設定</h2>
+            <p class="muted">アカウントとパスキーを管理します。</p>
+          </div>
+          <a href="#/" class="back-link" id="settings-back">← 蔵書一覧へ戻る</a>
+        </div>
+        <section class="settings-section" aria-labelledby="account-heading">
+          <h3 id="account-heading">アカウント</h3>
+          <dl class="info-list">
+            <div><dt>ユーザー名</dt><dd id="settings-username">${esc(state.me.username || '')}</dd></div>
+          </dl>
+        </section>
+        <section class="settings-section" aria-labelledby="passkeys-heading">
+          <h3 id="passkeys-heading">パスキー</h3>
+          <div id="passkey-list">${passkeyListHtml(passkeys)}</div>
+          <form id="passkey-form" class="passkey-add">
+            <label for="passkey-label">新しいパスキーの名前</label>
+            <div class="row">
+              <input id="passkey-label" type="text" placeholder="例: この端末" maxlength="100">
+              <button id="register-passkey" type="submit" class="primary">パスキーを追加</button>
+            </div>
+          </form>
+          <div class="error" id="passkey-error" role="alert"></div>
+          <div class="muted" id="passkey-status" role="status"></div>
+        </section>
+      </div>
+    </main>`;
+  bindTopbar();
+  const errorEl = document.getElementById('passkey-error');
+  const statusEl = document.getElementById('passkey-status');
+  const renderList = () => {
+    const listEl = document.getElementById('passkey-list');
+    listEl.innerHTML = passkeyListHtml(passkeys);
+    listEl.querySelectorAll('[data-delete-passkey]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.getAttribute('data-delete-passkey');
+        const pk = passkeys.find((p) => p.id === id);
+        openConfirmModal({
+          title: 'パスキーを削除',
+          message: `「${pk?.label || '名称未設定'}」を削除しますか？`,
+          confirmLabel: '削除する',
+          onConfirm: async () => {
+            await api(`/api/v1/auth/passkeys/${encodeURIComponent(id)}`, { method: 'DELETE' });
+            passkeys = passkeys.filter((p) => p.id !== id);
+            renderList();
+            statusEl.textContent = 'パスキーを削除しました。';
+          },
+        });
+      });
+    });
+  };
+  renderList();
+  document.getElementById('passkey-form')?.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    errorEl.textContent = '';
+    statusEl.textContent = '';
+    const input = document.getElementById('passkey-label');
+    const btn = document.getElementById('register-passkey');
+    const label = input.value.trim();
+    btn.disabled = true;
+    try {
+      await registerPasskey(label);
+      const data = await api('/api/v1/auth/passkeys');
+      passkeys = data.passkeys || [];
+      renderList();
+      input.value = '';
+      statusEl.textContent = 'パスキーを追加しました。';
+    } catch (e) {
+      errorEl.textContent = e.message || 'パスキー登録に失敗しました';
+    } finally {
+      btn.disabled = false;
+    }
+  });
+}
+
+function setView(view) {
+  state.view = view === 'list' ? 'list' : 'grid';
+  try { localStorage.setItem(VIEW_KEY, state.view); } catch {}
+  renderLibrary();
+}
+
+function tagsHtml(tags) {
+  return tags?.length ? `<div class="book-tags">${tags.map((t) => `<span class="badge">${esc(t)}</span>`).join(' ')}</div>` : '';
+}
+
+function bookCardHtml(b) {
+  const href = `#/doc/${encodeURIComponent(b.id)}/0`;
+  const menuButton = `<button type="button" class="book-menu-btn" aria-label="${esc(b.title)} の操作メニュー" title="操作メニュー" aria-haspopup="menu" aria-expanded="false" data-book-menu="${esc(b.id)}">⋯</button>`;
+  if (state.view === 'list') {
+    return `
+      <article class="book-card book-row" data-book-id="${esc(b.id)}">
+        <a class="book-card-link" href="${href}">
+          <img class="book-thumb" loading="lazy" src="/api/v1/books/${encodeURIComponent(b.id)}/pages/0/image?w=120" alt="">
+          <div class="row-main">
+            <div class="title">${esc(b.title)}</div>
+            <div class="row-meta">
+              <span>${esc(b.author || '著者不明')}</span>
+              <span>${b.page_count} ページ</span>
+            </div>
+            ${tagsHtml(b.tags)}
+          </div>
+        </a>
+        ${menuButton}
+      </article>`;
+  }
+  return `
+    <article class="book-card" data-book-id="${esc(b.id)}">
+      <a class="book-card-link" href="${href}">
+        <img loading="lazy" src="/api/v1/books/${encodeURIComponent(b.id)}/pages/0/image?w=400" alt="">
+        <div class="meta">
+          <div class="title">${esc(b.title)}</div>
+          <div class="sub">${esc(b.author || '著者不明')} · ${b.page_count} ページ</div>
+          ${tagsHtml(b.tags)}
+        </div>
+      </a>
+      ${menuButton}
+    </article>`;
+}
+
 async function renderLibrary() {
   document.title = 'nekono-library';
+  closeContextMenu();
   const params = new URLSearchParams();
   if (state.folder) params.set('folder', state.folder);
   if (state.tag) params.set('tag', state.tag);
@@ -278,12 +466,9 @@ async function renderLibrary() {
     return;
   }
   state.books = books; state.folders = folders; state.tags = tags; state.hits = hits;
+  const gridPressed = state.view === 'grid';
   root.innerHTML = `
-    ${topbarHtml(`
-      <input id="search-input" type="search" placeholder="蔵書・本文を検索" value="${esc(state.q)}">
-      <button id="search-button">検索</button>
-      <button id="upload-button">アップロード</button>
-    `)}
+    ${topbarHtml()}
     <div class="layout">
       <aside class="sidebar">
         <h2>フォルダ</h2>
@@ -299,6 +484,16 @@ async function renderLibrary() {
         </div>
       </aside>
       <main>
+        <div class="library-toolbar">
+          <div class="search-box">
+            <input id="search-input" type="search" placeholder="蔵書・本文を検索" value="${esc(state.q)}">
+            <button id="search-button" type="button">検索</button>
+          </div>
+          <div class="view-toggle" role="group" aria-label="表示切替">
+            <button type="button" id="view-grid" class="icon-button ${gridPressed ? 'active' : ''}" aria-label="書影グリッド表示" title="書影グリッド表示" aria-pressed="${gridPressed}">${ICON.grid}</button>
+            <button type="button" id="view-list" class="icon-button ${!gridPressed ? 'active' : ''}" aria-label="リスト表示" title="リスト表示" aria-pressed="${!gridPressed}">${ICON.list}</button>
+          </div>
+        </div>
         <div class="drophint" id="dropzone">ここに PDF / .goodnotes / スキャン本 ZIP をドロップしてアップロード</div>
         ${state.q ? `
           <h2>検索結果: ${hits.length} 件</h2>
@@ -308,17 +503,13 @@ async function renderLibrary() {
               <div class="search-snippet">${esc(h.snippet || h.text || '')}</div>
               <div class="muted">${esc(h.viewer_url)}</div>
             </a>`).join('')}</div>` : '<div class="empty">一致する本文はありません。</div>'}
-        ` : (books.length ? `<div class="book-grid" id="book-grid">${books.map((b) => `
-          <a class="book-card" href="#/doc/${encodeURIComponent(b.id)}/0">
-            <img loading="lazy" src="/api/v1/books/${encodeURIComponent(b.id)}/pages/0/image?w=400" alt="">
-            <div class="meta">
-              <div class="title">${esc(b.title)}</div>
-              <div class="sub">${esc(b.author || '著者不明')} · ${b.page_count} ページ</div>
-              ${b.tags?.length ? `<div class="sub">${b.tags.map((t) => `<span class="badge">${esc(t)}</span>`).join(' ')}</div>` : ''}
-            </div>
-          </a>`).join('')}</div>` : '<div class="empty">該当する蔵書はありません。アップロードするか条件を変えてください。</div>')}
+        ` : (books.length ? (state.view === 'list'
+          ? `<div class="book-list" id="book-list">${books.map(bookCardHtml).join('')}</div>`
+          : `<div class="book-grid" id="book-grid">${books.map(bookCardHtml).join('')}</div>`)
+          : '<div class="empty">該当する蔵書はありません。アップロードするか条件を変えてください。</div>')}
       </main>
-    </div>`;
+    </div>
+    <button id="upload-button" type="button" class="fab" aria-label="アップロード" title="アップロード">+</button>`;
   bindTopbar();
   document.querySelectorAll('[data-folder]').forEach((el) => {
     el.addEventListener('click', () => {
@@ -340,12 +531,36 @@ async function renderLibrary() {
     if (ev.key === 'Enter') runSearch();
   });
   document.getElementById('search-button')?.addEventListener('click', runSearch);
+  document.getElementById('view-grid')?.addEventListener('click', () => {
+    if (state.view !== 'grid') setView('grid');
+  });
+  document.getElementById('view-list')?.addEventListener('click', () => {
+    if (state.view !== 'list') setView('list');
+  });
   document.getElementById('upload-button')?.addEventListener('click', () => {
     const input = document.createElement('input');
     input.type = 'file';
     input.accept = '.pdf,.goodnotes,.zip,application/pdf';
     input.addEventListener('change', () => { if (input.files[0]) openUploadModal(input.files[0]); });
     input.click();
+  });
+  document.querySelectorAll('.book-card').forEach((card) => {
+    const bookId = card.getAttribute('data-book-id');
+    const getBook = () => state.books.find((b) => b.id === bookId);
+    const menuBtn = card.querySelector('.book-menu-btn');
+    card.addEventListener('contextmenu', (ev) => {
+      const book = getBook();
+      if (!book) return;
+      ev.preventDefault();
+      openContextMenu(book, { x: ev.clientX, y: ev.clientY, anchorEl: menuBtn });
+    });
+    menuBtn?.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const book = getBook();
+      if (!book) return;
+      openContextMenu(book, { anchorEl: menuBtn, anchorPosition: true });
+    });
   });
   const dz = document.getElementById('dropzone');
   ['dragenter', 'dragover'].forEach((ev) => dz?.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.add('drag'); }));
@@ -354,6 +569,308 @@ async function renderLibrary() {
     const f = e.dataTransfer?.files?.[0];
     if (f) openUploadModal(f);
   });
+}
+
+let ctxMenu = null;
+function closeContextMenu() {
+  if (!ctxMenu) return;
+  const { el, cleanup } = ctxMenu;
+  ctxMenu = null;
+  cleanup();
+  el.remove();
+}
+
+function openContextMenu(book, opts = {}) {
+  closeContextMenu();
+  const menu = document.createElement('div');
+  menu.className = 'context-menu';
+  menu.id = 'book-context-menu';
+  menu.setAttribute('role', 'menu');
+  menu.setAttribute('aria-label', `${book.title} の操作`);
+  menu.innerHTML = `
+    <button type="button" role="menuitem" data-action="open">開く</button>
+    <button type="button" role="menuitem" data-action="edit">情報を編集</button>
+    <button type="button" role="menuitem" data-action="export">PDF を書き出す</button>
+    <div class="menu-sep" role="separator"></div>
+    <button type="button" role="menuitem" class="menu-danger" data-action="delete">削除</button>`;
+  document.body.appendChild(menu);
+  const items = [...menu.querySelectorAll('[role="menuitem"]')];
+  const anchor = opts.anchorEl || null;
+  const mw = menu.offsetWidth;
+  const mh = menu.offsetHeight;
+  const pad = 8;
+  let left = opts.x ?? 0;
+  let top = opts.y ?? 0;
+  if (opts.anchorPosition && anchor) {
+    const r = anchor.getBoundingClientRect();
+    left = r.right - mw;
+    top = r.bottom + 4;
+  }
+  left = Math.min(Math.max(pad, left), Math.max(pad, window.innerWidth - mw - pad));
+  top = Math.min(Math.max(pad, top), Math.max(pad, window.innerHeight - mh - pad));
+  menu.style.left = `${left}px`;
+  menu.style.top = `${top}px`;
+  if (anchor) anchor.setAttribute('aria-expanded', 'true');
+  const onDocPointer = (ev) => { if (!menu.contains(ev.target)) closeContextMenu(); };
+  const onDocKey = (ev) => {
+    if (ev.key === 'Escape') {
+      ev.preventDefault();
+      ev.stopPropagation();
+      closeContextMenu();
+      anchor?.focus();
+    }
+  };
+  const onResize = () => closeContextMenu();
+  const cleanup = () => {
+    document.removeEventListener('pointerdown', onDocPointer, true);
+    document.removeEventListener('keydown', onDocKey, true);
+    window.removeEventListener('resize', onResize);
+    if (anchor && anchor.isConnected) anchor.setAttribute('aria-expanded', 'false');
+  };
+  ctxMenu = { el: menu, cleanup };
+  document.addEventListener('pointerdown', onDocPointer, true);
+  document.addEventListener('keydown', onDocKey, true);
+  window.addEventListener('resize', onResize);
+  menu.addEventListener('keydown', (ev) => {
+    const idx = items.indexOf(document.activeElement);
+    if (ev.key === 'ArrowDown') {
+      ev.preventDefault();
+      items[(idx + 1 + items.length) % items.length]?.focus();
+    } else if (ev.key === 'ArrowUp') {
+      ev.preventDefault();
+      items[(idx - 1 + items.length) % items.length]?.focus();
+    } else if (ev.key === 'Home') {
+      ev.preventDefault();
+      items[0]?.focus();
+    } else if (ev.key === 'End') {
+      ev.preventDefault();
+      items[items.length - 1]?.focus();
+    } else if (ev.key === 'Tab') {
+      closeContextMenu();
+    }
+  });
+  menu.addEventListener('click', (ev) => {
+    const btn = ev.target.closest('[role="menuitem"]');
+    if (!btn) return;
+    const action = btn.getAttribute('data-action');
+    closeContextMenu();
+    if (action === 'open') {
+      location.hash = `#/doc/${encodeURIComponent(book.id)}/0`;
+    } else if (action === 'edit') {
+      openBookEditModal(book);
+    } else if (action === 'export') {
+      openExportModal(book);
+    } else if (action === 'delete') {
+      openConfirmModal({
+        title: '蔵書を削除',
+        message: `「${book.title}」を削除しますか？この操作は取り消せません。`,
+        confirmLabel: '削除する',
+        onConfirm: async () => {
+          await api(`/api/v1/books/${encodeURIComponent(book.id)}`, { method: 'DELETE' });
+          state.books = state.books.filter((b) => b.id !== book.id);
+          state.hits = state.hits.filter((h) => h.book_id !== book.id);
+          await renderLibrary();
+        },
+      });
+    }
+  });
+  items[0]?.focus({ preventScroll: true });
+}
+
+function folderOptionsHtml(nodes, selectedId, depth = 0, parentPath = '') {
+  return (nodes || []).map((f) => {
+    const path = parentPath ? `${parentPath} / ${f.name}` : f.name;
+    const indent = depth ? '\u3000'.repeat(depth) : '';
+    const selected = f.id === selectedId ? ' selected' : '';
+    return `<option value="${esc(f.id)}"${selected}>${esc(indent + path)}</option>${folderOptionsHtml(f.children, selectedId, depth + 1, path)}`;
+  }).join('');
+}
+
+function openBookEditModal(book) {
+  const backdrop = document.createElement('div');
+  backdrop.className = 'modal-backdrop';
+  backdrop.innerHTML = `
+    <div class="modal edit-modal" role="dialog" aria-modal="true" aria-labelledby="edit-modal-title">
+      <h2 id="edit-modal-title">情報を編集</h2>
+      <form id="edit-book-form">
+        <label for="edit-title">タイトル（必須）</label>
+        <input id="edit-title" type="text" required value="${esc(book.title)}">
+        <label for="edit-author">著者</label>
+        <input id="edit-author" type="text" value="${esc(book.author || '')}">
+        <label for="edit-folder">フォルダ</label>
+        <select id="edit-folder">
+          <option value=""${!book.folder_id ? ' selected' : ''}>ルート（フォルダなし）</option>
+          ${folderOptionsHtml(state.folders, book.folder_id)}
+        </select>
+        <label for="edit-tags">タグ（カンマ区切り）</label>
+        <input id="edit-tags" type="text" value="${esc((book.tags || []).join(', '))}">
+        <dl class="info-list readonly-info">
+          <div><dt>ページ数</dt><dd id="edit-page-count">${book.page_count}</dd></div>
+          <div><dt>source_kind</dt><dd id="edit-source-kind">${esc(book.source_kind || '—')}</dd></div>
+          <div><dt>作成日時</dt><dd id="edit-created-at" title="${esc(book.created_at || '')}">${esc(formatDate(book.created_at))}</dd></div>
+        </dl>
+        <div class="error" id="edit-error" role="alert"></div>
+        <div class="actions">
+          <button id="edit-cancel" type="button">キャンセル</button>
+          <button id="edit-save" type="submit" class="primary">保存</button>
+        </div>
+      </form>
+    </div>`;
+  document.body.appendChild(backdrop);
+  let closed = false;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    document.removeEventListener('keydown', onKey, true);
+    backdrop.remove();
+  };
+  const onKey = (ev) => {
+    if (ev.key === 'Escape') {
+      ev.preventDefault();
+      close();
+    }
+  };
+  document.addEventListener('keydown', onKey, true);
+  backdrop.addEventListener('click', (ev) => { if (ev.target === backdrop) close(); });
+  document.getElementById('edit-cancel').addEventListener('click', close);
+  document.getElementById('edit-book-form').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const errEl = document.getElementById('edit-error');
+    errEl.textContent = '';
+    const title = document.getElementById('edit-title').value.trim();
+    const author = document.getElementById('edit-author').value.trim();
+    const folderId = document.getElementById('edit-folder').value || null;
+    const tags = splitTags(document.getElementById('edit-tags').value);
+    if (!title) {
+      errEl.textContent = 'タイトルを入力してください';
+      document.getElementById('edit-title').focus();
+      return;
+    }
+    const saveBtn = document.getElementById('edit-save');
+    saveBtn.disabled = true;
+    try {
+      await api(`/api/v1/books/${encodeURIComponent(book.id)}`, {
+        method: 'PATCH',
+        body: { title, author, folder_id: folderId, tags },
+      });
+      close();
+      await renderLibrary();
+    } catch (e) {
+      errEl.textContent = e.message || '保存に失敗しました';
+      saveBtn.disabled = false;
+    }
+  });
+  document.getElementById('edit-title').focus();
+}
+
+function openExportModal(book) {
+  const backdrop = document.createElement('div');
+  backdrop.className = 'modal-backdrop';
+  backdrop.innerHTML = `
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="export-modal-title">
+      <h2 id="export-modal-title">PDF を書き出す</h2>
+      <p>${esc(book.title)}</p>
+      <div class="progress"><div id="export-progress"></div></div>
+      <div class="muted" id="export-status">準備中…</div>
+      <div class="error" id="export-error" role="alert"></div>
+      <div class="actions">
+        <button id="export-close" type="button">キャンセル</button>
+      </div>
+    </div>`;
+  document.body.appendChild(backdrop);
+  let closed = false;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    document.removeEventListener('keydown', onKey, true);
+    backdrop.remove();
+  };
+  const onKey = (ev) => {
+    if (ev.key === 'Escape') {
+      ev.preventDefault();
+      close();
+    }
+  };
+  document.addEventListener('keydown', onKey, true);
+  backdrop.addEventListener('click', (ev) => { if (ev.target === backdrop) close(); });
+  document.getElementById('export-close').addEventListener('click', close);
+  (async () => {
+    try {
+      const job = await api(`/api/v1/books/${encodeURIComponent(book.id)}/exports`, {
+        method: 'POST', body: { annotations: false },
+      });
+      for (;;) {
+        if (closed) return;
+        const j = await api(`/api/v1/jobs/${encodeURIComponent(job.job_id)}`);
+        if (closed) return;
+        const pct = Number.isFinite(Number(j.progress)) ? Number(j.progress) : 0;
+        document.getElementById('export-progress').style.width = `${Math.max(0, Math.min(100, pct))}%`;
+        if (j.state === 'done') {
+          document.getElementById('export-status').textContent = '完了しました';
+          triggerDownload(`/api/v1/exports/${encodeURIComponent(job.job_id)}/file`);
+          document.getElementById('export-close').textContent = '閉じる';
+          break;
+        }
+        if (j.state === 'failed') throw new Error(j.error || '書き出しに失敗しました');
+        document.getElementById('export-status').textContent = `書き出し中… ${pct}%`;
+        await new Promise((r) => setTimeout(r, 1000));
+      }
+    } catch (e) {
+      if (closed) return;
+      document.getElementById('export-error').textContent = e.message || String(e);
+      document.getElementById('export-status').textContent = '失敗しました';
+      document.getElementById('export-close').textContent = '閉じる';
+    }
+  })();
+}
+
+function openConfirmModal({ title, message, confirmLabel = 'OK', onConfirm }) {
+  const backdrop = document.createElement('div');
+  backdrop.className = 'modal-backdrop';
+  backdrop.innerHTML = `
+    <div class="modal confirm-modal" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
+      <h2 id="confirm-title">${esc(title)}</h2>
+      <p class="confirm-message">${esc(message)}</p>
+      <div class="error" id="confirm-error" role="alert"></div>
+      <div class="actions">
+        <button id="confirm-cancel" type="button">キャンセル</button>
+        <button id="confirm-ok" type="button" class="danger">${esc(confirmLabel)}</button>
+      </div>
+    </div>`;
+  document.body.appendChild(backdrop);
+  const cancelBtn = document.getElementById('confirm-cancel');
+  const okBtn = document.getElementById('confirm-ok');
+  const errEl = document.getElementById('confirm-error');
+  let closed = false;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    document.removeEventListener('keydown', onKey, true);
+    backdrop.remove();
+  };
+  const onKey = (ev) => {
+    if (ev.key === 'Escape') {
+      ev.preventDefault();
+      close();
+    }
+  };
+  document.addEventListener('keydown', onKey, true);
+  backdrop.addEventListener('click', (ev) => { if (ev.target === backdrop) close(); });
+  cancelBtn.addEventListener('click', close);
+  okBtn.addEventListener('click', async () => {
+    errEl.textContent = '';
+    okBtn.disabled = true;
+    cancelBtn.disabled = true;
+    try {
+      await onConfirm();
+      close();
+    } catch (e) {
+      errEl.textContent = e.message || String(e);
+      okBtn.disabled = false;
+      cancelBtn.disabled = false;
+    }
+  });
+  cancelBtn.focus();
 }
 
 function openUploadModal(file) {
@@ -383,7 +900,7 @@ function openUploadModal(file) {
     </div>`;
   document.body.appendChild(backdrop);
   const $ = (id) => document.getElementById(id);
-  let aborted = false, paused = false, uploadId = null, offset = 0;
+  let aborted = false, paused = false, uploadId = null, offset = 0, closed = false;
   let resumeWaiters = [];
   const waitIfPaused = () => new Promise((resolve) => {
     const check = () => { if (!paused || aborted) resolve(); else resumeWaiters.push(resolve); };
@@ -393,15 +910,27 @@ function openUploadModal(file) {
     const pct = total ? Math.min(100, Math.round(done / total * 100)) : 0;
     $('up-progress').style.width = pct + '%';
   };
-  $('up-cancel').addEventListener('click', async () => {
+  const closeModal = async () => {
+    if (closed) return;
+    closed = true;
     aborted = true;
     paused = false;
     resumeWaiters.forEach((r) => r());
+    document.removeEventListener('keydown', onKey, true);
     if (uploadId) {
       try { await api(`/api/v1/uploads/${encodeURIComponent(uploadId)}`, { method: 'DELETE' }); } catch {}
     }
     backdrop.remove();
-  });
+  };
+  const onKey = (ev) => {
+    if (ev.key === 'Escape') {
+      ev.preventDefault();
+      closeModal();
+    }
+  };
+  document.addEventListener('keydown', onKey, true);
+  backdrop.addEventListener('click', (ev) => { if (ev.target === backdrop) closeModal(); });
+  $('up-cancel').addEventListener('click', closeModal);
   $('up-pause').addEventListener('click', () => {
     paused = !paused;
     $('up-pause').textContent = paused ? '再開' : '一時停止';
@@ -497,14 +1026,15 @@ async function renderViewer(bookId, page) {
   document.title = `${book.title} - nekono-library`;
   const total = book.page_count;
   const imgUrl = `/api/v1/books/${encodeURIComponent(bookId)}/pages/${page}/image?w=1600`;
-  const textLines = (pageData.text || '').split('\n');
   const annotations = pageData.elements || [];
   root.innerHTML = `
-    ${topbarHtml(`
-      <a href="#/" style="text-decoration:none">← 蔵書一覧</a>
-      <span class="muted">${esc(book.title)}</span>
+    ${topbarHtml()}
+    <div class="viewer-toolbar">
+      <a href="#/" class="back-link">← 蔵書一覧</a>
+      <span class="viewer-title">${esc(book.title)}</span>
+      <span class="spacer"></span>
       <button id="export-btn">書き出し PDF</button>
-    `)}
+    </div>
     <div class="viewer">
       <aside class="viewer-side">
         <h2>目次</h2>
@@ -630,7 +1160,7 @@ async function renderViewer(bookId, page) {
         await new Promise((r) => setTimeout(r, 1000));
         const j = await api(`/api/v1/jobs/${encodeURIComponent(job.job_id)}`);
         if (j.state === 'done') {
-          window.location.href = `/api/v1/exports/${encodeURIComponent(job.job_id)}/file`;
+          triggerDownload(`/api/v1/exports/${encodeURIComponent(job.job_id)}/file`);
           break;
         }
         if (j.state === 'failed') throw new Error(j.error || '書き出しに失敗しました');
@@ -646,6 +1176,7 @@ async function renderViewer(bookId, page) {
 }
 
 window.addEventListener('hashchange', () => {
+  closeContextMenu();
   if (state.me?.authenticated) route();
 });
 if ('serviceWorker' in navigator) {

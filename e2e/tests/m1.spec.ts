@@ -1,4 +1,4 @@
-import { test, expect, Page, BrowserContext } from '@playwright/test';
+import { test, expect, Page } from '@playwright/test';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -37,7 +37,6 @@ async function waitForPageImage(page: Page, expectedPage: number) {
   });
 }
 
-
 async function waitAnnotationSaved(page: Page) {
   await expect(page.locator('#annot-status')).toHaveAttribute('data-pending', '0');
   await expect(page.locator('#annot-status')).toContainText('保存済み');
@@ -63,7 +62,7 @@ async function paintedPixels(page: Page): Promise<number> {
 }
 
 test.describe('M1 browser E2E', () => {
-  test('login, passkey registration/login, upload, search, viewer, export', async ({ page, context }) => {
+  test('login, settings, passkey, upload, filters, view toggle, context menu, search, viewer, annotation, export, delete', async ({ page, context }) => {
     const cdp = await context.newCDPSession(page);
     await cdp.send('WebAuthn.enable');
     const { authenticatorId } = await cdp.send('WebAuthn.addVirtualAuthenticator', {
@@ -78,10 +77,6 @@ test.describe('M1 browser E2E', () => {
     });
     expect(authenticatorId).toBeTruthy();
 
-    page.on('dialog', async (dialog) => {
-      await dialog.accept('E2E Key');
-    });
-
     // 1) Password login form with password-manager friendly attributes.
     await page.goto('/');
     const usernameInput = page.locator('input[name="username"]');
@@ -93,12 +88,40 @@ test.describe('M1 browser E2E', () => {
     await usernameInput.fill(USERNAME);
     await passwordInput.fill(PASSWORD);
     await page.click('#login-form button[type="submit"]');
+
+    // Top bar is cleaned up: brand + icon-only settings/logout, floating + upload in library.
+    await expect(page.locator('#upload-button')).toBeVisible();
+    const brand = page.locator('.topbar .brand');
+    await expect(brand).toHaveAttribute('href', '#/');
+    await expect(brand).toHaveAttribute('aria-label', 'nekono-library');
+    await expect(brand).toHaveAttribute('title', 'nekono-library');
+    await expect(brand.locator('img')).toHaveAttribute('src', '/icon.svg');
+    await expect(page.locator('.topbar')).not.toContainText('nekono-library');
+    await expect(page.locator('.topbar #register-passkey')).toHaveCount(0);
+    await expect(page.locator('.topbar #upload-button')).toHaveCount(0);
+    await expect(page.locator('#settings-button')).toHaveAttribute('aria-label', '設定');
+    await expect(page.locator('#settings-button')).toHaveAttribute('title', '設定');
+    await expect(page.locator('#logout')).toHaveAttribute('aria-label', 'ログアウト');
+    await expect(page.locator('#logout')).toHaveAttribute('title', 'ログアウト');
+    await expect(page.locator('.topbar button:not([aria-label])')).toHaveCount(0);
+    await expect(page.locator('#upload-button')).toHaveAttribute('aria-label', 'アップロード');
+    await expect(page.locator('#upload-button')).toHaveText('+');
+
+    // 2) Settings screen: username, passkey list, add with label, and delete.
+    await page.click('#settings-button');
+    await expect(page).toHaveURL(/#\/settings$/);
+    await expect(page.locator('#settings-username')).toHaveText(USERNAME);
+    await expect(page.locator('#settings-back')).toBeVisible();
+    await page.fill('#passkey-label', 'E2E Key');
+    await page.click('#register-passkey');
+    await expect(page.locator('#passkey-status')).toContainText('追加しました');
+    await expect(page.locator('#passkey-list')).toContainText('E2E Key');
+    await expect(page.locator('.passkey-item')).toHaveCount(1);
+
+    await page.click('#settings-back');
     await expect(page.locator('#upload-button')).toBeVisible();
 
-    // 2) Register a passkey via CDP virtual authenticator, logout, and log in with passkey.
-    await expect(page.locator('#register-passkey')).toHaveText('パスキーを登録');
-    await page.click('#register-passkey');
-    await expect(page.locator('#register-passkey')).toHaveText('パスキーを追加');
+    // Logout via icon, then log in with the registered passkey.
     await page.click('#logout');
     await expect(page.locator('#passkey-login')).toBeVisible();
     await expect(page.locator('input[name="password"]')).toHaveCount(0);
@@ -149,6 +172,29 @@ test.describe('M1 browser E2E', () => {
     await expect(page.locator('.book-card .title')).toHaveText('E2E スキャン本');
     await page.locator('button[data-folder]').filter({ hasText: 'すべて' }).click();
     await expect(page.locator('.book-card')).toHaveCount(2);
+
+    // 5) View toggle (grid <-> list) with localStorage persistence and keyboard menu.
+    await page.click('#view-list');
+    await expect(page.locator('#book-list')).toBeVisible();
+    await expect(page.locator('.book-row')).toHaveCount(2);
+    expect(await page.evaluate(() => localStorage.getItem('nekono-library-view'))).toBe('list');
+    const pdfRow = page.locator('.book-row').filter({ hasText: 'E2E PDF 本' });
+    await expect(pdfRow).toContainText('E2E 著者');
+    await expect(pdfRow).toContainText(/\d+ ページ/);
+    await expect(pdfRow).toContainText('e2e-pdf');
+    await expect(pdfRow.locator('img.book-thumb')).toBeVisible();
+    const rowMenuBtn = pdfRow.locator('.book-menu-btn');
+    await expect(rowMenuBtn).toHaveAttribute('aria-haspopup', 'menu');
+    await rowMenuBtn.click();
+    await expect(page.locator('#book-context-menu')).toBeVisible();
+    await expect(page.locator('#book-context-menu [role="menuitem"]')).toHaveCount(4);
+    await page.keyboard.press('ArrowDown');
+    expect(await page.evaluate(() => document.activeElement?.getAttribute('data-action'))).toBe('edit');
+    await page.keyboard.press('Escape');
+    await expect(page.locator('#book-context-menu')).toHaveCount(0);
+    await page.click('#view-grid');
+    await expect(page.locator('#book-grid')).toBeVisible();
+    expect(await page.evaluate(() => localStorage.getItem('nekono-library-view'))).toBe('grid');
 
     // Search via /api/v1/search, showing snippet and viewer_url.
     await page.fill('#search-input', 'e2e-searchterm');
@@ -317,7 +363,7 @@ test.describe('M1 browser E2E', () => {
     await page.waitForFunction(() => document.getElementById('annot-count')?.getAttribute('data-count') === '3');
     expect(await paintedPixels(page)).toBeGreaterThan(100);
 
-    // 5) Export annotated-free PDF and verify the download.
+    // 6) Export annotated-free PDF from the viewer and verify the download.
     const downloadPromise = page.waitForEvent('download', { timeout: 60_000 });
     await page.click('#export-btn');
     const download = await downloadPromise;
@@ -328,7 +374,97 @@ test.describe('M1 browser E2E', () => {
     expect(bytes.subarray(0, 5).toString()).toBe('%PDF-');
     expect(bytes.length).toBeGreaterThan(300);
 
-    // Logout must tear down annotation polling and focus/visibility/online listeners.
+    // 7) Back to the library and use the card context menu to edit metadata.
+    await page.goto('/');
+    await expect(page.locator('#book-grid')).toBeVisible();
+    const pdfCard = page.locator('.book-card').filter({ hasText: 'E2E PDF 本' });
+    await expect(pdfCard).toBeVisible();
+    const pdfId = await pdfCard.getAttribute('data-book-id');
+    expect(pdfId).toBeTruthy();
+    await pdfCard.click({ button: 'right', position: { x: 40, y: 40 } });
+    await expect(page.locator('#book-context-menu')).toBeVisible();
+    await page.locator('#book-context-menu [data-action="edit"]').click();
+    await expect(page.locator('.edit-modal')).toBeVisible();
+    await expect(page.locator('#edit-source-kind')).toHaveText('pdf');
+    await expect(page.locator('#edit-page-count')).toHaveText(/\d+/);
+    await expect(page.locator('#edit-created-at')).not.toHaveText('—');
+    await expect(page.locator('#edit-folder option').filter({ hasText: 'E2E / PDF' })).toHaveCount(1);
+    await page.fill('#edit-title', 'E2E PDF 本 改');
+    await page.fill('#edit-author', 'E2E 著者 改');
+    await page.selectOption('#edit-folder', '');
+    await page.fill('#edit-tags', 'e2e-pdf, 編集済み');
+    await page.click('#edit-save');
+    await expect(page.locator('.edit-modal')).toHaveCount(0);
+    const updatedCard = page.locator('.book-card').filter({ hasText: 'E2E PDF 本 改' });
+    await expect(updatedCard).toBeVisible();
+    const updatedBook = await page.request.get(`${BASE_URL}/api/v1/books/${pdfId}`);
+    expect(updatedBook.status()).toBe(200);
+    const updatedBody = await updatedBook.json();
+    expect(updatedBody.title).toBe('E2E PDF 本 改');
+    expect(updatedBody.author).toBe('E2E 著者 改');
+    expect(updatedBody.folder_id).toBeNull();
+    expect(updatedBody.tags).toEqual(['e2e-pdf', '編集済み']);
+
+    // Edit modal closes on Escape and outside click.
+    await updatedCard.locator('.book-menu-btn').click();
+    await page.locator('#book-context-menu [data-action="edit"]').click();
+    await expect(page.locator('.edit-modal')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.locator('.edit-modal')).toHaveCount(0);
+    await updatedCard.locator('.book-menu-btn').click();
+    await page.locator('#book-context-menu [data-action="edit"]').click();
+    await expect(page.locator('.edit-modal')).toBeVisible();
+    await page.locator('.modal-backdrop').click({ position: { x: 5, y: 5 } });
+    await expect(page.locator('.edit-modal')).toHaveCount(0);
+
+    // 8) Context menu export (progress -> download) and delete from list mode.
+    await page.click('#view-list');
+    await expect(page.locator('#book-list')).toBeVisible();
+    const updatedRow = page.locator('.book-row').filter({ hasText: 'E2E PDF 本 改' });
+    await expect(updatedRow).toBeVisible();
+    await updatedRow.click({ button: 'right' });
+    const contextDownloadPromise = page.waitForEvent('download', { timeout: 60_000 });
+    await page.locator('#book-context-menu [data-action="export"]').click();
+    await expect(page.locator('#export-status')).toBeVisible();
+    const contextDownload = await contextDownloadPromise;
+    expect(contextDownload.suggestedFilename()).toMatch(/\.pdf$/);
+    const contextPath = await contextDownload.path();
+    expect(contextPath).toBeTruthy();
+    const contextBytes = await fs.readFile(contextPath as string);
+    expect(contextBytes.subarray(0, 5).toString()).toBe('%PDF-');
+    await expect(page.locator('#export-status')).toContainText('完了');
+    await page.click('#export-close');
+    await expect(page.locator('#export-close')).toHaveCount(0);
+
+    await updatedRow.click({ button: 'right' });
+    await page.locator('#book-context-menu [data-action="delete"]').click();
+    await expect(page.locator('.confirm-modal')).toBeVisible();
+    await page.click('#confirm-ok');
+    await expect(page.locator('.book-card')).toHaveCount(1);
+    await expect(page.locator('.book-card').filter({ hasText: 'E2E PDF 本 改' })).toHaveCount(0);
+    const deletedBook = await page.request.get(`${BASE_URL}/api/v1/books/${pdfId}`);
+    expect(deletedBook.status()).toBe(404);
+
+    // 9) Settings passkey deletion after all passkey-login assertions are done.
+    await page.click('#settings-button');
+    await expect(page.locator('#settings-username')).toHaveText(USERNAME);
+    const keyItem = page.locator('.passkey-item').filter({ hasText: 'E2E Key' });
+    await expect(keyItem).toBeVisible();
+    await keyItem.locator('[data-delete-passkey]').click();
+    await expect(page.locator('.confirm-modal')).toBeVisible();
+    await page.click('#confirm-ok');
+    await expect(page.locator('.passkey-item')).toHaveCount(0);
+    await expect(page.locator('#passkey-list')).not.toContainText('E2E Key');
+    await expect(page.locator('#passkey-status')).toContainText('削除しました');
+
+    // 10) Logout from the viewer must tear down annotation polling and listeners.
+    await page.click('#settings-back');
+    await expect(page.locator('.book-card')).toHaveCount(1);
+    const scanCard = page.locator('.book-card').filter({ hasText: 'E2E スキャン本' });
+    await scanCard.locator('.book-card-link').click();
+    await page.waitForURL(/#\/doc\/.+\/0$/);
+    await waitForPageImage(page, 1);
+    await page.waitForFunction(() => document.getElementById('annot-drawing')?.getAttribute('data-ready') === '1');
     const bookRequests: string[] = [];
     let trackRequests = false;
     page.on('request', (req) => {
