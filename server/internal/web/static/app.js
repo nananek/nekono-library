@@ -12,6 +12,7 @@ const VIEW_KEY = 'nekono-library-view';
 function loadView() {
   try { return localStorage.getItem(VIEW_KEY) === 'list' ? 'list' : 'grid'; } catch { return 'grid'; }
 }
+let renderSeq = 0;
 const state = {
   me: null,
   route: null,
@@ -293,16 +294,19 @@ function passkeyListHtml(passkeys) {
 }
 
 async function renderSettings() {
+  const version = ++renderSeq;
   document.title = '設定 - nekono-library';
   let passkeys = [];
   try {
     const data = await api('/api/v1/auth/passkeys');
     passkeys = data.passkeys || [];
   } catch (e) {
+    if (version !== renderSeq) return;
     root.innerHTML = `${topbarHtml()}<div class="loading">読み込みに失敗しました: ${esc(e.message)}</div>`;
     bindTopbar();
     return;
   }
+  if (version !== renderSeq) return;
   root.innerHTML = `
     ${topbarHtml()}
     <main class="settings-page">
@@ -428,6 +432,7 @@ function bookCardHtml(b) {
 }
 
 async function renderLibrary() {
+  const version = ++renderSeq;
   document.title = 'nekono-library';
   closeContextMenu();
   const params = new URLSearchParams();
@@ -461,10 +466,12 @@ async function renderLibrary() {
       tags = t.tags || [];
     }
   } catch (e) {
+    if (version !== renderSeq) return;
     root.innerHTML = `${topbarHtml()}<div class="loading">読み込みに失敗しました: ${esc(e.message)}</div>`;
     bindTopbar();
     return;
   }
+  if (version !== renderSeq) return;
   state.books = books; state.folders = folders; state.tags = tags; state.hits = hits;
   const gridPressed = state.view === 'grid';
   root.innerHTML = `
@@ -922,10 +929,10 @@ function openUploadModal(file) {
     paused = false;
     resumeWaiters.forEach((r) => r());
     document.removeEventListener('keydown', onKey, true);
+    backdrop.remove();
     if (deleteUpload && uploadId && !completedBookId) {
       try { await api(`/api/v1/uploads/${encodeURIComponent(uploadId)}`, { method: 'DELETE' }); } catch {}
     }
-    backdrop.remove();
   };
   const onKey = (ev) => {
     if (ev.key === 'Escape') {
@@ -936,9 +943,9 @@ function openUploadModal(file) {
   document.addEventListener('keydown', onKey, true);
   backdrop.addEventListener('click', (ev) => { if (ev.target === backdrop) closeModal(); });
   $('up-cancel').addEventListener('click', () => closeModal());
-  $('up-open').addEventListener('click', async () => {
+  $('up-open').addEventListener('click', () => {
     const bookId = completedBookId;
-    await closeModal({ deleteUpload: false });
+    closeModal({ deleteUpload: false });
     if (bookId) location.hash = `#/doc/${encodeURIComponent(bookId)}/0`;
   });
   $('up-pause').addEventListener('click', () => {
@@ -1027,6 +1034,7 @@ function outlineHtml(nodes, current) {
 }
 
 async function renderViewer(bookId, page) {
+  const version = ++renderSeq;
   let book, pageData, outline;
   try {
     [book, pageData, outline] = await Promise.all([
@@ -1035,10 +1043,12 @@ async function renderViewer(bookId, page) {
       api(`/api/v1/books/${encodeURIComponent(bookId)}/outline`),
     ]);
   } catch (e) {
+    if (version !== renderSeq) return;
     root.innerHTML = `${topbarHtml()}<div class="loading">ページを開けません: ${esc(e.message)} <a href="#/">蔵書一覧へ</a></div>`;
     bindTopbar();
     return;
   }
+  if (version !== renderSeq) return;
   document.title = `${book.title} - nekono-library`;
   const total = book.page_count;
   const imgUrl = `/api/v1/books/${encodeURIComponent(bookId)}/pages/${page}/image?w=1600`;
