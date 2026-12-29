@@ -39,6 +39,10 @@ const WIDTH_RANGES = {
 };
 const LONG_PRESS_MS = 450;
 const LONG_PRESS_MOVE_PX = 8;
+const SWIPE_MIN_DISTANCE_PX = 60;
+const SWIPE_HORIZONTAL_RATIO = 1.5;
+const SWIPE_MAX_DURATION_MS = 900;
+const TOOL_NAMES = ['pen', 'marker', 'text', 'eraser', 'hand'];
 
 function isHexColor(value) {
   return /^#[0-9a-f]{6}$/i.test(String(value || ''));
@@ -119,7 +123,7 @@ function loadDefaultTextFont() {
   try { return localStorage.getItem(TEXT_FONT_KEY) === 'serif' ? 'serif' : 'sans'; } catch { return 'sans'; }
 }
 
-export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements, onDataChanged }) {
+export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements, onDataChanged, initialTool, onToolChange, onSwipePage }) {
   const $ = (id) => document.getElementById(id);
   const notifyDataChanged = () => {
     try { onDataChanged?.(); } catch { /* ignore callback errors */ }
@@ -135,6 +139,7 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
   const undoBtn = $('annot-undo');
   const redoBtn = $('annot-redo');
   const paletteEl = $('annot-palette');
+  const paletteGroupEl = $('annot-palette-group');
   const widthPresetsEl = $('annot-width-presets');
   const slotPopover = $('annot-slot-popover');
   const fontFamilyInput = $('annot-font-family');
@@ -162,9 +167,10 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
   const pageHeight = Number(pageData?.height_pt) > 0 ? Number(pageData.height_pt) : 842;
 
   const savedAnnotationSettings = loadAnnotationSettings();
+  const startTool = TOOL_NAMES.includes(initialTool) ? initialTool : 'hand';
   const editor = {
     elements: new Map((elements || []).filter((el) => el && el.id).map((el) => [el.id, el])),
-    tool: 'pen',
+    tool: startTool,
     color: savedAnnotationSettings.colors.pen[savedAnnotationSettings.colorSlots.pen],
     toolColors: {
       pen: [...savedAnnotationSettings.colors.pen],
@@ -176,7 +182,7 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
       marker: [...savedAnnotationSettings.widths.marker],
     },
     toolWidthSlots: { ...savedAnnotationSettings.widthSlots },
-    lastDrawTool: 'pen',
+    lastDrawTool: startTool === 'marker' ? 'marker' : 'pen',
     width: savedAnnotationSettings.widths.pen[savedAnnotationSettings.widthSlots.pen],
     fontSize: 16,
     textFont: loadDefaultTextFont(),
@@ -321,6 +327,10 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
     return editor.lastDrawTool === 'marker' ? 'marker' : 'pen';
   }
 
+  function drawOptionsVisible() {
+    return editor.tool === 'pen' || editor.tool === 'marker';
+  }
+
   function normalizeHex(value) {
     const hex = String(value || '').trim().toLowerCase();
     return /^#[0-9a-f]{6}$/.test(hex) ? hex : '';
@@ -349,6 +359,17 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
       colorSlots: { ...editor.toolColorSlots },
       widthSlots: { ...editor.toolWidthSlots },
     });
+  }
+
+  function clearDrawOptionsDOM() {
+    if (paletteEl) {
+      paletteEl.innerHTML = '';
+      delete paletteEl.dataset.key;
+    }
+    if (widthPresetsEl) {
+      widthPresetsEl.innerHTML = '';
+      delete widthPresetsEl.dataset.key;
+    }
   }
 
   function syncColorUI() {
@@ -579,7 +600,14 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
     }
     if (undoBtn) undoBtn.disabled = editor.undoStack.length === 0;
     if (redoBtn) redoBtn.disabled = editor.redoStack.length === 0;
+    const showDrawOptions = drawOptionsVisible();
+    if (paletteGroupEl) paletteGroupEl.classList.toggle('hidden', !showDrawOptions);
+    if (widthPresetsEl) widthPresetsEl.classList.toggle('hidden', !showDrawOptions);
+    toolbar?.querySelectorAll('.annot-options-divider').forEach((el) => {
+      el.classList.toggle('hidden', !showDrawOptions);
+    });
     if (textSizeControl) textSizeControl.classList.toggle('hidden', editor.tool !== 'text');
+    if (toolbar) toolbar.dataset.activeTool = editor.tool;
     toolbar?.querySelectorAll('[data-tool]').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.tool === editor.tool);
       btn.setAttribute('aria-pressed', btn.dataset.tool === editor.tool ? 'true' : 'false');
@@ -1567,6 +1595,26 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
     syncTextToolbarControls();
   }
 
+  function handSwipeDirection(active, ev) {
+    if (active.pointerType !== 'touch') return 0;
+    const dx = ev.clientX - active.startX;
+    const dy = ev.clientY - active.startY;
+    const elapsed = performance.now() - (active.startTime || 0);
+    const absX = Math.abs(dx);
+    const absY = Math.abs(dy);
+    if (elapsed > SWIPE_MAX_DURATION_MS) return 0;
+    if (absX < SWIPE_MIN_DISTANCE_PX) return 0;
+    if (absX <= absY * SWIPE_HORIZONTAL_RATIO) return 0;
+    const scroller = active.scroller;
+    const maxScrollLeft = scroller ? Math.max(0, scroller.scrollWidth - scroller.clientWidth) : 0;
+    const noPanRoom = !scroller || maxScrollLeft <= 1;
+    const atBoundary = dx < 0
+      ? active.scrollLeft >= maxScrollLeft - 1
+      : active.scrollLeft <= 1;
+    if (!noPanRoom && !atBoundary) return 0;
+    return dx < 0 ? 1 : -1;
+  }
+
   function abortActivePointer() {
     const active = editor.active;
     if (!active) return;
@@ -1628,6 +1676,7 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
         pointerType: ev.pointerType,
         startX: ev.clientX,
         startY: ev.clientY,
+        startTime: performance.now(),
         scroller,
         scrollLeft: scroller ? scroller.scrollLeft : 0,
         scrollTop: scroller ? scroller.scrollTop : 0,
@@ -1796,7 +1845,11 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
     if (!active || active.pointerId !== ev.pointerId) return;
     ev.preventDefault();
     if (active.mode === 'pan') {
+      const swipeDirection = handSwipeDirection(active, ev);
       abortActivePointer();
+      if (swipeDirection !== 0) {
+        try { onSwipePage?.(swipeDirection); } catch { /* ignore callback errors */ }
+      }
       return;
     }
     if (active.mode === 'text-move') {
@@ -1832,7 +1885,7 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
   }
 
   function setTool(tool) {
-    if (!['pen', 'marker', 'text', 'eraser', 'hand'].includes(tool)) return;
+    if (!TOOL_NAMES.includes(tool)) return;
     if (tool !== 'text') {
       if (editor.textEditing) finishInlineEditing();
       editor.selectedTextId = null;
@@ -1844,10 +1897,15 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
       editor.width = toolWidth(tool);
     }
     closeSlotPopover();
-    syncColorUI();
-    syncWidthUI();
+    if (drawOptionsVisible()) {
+      syncColorUI();
+      syncWidthUI();
+    } else {
+      clearDrawOptionsDOM();
+    }
     syncTextToolbarControls();
     updateUI();
+    try { onToolChange?.(tool); } catch { /* ignore callback errors */ }
   }
 
   // --- event bindings ---
@@ -2056,10 +2114,17 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
   }, { signal });
 
   // --- initialize ---
-  editor.color = toolColor('pen');
-  editor.width = toolWidth('pen');
-  syncColorUI();
-  syncWidthUI();
+  if (startTool === 'pen' || startTool === 'marker') {
+    editor.lastDrawTool = startTool;
+    editor.color = toolColor(startTool);
+    editor.width = toolWidth(startTool);
+    syncColorUI();
+    syncWidthUI();
+  } else {
+    editor.color = toolColor('pen');
+    editor.width = toolWidth('pen');
+    clearDrawOptionsDOM();
+  }
   syncTextToolbarControls();
   if (document.fonts?.load) {
     Promise.allSettled([

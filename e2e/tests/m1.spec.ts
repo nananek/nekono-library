@@ -365,7 +365,9 @@ test.describe('M1 browser E2E', () => {
     releaseHighImage();
     await expect(pageImage).toHaveAttribute('data-quality', 'high', { timeout: 15_000 });
     await expect(pageImage).toHaveAttribute('src', /\/pages\/0\/image\?w=1600$/);
-    await expect.poll(async () => pageImage.evaluate((el: HTMLImageElement) => el.naturalWidth)).toBeGreaterThan(lowNaturalWidth);
+    await expect.poll(async () => pageImage.evaluate((el: HTMLImageElement) => el.naturalWidth)).toBeGreaterThanOrEqual(1590);
+    const highNaturalWidth = await pageImage.evaluate((el: HTMLImageElement) => el.naturalWidth);
+    expect(highNaturalWidth).toBeLessThanOrEqual(1610);
     const layoutAfterHigh = await fitMetrics(page);
     expect(Math.abs(layoutAfterHigh.wrap.width - layoutBeforeHigh.wrap.width)).toBeLessThanOrEqual(1);
     expect(Math.abs(layoutAfterHigh.wrap.height - layoutBeforeHigh.wrap.height)).toBeLessThanOrEqual(1);
@@ -833,6 +835,9 @@ test.describe('M1 browser E2E', () => {
     await expect(page.locator('#annot-count')).toHaveAttribute('data-count', '3');
     await page.waitForFunction(() => document.getElementById('annot-drawing')?.getAttribute('data-ready') === '1');
     expect(await paintedPixels(page)).toBeGreaterThan(100);
+    await expect(page.locator('[data-tool="hand"]')).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.locator('#annot-palette-group')).toBeHidden();
+    await page.click('[data-tool="pen"]');
     await expect(page.locator('#annot-palette [data-color-slot="1"]')).toHaveAttribute('aria-pressed', 'true');
     await expect(page.locator('#annot-width-presets [data-width-slot="2"]')).toHaveAttribute('data-width-value', '10');
 
