@@ -38,6 +38,7 @@ nekono-library は、PDF と GoodNotes 6 の `.goodnotes` を同じ蔵書とし�
 | スキャン本の取り込み | トップに `meta.json` を置いた ZIP（画像は JPEG / PNG、OCR テキストと単語 bbox は任意）を `source_kind=images` として同じページモデルに入れる |
 | 階層とタグ | `folders` のツリーと `tags` の多対多。検索の絞り込みに使う |
 | 全文検索 | PGroonga でページ本文を索引。手書き認識とテキストボックスも対象にする |
+| OCR テキストの修正 | ページ単位の API と、ドキュメント単位の承認付き MCP ツールでテキスト層だけを直す。背景の PDF と画像は変えない |
 | GoodNotes 互換の書き込み | ペン・マーカー・テキストボックス・消しゴムの操作系を提供し、PDF に焼き込む |
 | PDF 互換のアウトライン | 目次を DB のツリーで保持し、PDF のしおりとして読み書きする |
 | 書き出し | PDF（注釈あり・なし）。`.goodnotes` 書き出しは行わない |
@@ -106,7 +107,8 @@ nekono-library は、PDF と GoodNotes 6 の `.goodnotes` を同じ蔵書とし�
 | `books` | `id`, `title`, `author`, `folder_id`, `source_kind`(pdf/goodnotes/images), `sha256`, `page_count`, `cover_path`, `lang`, `meta`(jsonb), `deleted_at`, `created_at`, `updated_at` | 書誌。`sha256` で重複取込を防ぐ。削除は `deleted_at` を立てる |
 | `folders` | `id`, `parent_id`, `name`, `sort_key` | 任意深さの階層。兄弟間で名前一意 |
 | `tags` / `book_tags` | `id`, `name` / `book_id`, `tag_id` | タグと多対多 |
-| `pages` | `book_id`, `idx`, `width_pt`, `height_pt`, `bg_ref`(jsonb), `text`, `search_text`, `text_source`, `words`(jsonb) | ページ寸法、本文、検索用の正規化文字列、単語 bbox（PDF pt、`[off, len, x, y, w, h]`） |
+| `pages` | `book_id`, `idx`, `width_pt`, `height_pt`, `bg_ref`(jsonb), `text`, `search_text`, `text_source`, `text_revision`, `words`(jsonb) | ページ寸法、本文、検索用の正規化文字列、単語 bbox（PDF pt、`[off, len, x, y, w, h]`） |
+| `page_text_revisions` | `book_id`, `page_idx`, `revision`, `text`, `search_text`, `words`(jsonb), `source`, `created_by`, `created_at` | テキスト層の履歴。初回取込と手修正を残す |
 | `elements` | `book_id`, `page_idx`, `elem_id`, `kind`, `data`(jsonb), `lww_counter`, `lww_hash`, `deleted`, `updated_at` | 注釈の現在状態 |
 | `ops` | `cursor`(bigserial), `op_id`(uuid, unique), `book_id`, `page_idx`, `elem_id`, `kind`, `payload`(jsonb), `counter`, `hash`, `device_id`, `ts` | 追記専用の操作ログ。クライアント同期のカーソル |
 | `outlines` | `book_id`, `node_id`, `parent_id`, `title`, `page_idx`, `sort_key` | 目次のツリー |
@@ -118,7 +120,7 @@ nekono-library は、PDF と GoodNotes 6 の `.goodnotes` を同じ蔵書とし�
 | `auth_challenges` | `id`, `kind`, `challenge`, `user_id`, `expires_at`, `used_at` | 登録・ログインのチャレンジ。1回限り |
 | `sessions` | `id`, `token_hash`, `user_id`, `created_at`, `expires_at`, `last_seen_at`, `revoked_at`, `user_agent` | 人間のセッション。トークンはハッシュ保存 |
 | `agent_tokens` | `id`, `name`, `token_hash`, `scopes`, `created_at`, `last_used_at`, `revoked_at` | エージェント用トークン。ハッシュ保存 |
-| `approvals` | `id`, `tool`, `args`(jsonb), `args_hash`, `summary`(jsonb), `state`(pending/approved/denied/expired/executed/failed), `requested_by`, `decided_at`, `decided_by`, `expires_at`, `result`(jsonb) | エージェントの編集・削除の承認依頼 |
+| `approvals` | `id`, `tool`, `scope_type`, `scope_id`, `args`(jsonb), `args_hash`, `summary`(jsonb), `state`(pending/approved/denied/expired/executed/failed), `requested_by`, `decided_at`, `decided_by`, `expires_at`, `result`(jsonb) | エージェントの編集・削除の承認依頼 |
 | `audit_log` | `id`, `actor_type`, `actor`, `action`, `target`, `detail`(jsonb), `created_at` | 承認と実行の履歴 |
 
 ID は UUID、時刻は `timestamptz`、構造化データは `jsonb` で持つ。
@@ -274,7 +276,10 @@ book.zip
 - 参照されたページ画像が存在し、JPEG か PNG としてデコードでき、画素数の上限に収まることを確認する。宣言された `width_pt` と実際の寸法の食い違いは警告に留める。
 - `outline` の `page` がページ数の範囲内であることを確認する。
 
-保存先は、ページ画像を1枚ずつ `assets/<sha256>` に置きます。ZIP 自体は取込後に消します。OCR テキストと単語 bbox は `pages.text` / `search_text` / `words` に入れ、PDF と同じく PGroonga で検索します。テキストの無いページは検索対象外です。`.goodnotes` のときと同じく、表紙とページ画像は要求時に描画して `app-cache` に置きます。
+- ページのテキスト層は後から修正できます。背景の PDF やページ画像は変えず、検索とテキスト選択に使う `pages.text` / `search_text` を更新します。
+- 修正は `page_text_revisions` に履歴として残します。初回取込のテキストも revision 1 として保存し、任意のリビジョンへ戻せます。
+- `words`（単語 bbox）は本文と対応している間だけ使います。テキストを直して `words` を渡さなかった場合は無効にし、そのページのヒット矩形はページ単位にします。単語 bbox を更新する場合は本文の文字数に合うことを検証します。
+- 保存先は、ページ画像を1枚ずつ `assets/<sha256>` に置きます。ZIP 自体は取込後に消します。OCR テキストと単語 bbox は `pages.text` / `search_text` / `words` に入れ、PDF と同じく PGroonga で検索します。テキストの無いページは検索対象外です。`.goodnotes` のときと同じく、表紙とページ画像は要求時に描画して `app-cache` に置きます。
 
 ## 7. 検索
 
@@ -334,7 +339,10 @@ iPad PWA での Apple Pencil のマーキングを快適にすることを目標
 | `POST /uploads/{id}/complete` | メタデータを付けて取込を開始。ジョブ ID を返す |
 | `DELETE /uploads/{id}` | アップロードを中止する |
 | `GET /books/{id}` / `PATCH` / `DELETE` | 書誌取得、タイトル・フォルダ・タグの更新、削除 |
-| `GET /books/{id}/pages/{n}` | ページ寸法、本文、単語 bbox、注釈スナップショット |
+| `GET /books/{id}/pages/{n}` | ページ寸法、本文、単語 bbox、注釈スナップショット、`text_revision` |
+| `PATCH /books/{id}/pages/{n}/text` | OCR テキスト層を更新。`text`, `words?`, `revision`（楽観ロック）を送る。`search_text` を更新して再検索可能にする |
+| `GET /books/{id}/pages/{n}/text/revisions` | テキスト層の履歴一覧 |
+| `POST /books/{id}/pages/{n}/text/restore` | 指定したリビジョンへ戻す |
 | `GET /books/{id}/pages/{n}/image?w=1600&v={etag}` | 背景ページ画像。`v` 付きで不変キャッシュ |
 | `GET /books/{id}/offline-manifest?w=1600` | オフライン保存用のページ一覧、画像 URL と ETag、本文、目次、注釈カーソル |
 | `GET /books/{id}/outline` / `PUT` | 目次の取得と更新 |
@@ -397,14 +405,16 @@ iPad PWA での Apple Pencil のマーキングを快適にすることを目標
 | `delete_folder` | `id`, `recursive?` | 削除 | 要 |
 | `update_document` | `doc_id`, `title?`, `author?`, `folder_id?`, `tags?` | 編集 | 要 |
 | `update_outline` | `doc_id`, `outline` | 編集 | 要 |
+| `update_document_text` | `doc_id`, `pages: [{page, text, words?, revision}]` | 編集（テキスト層） | 要（ドキュメント単位） |
 | `delete_document` | `doc_id` | 削除 | 要 |
 
 - 削除は論理削除で、後から復元できます。中身があるフォルダを消すときは `recursive: true` が要り、承認画面に削除対象の冊数とサブフォルダ数を出します。
+- 承認の単位はドキュメントです。`update_document_text` は1冊分の複数ページの修正を1つの承認依頼にまとめます。承認画面には変更するページ数と、各ページの変更前後のテキスト、文字数の変化を出します。承認後は1トランザクションで適用し、どれかのページで `revision` が食い違ったら依頼全体を失敗させます。ページごとに承認依頼を分けません。
 - 新規作成と取込は承認不要です。MCP からの取込は `create_upload` で枠を作り、エージェントが HTTP の `PUT /uploads/{id}` でバイトを送り、`import_document` でメタデータを付けて開始します。ファイルサイズと全体の容量上限を守らせます。
 
 ### 12.3 承認の流れ
 
-1. エージェントが編集・削除のツールを呼ぶと、サーバーは引数を検証し、変更前と変更後の差分（対象書籍の一覧、リネーム、タグの増減など）を `approvals` に保存します。この時点では何も変更しません。
+1. エージェントが編集・削除のツールを呼ぶと、サーバーは引数を検証し、変更前と変更後の差分（対象書籍の一覧、リネーム、タグの増減、ページごとのテキスト変更など）を `approvals` に保存します。この時点では何も変更しません。`scope_type` と `scope_id` にドキュメントなどの単位を記録します。
 2. MCP の戻り値は `{approval_id, status: "pending"}` です。承認の有効期限は 15 分とします。
 3. `app` は SSE で Web/PWA に承認待ちを通知します。画面の「承認待ち」一覧に差分が表示され、人間が承認または却下します。
 4. 承認時にサーバーが引数のハッシュを照合し、対象がまだ存在するかを再検証してから、1回だけ実行します。結果は `executed` または `failed` として記録し、`audit_log` に残します。
@@ -430,7 +440,7 @@ iPad PWA での Apple Pencil のマーキングを快適にすることを目標
 - 画面構成と操作は既存ビューアを引き継ぎ、画面遷移は `#/`、`#/lib/{folder}`、`#/doc/{id}/{page}` のハッシュルートにします。現在ページと続きから読む位置を URL に持たせます。
 - ページ描画はサーバーが返す背景画像を使い、テキスト選択は `words` を使った透明テキスト層で行います。
 - 注釈は Canvas または SVG のオーバーレイに描きます。入力はポインターイベントで受け、描画は 8.1 の2層 Canvas 方式にします。ページめくりはキーボード、左右スワイプ、下部バーで行い、表示は「全体表示」と「幅に合わせる」を切り替えられます。
-- 画面は蔵書一覧（フォルダ、タグ、検索）、ビューア（ページめくり、目次、注釈）、書き出しの3つです。蔵書一覧に承認待ちの件数と承認画面、アップロードを置きます。ファイルをフォルダへドラッグ＆ドロップするとメタデータ入力が開き、取り込み先の階層を選べます。
+- 画面は蔵書一覧（フォルダ、タグ、検索）、ビューア（ページめくり、目次、注釈）、書き出しの3つです。蔵書一覧に承認待ちの件数と承認画面、アップロードを置きます。ファイルをフォルダへドラッグ＆ドロップするとメタデータ入力が開き、取り込み先の階層を選べます。ビューアのページメニューから OCR テキストを編集でき、変更前後を見比べて保存します。
 - ログイン画面はユーザー名とパスワードの通常のフォーム（`username` / `password`、`autocomplete` 属性付き）で、パスワードマネージャが保存できるようにします。初回ログイン後にパスキーの登録を促し、登録済みなら以降はパスキーでログインします。パスキーがある間はパスワード欄を出しません。セッションは HttpOnly・Secure・SameSite の Cookie で持ちます。
 - Service Worker でアプリ本体をキャッシュします。背景ページ画像は `?v=<etag>&w=` の不変 URL で Cache Storage に保存し、一度取ったページは再取得しません。
 - 本文、単語 bbox、目次、注釈スナップショット、未同期の操作は IndexedDB に保存します。
@@ -623,6 +633,8 @@ UniPDF が AGPL-3.0 なので、リポジトリは AGPL-3.0 で公開します�
 - 保存済みの冊を機内モードで開き、ページをめくり、注釈を書いて同期できるか。再起動後も未同期キューが残り、オンライン復帰で二重登録されずに反映されるか。
 - ページ画像を一度取得した冊を再度開いたとき、背景画像を再取得しないか。容量上限とオフライン保存の削除が効くか。
 - スキャン本 ZIP の正常系（JPEG / PNG、OCR あり・なし、目次あり）と、破損・パストラバーサル・巨大展開の拒否を確かめる。
+- OCR テキストを修正すると `search_text` と検索結果が更新され、`words` を渡さなかったページのヒット矩形はページ単位に落ちること。古い `revision` での更新が競合として拒否されること。履歴から元に戻せること。
+- MCP の `update_document_text` が、ページ数にかかわらずドキュメント単位の承認依頼1件になり、承認後に複数ページが一括で反映されること。どれかのページの `revision` が古いと依頼全体が失敗すること。
 - 大容量の `.goodnotes` を分割アップロードし、途中で止めて再開でき、メタデータとフォルダを指定して取り込めるか。MCP の `create_upload` と `import_document` でも同じ流れが通るか。
 - アップロードと取込の完了後に一時ファイルと受領したファイルが消え、背景 PDF やページ画像が `assets/` に残るか。PDF の背景を画像に焼き直していないか。
 - 元の `.pdf` / `.goodnotes` / ZIP が無い状態でも、取り込み済みの本を閲覧・検索・注釈・PDF 書き出しできるか。
@@ -631,8 +643,8 @@ UniPDF が AGPL-3.0 なので、リポジトリは AGPL-3.0 で公開します�
 ## 18. マイルストーン
 
 1. **M1**: Go サーバーの骨格、PostgreSQL スキーマ、オブジェクトストレージ接続、UDS 配線と Tailscale/Caddy、ユーザー名＋パスワードのログインとパスキー登録、アップロード API とフォーム、`.goodnotes` / PDF / スキャン本 ZIP 取込、PGroonga 検索 API、PWA 閲覧
-2. **M2**: 注釈モデルと操作ログ同期、ペン・マーカー・テキスト・消しゴム、PDF 書き出し（注釈あり・なし）、目次
-3. **M3**: MCP ツール公開。読み取りツールと、承認付きの蔵書管理ツール、アップロードツール（`create_upload` / `import_document`）、Web UI の承認画面、エージェント用トークンの発行と失効
+2. **M2**: 注釈モデルと操作ログ同期、ペン・マーカー・テキスト・消しゴム、PDF 書き出し（注釈あり・なし）、目次、OCR テキスト層の修正
+3. **M3**: MCP ツール公開。読み取りツールと、承認付きの蔵書管理ツール、アップロードツール（`create_upload` / `import_document`）、テキスト層の修正（`update_document_text`）、Web UI の承認画面、エージェント用トークンの発行と失効
 4. **M4**: Flutter（Android / Linux）。背景ページのローカルキャッシュ、オフライン保存、操作キュー同期
 5. **M5**: PWA のオフライン保存とキャッシュ、バックアップ手順、回帰テスト
 
