@@ -29,9 +29,10 @@ go.work.sum
 # env file
 .env
 
-# deploy secrets and runtime data
-deploy/secret/*.env
+# deploy runtime data, secrets and local config
 deploy/volumes/
+deploy/secret/
+deploy/config/*.env
 
 # Editor/IDE
 # .idea/
