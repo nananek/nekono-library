@@ -153,3 +153,75 @@ type Hit struct {
 func ViewerURL(bookID string, page int) string {
 	return fmt.Sprintf("#/doc/%s/%d", bookID, page)
 }
+
+type Device struct {
+	ID       string    `json:"id"`
+	Name     string    `json:"name"`
+	LastSeen time.Time `json:"last_seen"`
+}
+
+type LWW struct {
+	Counter int64  `json:"counter"`
+	Hash    string `json:"hash"`
+}
+
+// CompareLWW orders operations by counter, hash, then device ID. A positive
+// result means a wins over b.
+func CompareLWW(counterA int64, hashA, deviceA string, counterB int64, hashB, deviceB string) int {
+	if counterA != counterB {
+		if counterA > counterB {
+			return 1
+		}
+		return -1
+	}
+	if hashA != hashB {
+		if hashA > hashB {
+			return 1
+		}
+		return -1
+	}
+	if deviceA != deviceB {
+		if deviceA > deviceB {
+			return 1
+		}
+		return -1
+	}
+	return 0
+}
+
+type OpInput struct {
+	OpID        string
+	PageIdx     int
+	ElemID      string
+	Kind        string
+	Element     json.RawMessage
+	ElementKind string
+	LWW         LWW
+	DeviceID    string
+}
+
+type OpWinner struct {
+	Counter  int64  `json:"counter"`
+	Hash     string `json:"hash"`
+	DeviceID string `json:"device_id"`
+	Deleted  bool   `json:"deleted"`
+}
+
+type OpResult struct {
+	OpID   string    `json:"op_id"`
+	Cursor int64     `json:"cursor"`
+	Status string    `json:"status"`
+	Winner *OpWinner `json:"winner,omitempty"`
+}
+
+type ChangeOp struct {
+	Cursor   int64           `json:"cursor"`
+	OpID     string          `json:"op_id"`
+	PageIdx  int             `json:"page_idx"`
+	ElemID   string          `json:"elem_id"`
+	Kind     string          `json:"kind"`
+	Element  json.RawMessage `json:"element,omitempty"`
+	LWW      LWW             `json:"lww"`
+	DeviceID string          `json:"device_id"`
+	TS       time.Time       `json:"ts"`
+}
