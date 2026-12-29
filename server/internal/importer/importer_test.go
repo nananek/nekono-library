@@ -713,3 +713,97 @@ func TestParseBV41PackedLineApproximation(t *testing.T) {
 		t.Fatalf("width=%v", width)
 	}
 }
+
+func TestGoodNotesSharedPDFAttachmentReadOnce(t *testing.T) {
+	pdfData := buildTwoPagePDF()
+	docUUID := "DOC-SHARED"
+	attObj := "ATT-SHARED-PDF"
+	fileUUID := "shared-pdf-file"
+	var events [][]byte
+	attPayload := append(pbFieldBytes(1, []byte(attObj)), pbFieldBytes(2, []byte(fileUUID))...)
+	attPayload = append(attPayload, pbFieldVarint(5, uint64(len(pdfData)))...)
+	attPayload = append(attPayload, pbFieldBytes(6, []byte(docUUID))...)
+	attPayload = append(attPayload, pbFieldBytes(12, append(pbFieldVarint(1, 1), pbFieldVarint(2, 2)...))...)
+	events = append(events, gnEventRecord(6, attObj, attPayload))
+	for i, orig := range []int{1, 2, 1} {
+		pageUUID := fmt.Sprintf("PAGE-SHARED-%d", i+1)
+		entryUUID := fmt.Sprintf("ENTRY-SHARED-%d", i+1)
+		pagePayload := append(pbFieldBytes(1, []byte(docUUID)), pbFieldBytes(2, []byte(pageUUID))...)
+		pagePayload = append(pagePayload, pbFieldBytes(4, []byte(attObj))...)
+		pagePayload = append(pagePayload, pbFieldVarint(5, uint64(orig))...)
+		events = append(events, gnEventRecord(2, pageUUID, pagePayload))
+		entryPayload := append(pbFieldBytes(1, []byte(docUUID)), pbFieldBytes(2, []byte(entryUUID))...)
+		entryPayload = append(entryPayload, pbFieldBytes(3, lwwString(pageUUID, 1))...)
+		entryPayload = append(entryPayload, pbFieldBytes(4, lwwString(fmt.Sprintf("000%d", i+1), 1))...)
+		events = append(events, gnEventRecord(54, entryUUID, entryPayload))
+	}
+	idxData := pbDelimited(events...)
+	zipPath := writeZip(t, map[string][]byte{
+		"index.events.pb":         idxData,
+		"attachments/" + fileUUID: pdfData,
+	})
+	oldLimit := maxZipTotalUnpacked
+	defer func() { maxZipTotalUnpacked = oldLimit }()
+	maxZipTotalUnpacked = int64(len(idxData) + len(pdfData) + 16)
+	book, err := ParseGoodNotes(context.Background(), zipPath, newMemSink())
+	if err != nil {
+		t.Fatalf("ParseGoodNotes with shared PDF: %v", err)
+	}
+	if len(book.Pages) != 3 {
+		t.Fatalf("pages=%d want 3", len(book.Pages))
+	}
+	if !strings.Contains(book.Pages[0].Text, "Page One") || !strings.Contains(book.Pages[1].Text, "Page Two") || !strings.Contains(book.Pages[2].Text, "Page One") {
+		t.Fatalf("unexpected texts: %q / %q / %q", book.Pages[0].Text, book.Pages[1].Text, book.Pages[2].Text)
+	}
+}
+
+func TestGoodNotesSharedImageAttachmentReadOnce(t *testing.T) {
+	imgData := makeImage(t, "png", 20, 20)
+	docUUID := "DOC-SHARED-IMG"
+	attObj := "ATT-SHARED-IMG"
+	fileUUID := "shared-img-file"
+	var events [][]byte
+	attPayload := append(pbFieldBytes(1, []byte(attObj)), pbFieldBytes(2, []byte(fileUUID))...)
+	attPayload = append(attPayload, pbFieldVarint(5, uint64(len(imgData)))...)
+	attPayload = append(attPayload, pbFieldBytes(6, []byte(docUUID))...)
+	events = append(events, gnEventRecord(6, attObj, attPayload))
+	for i := 0; i < 3; i++ {
+		pageUUID := fmt.Sprintf("PAGE-IMG-%d", i+1)
+		entryUUID := fmt.Sprintf("ENTRY-IMG-%d", i+1)
+		pagePayload := append(pbFieldBytes(1, []byte(docUUID)), pbFieldBytes(2, []byte(pageUUID))...)
+		pagePayload = append(pagePayload, pbFieldBytes(4, []byte(attObj))...)
+		pagePayload = append(pagePayload, pbFieldVarint(5, 1)...)
+		dim := append(pbFieldFixed32(1, 110), pbFieldFixed32(2, 110)...)
+		pagePayload = append(pagePayload, pbFieldBytes(8, dim)...)
+		events = append(events, gnEventRecord(2, pageUUID, pagePayload))
+		entryPayload := append(pbFieldBytes(1, []byte(docUUID)), pbFieldBytes(2, []byte(entryUUID))...)
+		entryPayload = append(entryPayload, pbFieldBytes(3, lwwString(pageUUID, 1))...)
+		entryPayload = append(entryPayload, pbFieldBytes(4, lwwString(fmt.Sprintf("000%d", i+1), 1))...)
+		events = append(events, gnEventRecord(54, entryUUID, entryPayload))
+	}
+	idxData := pbDelimited(events...)
+	zipPath := writeZip(t, map[string][]byte{
+		"index.events.pb":         idxData,
+		"attachments/" + fileUUID: imgData,
+	})
+	oldLimit := maxZipTotalUnpacked
+	defer func() { maxZipTotalUnpacked = oldLimit }()
+	maxZipTotalUnpacked = int64(len(idxData) + len(imgData) + 16)
+	sink := newMemSink()
+	book, err := ParseGoodNotes(context.Background(), zipPath, sink)
+	if err != nil {
+		t.Fatalf("ParseGoodNotes with shared image: %v", err)
+	}
+	if len(book.Pages) != 3 {
+		t.Fatalf("pages=%d want 3", len(book.Pages))
+	}
+	for i, p := range book.Pages {
+		ref := p.BgRef.(map[string]any)
+		if ref["kind"] != "image" || ref["object_key"] == "" {
+			t.Fatalf("page %d bg_ref=%+v", i, ref)
+		}
+	}
+	if len(sink.files) != 1 {
+		t.Fatalf("expected one cached image asset, got %d", len(sink.files))
+	}
+}

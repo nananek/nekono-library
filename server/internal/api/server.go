@@ -933,6 +933,25 @@ func (s *Server) finalizeMultipartPrefix(ctx context.Context, u model.Upload) er
 }
 
 func (s *Server) writeStagedObject(ctx context.Context, key string, offset int64, data []byte) error {
+	info, statErr := s.blobs.Stat(ctx, key)
+	if errors.Is(statErr, storage.ErrNotFound) && offset == 0 {
+		return s.blobs.Put(ctx, key, bytes.NewReader(data), int64(len(data)), "application/octet-stream")
+	}
+	if statErr != nil && !errors.Is(statErr, storage.ErrNotFound) {
+		return statErr
+	}
+	// Fast path for the common sequential-append pattern: stream the old object
+	// and the new chunk together without a local temporary file.
+	if statErr == nil && info.Size == offset {
+		rc, err := s.blobs.Get(ctx, key)
+		if err != nil {
+			return err
+		}
+		size := offset + int64(len(data))
+		err = s.blobs.Put(ctx, key, io.MultiReader(rc, bytes.NewReader(data)), size, "application/octet-stream")
+		rc.Close()
+		return err
+	}
 	tmp, err := os.CreateTemp("", "library-upload-*")
 	if err != nil {
 		return err
@@ -1033,11 +1052,14 @@ func (s *Server) handleCompleteUpload(w http.ResponseWriter, r *http.Request, _ 
 		sort.Slice(spans, func(i, j int) bool { return spans[i].off < spans[j].off })
 		var cur int64
 		for _, sp := range spans {
-			if sp.off != cur {
+			if sp.off > cur {
 				writeError(w, http.StatusConflict, "incomplete_upload", "uploaded byte ranges are not contiguous")
 				return
 			}
-			cur += sp.size
+			end := sp.off + sp.size
+			if end > cur {
+				cur = end
+			}
 		}
 		if cur != u.Size {
 			writeError(w, http.StatusConflict, "incomplete_upload", "received size does not match declared size")

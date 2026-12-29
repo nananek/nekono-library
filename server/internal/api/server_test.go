@@ -840,6 +840,7 @@ func TestUploadSwitchesFromMultipartToStagedObject(t *testing.T) {
 		{0, "0123456789"},
 		{10, "abcde"},
 		{15, "fghij"},
+		{0, "AB"}, // retry an overlapping range already covered by the former multipart part
 	} {
 		rr := e.request(t, "PUT", "/api/v1/uploads/"+id+"?offset="+fmt.Sprint(step.off), []byte(step.data), cookie)
 		if rr.Code != 200 {
@@ -862,7 +863,36 @@ func TestUploadSwitchesFromMultipartToStagedObject(t *testing.T) {
 	}
 	got, _ := io.ReadAll(rc)
 	rc.Close()
-	if string(got) != "0123456789abcdefghij" {
+	if string(got) != "AB23456789abcdefghij" {
+		t.Fatalf("object=%q", got)
+	}
+}
+
+func TestUploadSequentialStagedAppend(t *testing.T) {
+	e := newTestEnv(t)
+	cookie := e.login(t)
+	rr := e.request(t, "POST", "/api/v1/uploads", map[string]any{"filename": "seq.bin", "size": 10}, cookie)
+	if rr.Code != 201 {
+		t.Fatalf("create status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	id := decodeBody(t, rr)["upload_id"].(string)
+	// Both chunks are shorter than chunk_size and non-final, forcing staged mode.
+	if rr = e.request(t, "PUT", "/api/v1/uploads/"+id+"?offset=0", []byte("hello"), cookie); rr.Code != 200 {
+		t.Fatalf("put0 status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	if rr = e.request(t, "PUT", "/api/v1/uploads/"+id+"?offset=5", []byte("world"), cookie); rr.Code != 200 {
+		t.Fatalf("put5 status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	if rr = e.request(t, "POST", "/api/v1/uploads/"+id+"/complete", map[string]any{"title": "Seq"}, cookie); rr.Code != 202 {
+		t.Fatalf("complete status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	rc, err := e.blobs.Get(context.Background(), "uploads/"+id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := io.ReadAll(rc)
+	rc.Close()
+	if string(got) != "helloworld" {
 		t.Fatalf("object=%q", got)
 	}
 }

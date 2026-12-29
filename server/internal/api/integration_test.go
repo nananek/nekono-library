@@ -184,6 +184,58 @@ func TestIntegrationUploadRestartWithS3(t *testing.T) {
 	if len(big) != uploadChunkSize+5 || string(big[len(big)-5:]) != "tail!" || big[0] != 'm' || big[uploadChunkSize-1] != 'm' {
 		t.Fatalf("multipart object size=%d tail=%q", len(big), big[max(0, len(big)-5):])
 	}
+	// 3) Multipart -> staged switch with S3, overlapping retry, and restart.
+	size3 := uploadChunkSize + 5
+	srv5 := newServer(t.TempDir())
+	w = req(srv5, "POST", "/api/v1/uploads", []byte(`{"filename":"switch.bin","size":`+strconv.Itoa(size3)+`}`))
+	if w.Code != 201 {
+		t.Fatalf("create switch upload: %d %s", w.Code, w.Body.String())
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &up); err != nil {
+		t.Fatal(err)
+	}
+	if w := req(srv5, "PUT", "/api/v1/uploads/"+up.ID+"?offset=0", chunk); w.Code != 200 {
+		t.Fatalf("put aligned part: %d %s", w.Code, w.Body.String())
+	}
+	// Nonaligned chunk after a multipart part forces conversion to staged object.
+	if w := req(srv5, "PUT", "/api/v1/uploads/"+up.ID+"?offset="+strconv.Itoa(uploadChunkSize+2), []byte("xyz")); w.Code != 200 {
+		t.Fatalf("put nonaligned after part: %d %s", w.Code, w.Body.String())
+	}
+	u, err = store.GetUpload(ctx, up.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.MultipartID != uploadStagedMode {
+		t.Fatalf("expected staged mode after conversion, got %q", u.MultipartID)
+	}
+	srv6 := newServer(t.TempDir())
+	if w := req(srv6, "PUT", "/api/v1/uploads/"+up.ID+"?offset="+strconv.Itoa(uploadChunkSize), []byte("42")); w.Code != 200 {
+		t.Fatalf("put gap after conversion restart: %d %s", w.Code, w.Body.String())
+	}
+	// Retry an overlapping range covered by the former multipart part.
+	if w := req(srv6, "PUT", "/api/v1/uploads/"+up.ID+"?offset=0", []byte("MMMMM")); w.Code != 200 {
+		t.Fatalf("put overlapping retry: %d %s", w.Code, w.Body.String())
+	}
+	if w := req(srv6, "POST", "/api/v1/uploads/"+up.ID+"/complete", []byte(`{"title":"Switch"}`)); w.Code != 202 {
+		t.Fatalf("complete converted upload: %d %s", w.Code, w.Body.String())
+	}
+	rc, err = blobs.Get(ctx, storage.UploadKey(up.ID))
+	if err != nil {
+		t.Fatalf("converted object missing: %v", err)
+	}
+	converted, _ := io.ReadAll(rc)
+	rc.Close()
+	if len(converted) != size3 || string(converted[:5]) != "MMMMM" || string(converted[size3-5:]) != "42xyz" {
+		t.Fatalf("converted object size=%d prefix=%q tail=%q", len(converted), converted[:min(5, len(converted))], converted[max(0, len(converted)-5):])
+	}
+
+}
+
+func min(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
 }
 
 func max(a, b int) int {

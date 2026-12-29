@@ -26,12 +26,13 @@ var (
 )
 
 const (
-	maxZipEntries       = 10000
-	maxZipTotalUnpacked = 4 << 30
-	maxZipFileSize      = 1 << 30
-	maxScanImagePixels  = 200_000_000
-	maxMetaSize         = 4 << 20
+	maxZipEntries      = 10000
+	maxZipFileSize     = 1 << 30
+	maxScanImagePixels = 200_000_000
+	maxMetaSize        = 4 << 20
 )
+
+var maxZipTotalUnpacked int64 = 4 << 30
 
 type scanMeta struct {
 	Format   string         `json:"format"`
@@ -100,7 +101,7 @@ func ParseScanZIP(ctx context.Context, zipPath string, sink AssetSink) (*ParsedB
 			return nil, fmt.Errorf("%w: file too large %q", ErrInvalidArchive, name)
 		}
 		total += f.UncompressedSize64
-		if total > maxZipTotalUnpacked {
+		if total > uint64(maxZipTotalUnpacked) {
 			return nil, fmt.Errorf("%w: archive too large", ErrInvalidArchive)
 		}
 		entries[name] = f

@@ -275,6 +275,44 @@ func ParseGoodNotes(ctx context.Context, zipPath string, sink AssetSink) (*Parse
 		return "notes/" + deriveName(entryUUID)
 	}
 
+	type cachedAttachment struct {
+		data  []byte
+		found bool
+		err   error
+	}
+	attachmentBytesCache := map[string]cachedAttachment{}
+	attachmentBytes := func(fpath string) ([]byte, bool, error) {
+		if c, ok := attachmentBytesCache[fpath]; ok {
+			return c.data, c.found, c.err
+		}
+		data, found, err := readEntry(fpath, maxZipFileSize)
+		attachmentBytesCache[fpath] = cachedAttachment{data: data, found: found, err: err}
+		return data, found, err
+	}
+	type cachedImageResult struct {
+		key string
+		w   int
+		h   int
+		err error
+	}
+	imageCache := map[string]cachedImageResult{}
+	processAttachedImage := func(fpath string) (string, int, int, error) {
+		if c, ok := imageCache[fpath]; ok {
+			return c.key, c.w, c.h, c.err
+		}
+		data, found, err := attachmentBytes(fpath)
+		if err == nil && !found {
+			err = fmt.Errorf("attachment %s missing", fpath)
+		}
+		var key string
+		var w, h int
+		if err == nil {
+			key, w, h, err = processScanImage(ctx, fpath, data, sink)
+		}
+		imageCache[fpath] = cachedImageResult{key: key, w: w, h: h, err: err}
+		return key, w, h, err
+	}
+
 	pdfCache := map[string]*pdfpkg.Doc{}
 	assetKeyCache := map[string]string{}
 	processPDF := func(att *gnAttachment) (*pdfpkg.Doc, string, error) {
@@ -282,7 +320,7 @@ func ParseGoodNotes(ctx context.Context, zipPath string, sink AssetSink) (*Parse
 		if d, ok := pdfCache[fpath]; ok {
 			return d, assetKeyCache[fpath], nil
 		}
-		data, found, err := readEntry(fpath, maxZipFileSize)
+		data, found, err := attachmentBytes(fpath)
 		if err != nil {
 			return nil, "", err
 		}
@@ -318,7 +356,7 @@ func ParseGoodNotes(ctx context.Context, zipPath string, sink AssetSink) (*Parse
 			continue
 		}
 		fpath := attachmentPath(att.FileUUID)
-		data, found, err := readEntry(fpath, maxZipFileSize)
+		data, found, err := attachmentBytes(fpath)
 		if err != nil || !found {
 			book.Warnings = append(book.Warnings, fmt.Sprintf("page entry %s missing attachment file %s", e.EntryUUID, fpath))
 			continue
@@ -353,7 +391,7 @@ func ParseGoodNotes(ctx context.Context, zipPath string, sink AssetSink) (*Parse
 			pp.Words = pdfPage.Words
 			builtPage.widthPt, builtPage.heightPt = pp.WidthPt, pp.HeightPt
 		} else {
-			key, wpx, hpx, err := processScanImage(ctx, fpath, data, sink)
+			key, wpx, hpx, err := processAttachedImage(fpath)
 			if err != nil {
 				book.Warnings = append(book.Warnings, fmt.Sprintf("page %d (%s): %v", idx+1, fpath, err))
 				continue
@@ -398,12 +436,7 @@ func ParseGoodNotes(ctx context.Context, zipPath string, sink AssetSink) (*Parse
 		}
 		elems, texts := parseGNNotes(data, bp.idx, bp.heightPt, func(attachmentUUID string) (string, bool) {
 			imgPath := attachmentPath(attachmentUUID)
-			imgData, ok, err := readEntry(imgPath, maxZipFileSize)
-			if err != nil || !ok {
-				return "", false
-			}
-			// Use a stable path-like name for format detection.
-			key, _, _, err := processScanImage(ctx, imgPath, imgData, sink)
+			key, _, _, err := processAttachedImage(imgPath)
 			if err != nil {
 				return "", false
 			}
@@ -1134,7 +1167,7 @@ func safeZipEntries(files []*zip.File) (map[string]*zip.File, error) {
 			return nil, fmt.Errorf("%w: file too large %q", ErrInvalidArchive, name)
 		}
 		total += f.UncompressedSize64
-		if total > maxZipTotalUnpacked {
+		if total > uint64(maxZipTotalUnpacked) {
 			return nil, fmt.Errorf("%w: archive too large", ErrInvalidArchive)
 		}
 		entries[name] = f
