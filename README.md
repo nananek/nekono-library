@@ -24,7 +24,7 @@ deploy/                    docker compose、serve.json、config/（*.env.example
 
 ## セットアップ（Docker Compose）
 
-Docker Compose v2.24 以降が必要です（`env_file` の `format: raw` を使用するため）。
+Docker Compose v2.30 以降が必要です（`env_file` の `format: raw` を使用するため）。
 
 1. 非秘密の設定は `deploy/config/*.env.example` から `deploy/config/*.env` を作り、秘密情報は `deploy/secret/` にファイルを分けて 0600 で置きます。`deploy/volumes/`、`deploy/secret/`、`deploy/config/*.env` は Git の対象外です。
 
