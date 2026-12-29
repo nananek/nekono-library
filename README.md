@@ -122,11 +122,11 @@ docker pull ghcr.io/nananek/nekono-library:latest
 
 ## 注釈同期 API（M2 第1スライス）
 
-注釈は PDF pt の座標（原点左上、y 下向き）で表し、色は RGBA の `[0,1]` です。ストロークの点は `[x, y, pressure?, tiltX?, tiltY?]` の3〜5要素で、筆圧を省略すると `1`、傾きを省略すると `0` として正規化します。`tiltX` / `tiltY` は Pointer Events と同じく -90〜90 の範囲です。3要素の入力は3要素、4要素の入力は4要素（`tiltX` のみ）、5要素の入力は5要素として正規化して保持します。保存する要素は `stroke` / `text` / `image` の3種類で、`id` は操作の `elem_id` と一致する UUID でなければなりません。
+注釈は PDF pt の座標（原点左上、y 下向き）で表し、色は RGBA の `[0,1]` です。ストロークの点は `[x, y, pressure?, tiltX?, tiltY?]` の3〜5要素で、筆圧を省略すると `1`、傾きを省略すると `0` として正規化します。`tiltX` / `tiltY` は Pointer Events と同じく -90〜90 の範囲です。3要素の入力は3要素、4要素の入力は4要素（`tiltX` のみ）、5要素の入力は5要素として正規化して保持します。保存する要素は `stroke` / `text` / `image` の3種類で、`id` は操作の `elem_id` と一致する UUID でなければなりません。テキストの `font` は `sans`（Noto Sans JP）または `serif`（Noto Serif JP）で、省略時は `sans` として正規化します。
 
 ```json
 {"id":"uuid","type":"stroke","tool":"pen","color":[0.1,0.1,0.1,1.0],"width":2.0,"points":[[x,y,0.8]]}
-{"id":"uuid","type":"text","frame":[x,y,w,h],"text":"本文","font_size":10.0,"color":[0,0,0,1],"align":"left"}
+{"id":"uuid","type":"text","frame":[x,y,w,h],"text":"本文","font":"sans","font_size":10.0,"color":[0,0,0,1],"align":"left"}
 {"id":"uuid","type":"image","attachment":"<sha256 hex>","frame":[x,y,w,h]}
 ```
 

@@ -2,6 +2,7 @@ import { initAnnotationEditor } from './annotations.js';
 
 const root = document.getElementById('app');
 let currentAnnotationEditor = null;
+let currentViewerUiAbort = null;
 
 function destroyAnnotationEditor() {
   if (!currentAnnotationEditor) return;
@@ -150,6 +151,7 @@ async function boot() {
 }
 
 function renderLogin() {
+  document.body.classList.remove('viewer-mode');
   const hasPasskeys = !!state.me.has_passkeys;
   root.innerHTML = `
     <div class="login-wrap">
@@ -236,7 +238,10 @@ async function route() {
   if (!state.me?.authenticated) { renderLogin(); return; }
   const r = parseHash();
   state.route = r;
+  document.body.classList.toggle('viewer-mode', r.name === 'viewer');
   destroyAnnotationEditor();
+  currentViewerUiAbort?.abort();
+  currentViewerUiAbort = null;
   if (r.name === 'settings') {
     await renderSettings();
   } else if (r.name === 'viewer') {
@@ -250,10 +255,41 @@ async function route() {
 function topbarHtml() {
   return `
     <header class="topbar">
-      <h1><a class="brand" href="#/" aria-label="nekono-library" title="nekono-library"><img src="/icon.svg" alt="" width="36" height="36"></a></h1>
-      <div class="spacer"></div>
-      <button id="settings-button" type="button" class="icon-button" aria-label="設定" title="設定">${ICON.settings}</button>
-      <button id="logout" type="button" class="icon-button" aria-label="ログアウト" title="ログアウト">${ICON.logout}</button>
+      <div class="topbar-brand"><h1><a class="brand" href="#/" aria-label="nekono-library" title="nekono-library"><img src="/icon.svg" alt="" width="36" height="36"></a></h1></div>
+      <div class="topbar-title"></div>
+      <div class="topbar-actions">
+        <button id="settings-button" type="button" class="icon-button" aria-label="設定" title="設定">${ICON.settings}</button>
+        <button id="logout" type="button" class="icon-button" aria-label="ログアウト" title="ログアウト">${ICON.logout}</button>
+      </div>
+    </header>`;
+}
+
+function viewerTopbarHtml(bookId, book, openBooks) {
+  const items = openBooks.map((b) => {
+    const title = b.title || '無題';
+    const active = b.id === bookId;
+    return `
+      <li class="open-book-item${active ? ' active' : ''}">
+        <a class="open-book-link" href="#/doc/${encodeURIComponent(b.id)}/0"${active ? ' aria-current="page"' : ''}>
+          <span class="open-book-title">${esc(title)}</span>
+          ${b.author ? `<span class="open-book-author">${esc(b.author)}</span>` : ''}
+        </a>
+        <button type="button" class="open-book-close" data-close-open-book="${esc(b.id)}" aria-label="「${esc(title)}」を閉じる" title="「${esc(title)}」を閉じる">×</button>
+      </li>`;
+  }).join('');
+  return `
+    <header class="topbar topbar-viewer">
+      <div class="topbar-brand"><a class="icon-button" id="close-viewer" href="#/" aria-label="蔵書一覧へ" title="蔵書一覧へ">${ICON.chevronLeft}</a></div>
+      <div class="topbar-center">
+        <button type="button" class="viewer-title-btn" id="open-books-btn" aria-haspopup="menu" aria-expanded="false" aria-controls="open-books-menu" title="${esc(book.title)}">
+          <span class="viewer-title-text" id="topbar-title">${esc(book.title)}</span>
+          ${ICON.chevronDown}
+        </button>
+        <div class="open-books-menu hidden" id="open-books-menu" role="menu" aria-label="開いている本">
+          <ul class="open-books-list">${items || '<li class="muted open-books-empty">開いている本はありません</li>'}</ul>
+        </div>
+      </div>
+      <div class="topbar-actions"></div>
     </header>`;
 }
 function bindTopbar() {
@@ -324,6 +360,14 @@ async function renderSettings() {
             <div><dt>ユーザー名</dt><dd id="settings-username">${esc(state.me.username || '')}</dd></div>
           </dl>
         </section>
+        <section class="settings-section" aria-labelledby="editor-heading">
+          <h3 id="editor-heading">エディタ</h3>
+          <label for="settings-default-text-font">テキストの既定フォント</label>
+          <select id="settings-default-text-font" style="max-width:260px">
+            <option value="sans">Noto Sans</option>
+            <option value="serif">Noto Serif</option>
+          </select>
+        </section>
         <section class="settings-section" aria-labelledby="passkeys-heading">
           <h3 id="passkeys-heading">パスキー</h3>
           <div id="passkey-list">${passkeyListHtml(passkeys)}</div>
@@ -340,6 +384,11 @@ async function renderSettings() {
       </div>
     </main>`;
   bindTopbar();
+  const defaultFontSelect = document.getElementById('settings-default-text-font');
+  if (defaultFontSelect) {
+    defaultFontSelect.value = loadDefaultTextFont();
+    defaultFontSelect.addEventListener('change', () => saveDefaultTextFont(defaultFontSelect.value));
+  }
   const errorEl = document.getElementById('passkey-error');
   const statusEl = document.getElementById('passkey-status');
   const renderList = () => {
@@ -1025,6 +1074,80 @@ function openUploadModal(file) {
   });
 }
 
+const OUTLINE_STORAGE_KEY = 'nekono-viewer-outline-collapsed';
+const OPEN_BOOKS_KEY = 'nekono-open-books';
+const OPEN_BOOKS_LIMIT = 30;
+
+function loadOpenBooks() {
+  try {
+    const raw = localStorage.getItem(OPEN_BOOKS_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((b) => b && typeof b.id === 'string' && b.id)
+      .map((b) => ({ id: b.id, title: String(b.title ?? ''), author: String(b.author ?? '') }));
+  } catch {
+    return [];
+  }
+}
+
+function saveOpenBooks(list) {
+  try { localStorage.setItem(OPEN_BOOKS_KEY, JSON.stringify(list)); } catch { /* storage can be unavailable */ }
+}
+
+function rememberOpenBook(book) {
+  const list = loadOpenBooks().filter((b) => b.id !== book.id);
+  list.unshift({ id: book.id, title: String(book.title ?? ''), author: String(book.author ?? '') });
+  const limited = list.slice(0, OPEN_BOOKS_LIMIT);
+  saveOpenBooks(limited);
+  return limited;
+}
+
+function removeOpenBook(id) {
+  const list = loadOpenBooks().filter((b) => b.id !== id);
+  saveOpenBooks(list);
+  return list;
+}
+
+const TEXT_FONT_KEY = 'nekono-default-text-font';
+
+function loadDefaultTextFont() {
+  try { return localStorage.getItem(TEXT_FONT_KEY) === 'serif' ? 'serif' : 'sans'; } catch { return 'sans'; }
+}
+
+function saveDefaultTextFont(font) {
+  try { localStorage.setItem(TEXT_FONT_KEY, font === 'serif' ? 'serif' : 'sans'); } catch { /* storage can be unavailable */ }
+}
+
+Object.assign(ICON, (() => {
+  const wrap = (body) => `<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">${body}</svg>`;
+  return {
+    pen: wrap('<path d="M3 21l3.5-1 11-11a2.1 2.1 0 0 0-3-3l-11 11L3 21z"/><path d="M14 6l4 4"/>'),
+    marker: wrap('<path d="M9 11l-4 4v4h4l4-4"/><path d="M14 4l6 6-8 8-6-6z"/>'),
+    text: wrap('<path d="M4 6h16"/><path d="M12 6v13"/><path d="M8 19h8"/>'),
+    eraser: wrap('<path d="M4 16l9-9 6 6-9 9H7l-3-3z"/><path d="M9 11l6 6"/>'),
+    undo: wrap('<path d="M9 14l-5-5 5-5"/><path d="M4 9h10a6 6 0 0 1 0 12h-3"/>'),
+    redo: wrap('<path d="M15 14l5-5-5-5"/><path d="M20 9H10a6 6 0 0 0 0 12h3"/>'),
+    width: wrap('<circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="1.5"/>'),
+    chevronLeft: wrap('<path d="M15 5l-7 7 7 7"/>'),
+    chevronRight: wrap('<path d="M9 5l7 7-7 7"/>'),
+    chevronDown: wrap('<path d="M6 9l6 6 6-6"/>'),
+    panelLeft: wrap('<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/>'),
+    hand: wrap('<path d="M8 13V5a1.5 1.5 0 0 1 3 0v6"/><path d="M11 11V4a1.5 1.5 0 0 1 3 0v7"/><path d="M14 11V6a1.5 1.5 0 0 1 3 0v8"/><path d="M17 14a1.5 1.5 0 0 1 3 0v1a6 6 0 0 1-6 6h-2a6 6 0 0 1-5-2l-3-4a1.5 1.5 0 0 1 2.4-1.8L8 15"/>'),
+    edit: wrap('<path d="M4 20l3.5-.8 10.2-10.2a2.1 2.1 0 0 0-3-3L4.5 16.2 4 20z"/><path d="M13.5 6.5l3 3"/>'),
+    trash: wrap('<path d="M4 7h16"/><path d="M9 7V4h6v3"/><path d="M6 7l1 13h10l1-13"/><path d="M10 11v5"/><path d="M14 11v5"/>'),
+  };
+})());
+
+function storedOutlineCollapsed() {
+  try {
+    const v = localStorage.getItem(OUTLINE_STORAGE_KEY);
+    if (v === '1') return true;
+    if (v === '0') return false;
+  } catch { /* storage can be unavailable */ }
+  return !!window.matchMedia?.('(max-width: 900px)')?.matches;
+}
+
 function outlineHtml(nodes, current) {
   return (nodes || []).map((n) => `
     <li>
@@ -1053,88 +1176,174 @@ async function renderViewer(bookId, page) {
   const total = book.page_count;
   const imgUrl = `/api/v1/books/${encodeURIComponent(bookId)}/pages/${page}/image?w=1600`;
   const annotations = pageData.elements || [];
+  const outlineCollapsed = storedOutlineCollapsed();
+  const outlineToggleLabel = outlineCollapsed ? '目次を表示' : '目次を隠す';
+  const openBooks = rememberOpenBook({ id: book.id || bookId, title: book.title, author: book.author || '' });
+  currentViewerUiAbort?.abort();
+  const viewerUiAc = new AbortController();
+  currentViewerUiAbort = viewerUiAc;
+  const viewerUiSignal = viewerUiAc.signal;
   root.innerHTML = `
-    ${topbarHtml()}
-    <div class="viewer-toolbar">
-      <a href="#/" class="back-link">← 蔵書一覧</a>
-      <span class="viewer-title">${esc(book.title)}</span>
-      <span class="spacer"></span>
-      <button id="export-btn">書き出し PDF</button>
-    </div>
-    <div class="viewer">
-      <aside class="viewer-side">
-        <h2>目次</h2>
-        <ul class="outline-list">${outline.outline?.length ? outlineHtml(outline.outline, page) : '<li class="muted">目次はありません</li>'}</ul>
-        <div class="panel-section">
-          <h2>ページ</h2>
-          <div class="pager">
-            <button id="prev-btn" ${page <= 0 ? 'disabled' : ''}>前へ</button>
-            <input id="page-input" type="number" min="1" max="${total}" value="${page + 1}" style="width:90px">
-            <span class="muted">/ ${total}</span>
-            <button id="next-btn" ${page >= total - 1 ? 'disabled' : ''}>次へ</button>
-          </div>
+    ${viewerTopbarHtml(book.id || bookId, book, openBooks)}
+    <div class="viewer${outlineCollapsed ? ' outline-collapsed' : ''}">
+      <aside class="viewer-side" id="viewer-side" aria-label="目次">
+        <div class="viewer-side-head">
+          <h2>目次</h2>
+        </div>
+        <div class="viewer-side-scroll" id="outline-scroll">
+          <ul class="outline-list">${outline.outline?.length ? outlineHtml(outline.outline, page) : '<li class="muted">目次はありません</li>'}</ul>
         </div>
       </aside>
       <main class="viewer-main">
         <div class="annot-toolbar" id="annot-toolbar" role="toolbar" aria-label="注釈ツール">
-          <div class="annot-tool-group" role="group" aria-label="ツール">
-            <button type="button" class="annot-tool active" data-tool="pen" aria-pressed="true">ペン</button>
-            <button type="button" class="annot-tool" data-tool="marker" aria-pressed="false">マーカー</button>
-            <button type="button" class="annot-tool" data-tool="text" aria-pressed="false">テキスト</button>
-            <button type="button" class="annot-tool" data-tool="eraser" aria-pressed="false">消しゴム</button>
+          <div class="annot-tool-group annot-tools" role="group" aria-label="ツール">
+            <button type="button" class="annot-tool active" data-tool="pen" aria-label="ペン" title="ペン" aria-pressed="true">${ICON.pen}</button>
+            <button type="button" class="annot-tool" data-tool="marker" aria-label="マーカー" title="マーカー" aria-pressed="false">${ICON.marker}</button>
+            <button type="button" class="annot-tool" data-tool="text" aria-label="テキスト" title="テキスト" aria-pressed="false">${ICON.text}</button>
+            <button type="button" class="annot-tool" data-tool="eraser" aria-label="消しゴム" title="消しゴム" aria-pressed="false">${ICON.eraser}</button>
+            <button type="button" class="annot-tool" data-tool="hand" aria-label="手のひらモード" title="手のひらモード" aria-pressed="false">${ICON.hand}</button>
           </div>
-          <label class="annot-control">色 <input id="annot-color" type="color" value="#24221f"></label>
-          <label class="annot-control">太さ <input id="annot-width" type="range" min="0.5" max="40" step="0.5" value="2"> <span id="annot-width-value">2</span> pt</label>
-          <label class="annot-control">文字 <input id="annot-font-size" type="number" min="4" max="200" step="0.5" value="16"> pt</label>
-          <button type="button" id="annot-undo" disabled>取り消し</button>
-          <button type="button" id="annot-redo" disabled>やり直し</button>
-          <span class="muted annot-count" id="annot-count" data-count="0">0 件</span>
-          <span class="muted annot-status" id="annot-status" data-pending="0">準備中…</span>
+          <span class="annot-divider" aria-hidden="true"></span>
+          <div class="annot-tool-group">
+            <div class="annot-palette" id="annot-palette" role="group" aria-label="色"></div>
+          </div>
+          <span class="annot-divider" aria-hidden="true"></span>
+          <div class="annot-tool-group annot-width-presets" id="annot-width-presets" role="group" aria-label="太さ"></div>
+          <div class="annot-tool-group annot-text-options hidden" id="annot-text-size-control" role="group" aria-label="テキスト設定">
+            <select id="annot-font-family" aria-label="フォント" title="フォント">
+              <option value="sans">Noto Sans</option>
+              <option value="serif">Noto Serif</option>
+            </select>
+            <input id="annot-font-size" type="number" min="4" max="200" step="0.5" value="16" aria-label="文字サイズ" title="文字サイズ">
+            <span class="annot-unit" aria-hidden="true">pt</span>
+            <input id="annot-text-toolbar-color" type="color" value="#24221f" aria-label="文字色" title="文字色">
+            <select id="annot-font-align" aria-label="文字配置" title="文字配置">
+              <option value="left">左</option>
+              <option value="center">中央</option>
+              <option value="right">右</option>
+            </select>
+          </div>
+          <div class="annot-tool-group annot-history" role="group" aria-label="履歴">
+            <button type="button" class="annot-icon-btn" id="annot-undo" aria-label="取り消し" title="取り消し" disabled>${ICON.undo}</button>
+            <button type="button" class="annot-icon-btn" id="annot-redo" aria-label="やり直し" title="やり直し" disabled>${ICON.redo}</button>
+          </div>
+          <span class="annot-meta">
+            <span class="sr-only annot-count" id="annot-count" data-count="0">0 件</span>
+            <span class="sr-only annot-status" id="annot-status" data-pending="0" role="status" aria-live="polite">準備中…</span>
+            <span class="annot-sync-dot hidden" id="annot-sync-dot" aria-hidden="true"></span>
+          </span>
         </div>
-        <div class="annot-text-panel hidden" id="annot-text-panel">
-          <div class="annot-text-row">
-            <label for="annot-text-content">テキスト</label>
-            <textarea id="annot-text-content" rows="2" placeholder="テキストを入力"></textarea>
-          </div>
-          <div class="annot-text-grid">
-            <label>文字サイズ <input id="annot-text-font-size" type="number" min="4" max="200" step="0.5" value="16"> pt</label>
-            <label>色 <input id="annot-text-color" type="color" value="#24221f"></label>
-            <label>配置 <select id="annot-text-align"><option value="left">左</option><option value="center">中央</option><option value="right">右</option></select></label>
-            <label>X <input id="annot-text-x" type="number" step="0.5"> pt</label>
-            <label>Y <input id="annot-text-y" type="number" step="0.5"> pt</label>
-            <label>幅 <input id="annot-text-w" type="number" step="0.5" min="0.5"> pt</label>
-            <label>高さ <input id="annot-text-h" type="number" step="0.5" min="0.5"> pt</label>
-          </div>
-          <div class="row annot-text-actions">
-            <button type="button" id="annot-text-save" class="primary">保存</button>
-            <button type="button" id="annot-text-cancel">キャンセル</button>
-            <button type="button" id="annot-text-delete" class="danger">削除</button>
-          </div>
+        <div class="annot-slot-popover hidden" id="annot-slot-popover" role="dialog" aria-label="スロット調整"></div>
+        <div class="viewer-pagebar" aria-label="ページ移動">
+          <button type="button" id="outline-toggle" class="icon-button${outlineCollapsed ? '' : ' active'}" aria-label="${outlineToggleLabel}" title="${outlineToggleLabel}" aria-expanded="${!outlineCollapsed}" aria-controls="viewer-side">${ICON.panelLeft}</button>
+          <span class="pagebar-sep" aria-hidden="true"></span>
+          <button type="button" id="prev-btn" class="icon-button page-nav-btn" aria-label="前のページ" title="前のページ" ${page <= 0 ? 'disabled' : ''}>${ICON.chevronLeft}</button>
+          <span class="page-indicator" id="page-indicator" aria-live="polite">${page + 1} / ${total}</span>
+          <button type="button" id="next-btn" class="icon-button page-nav-btn" aria-label="次のページ" title="次のページ" ${page >= total - 1 ? 'disabled' : ''}>${ICON.chevronRight}</button>
+          <input id="page-input" type="number" min="1" max="${total}" value="${page + 1}" aria-label="ページ番号">
         </div>
         <div class="page-stage" id="page-stage">
           <div class="page-canvas-wrap" id="page-canvas-wrap">
             <img id="page-image" src="${imgUrl}" alt="ページ ${page + 1}">
             <canvas id="annot-committed" class="annot-canvas" aria-hidden="true"></canvas>
             <canvas id="annot-drawing" class="annot-canvas" aria-label="注釈キャンバス"></canvas>
-          </div>
-        </div>
-        <div class="panel" style="width:100%">
-          <div class="panel-section" style="margin-top:0">
-            <h2>本文</h2>
-            <div class="page-text">${pageData.text ? esc(pageData.text) : '<span class="muted">このページにはテキストがありません</span>'}</div>
-          </div>
-          <div class="panel-section">
-            <h2>注釈</h2>
-            ${annotations.length ? `<pre class="page-text">${esc(JSON.stringify(annotations, null, 2))}</pre>` : '<div class="muted">注釈はありません</div>'}
+            <div id="text-selection-box" class="text-selection-box hidden">
+              <div class="text-selection-actions">
+                <button type="button" id="text-edit-btn" class="text-overlay-btn" aria-label="テキストを編集" title="テキストを編集">${ICON.edit}</button>
+                <button type="button" id="text-delete-btn" class="text-overlay-btn danger" aria-label="テキストを削除" title="テキストを削除">${ICON.trash}</button>
+              </div>
+            </div>
+            <textarea id="text-inline-editor" class="text-inline-editor hidden" aria-label="テキストを入力" spellcheck="false"></textarea>
+            <div id="brush-cursor" class="brush-cursor hidden" aria-hidden="true"></div>
           </div>
         </div>
       </main>
     </div>`;
   bindTopbar();
+  const openBooksBtn = document.getElementById('open-books-btn');
+  const openBooksMenu = document.getElementById('open-books-menu');
+  const setOpenBooksOpen = (open, { focusFirst = false } = {}) => {
+    if (!openBooksBtn || !openBooksMenu) return;
+    openBooksMenu.classList.toggle('hidden', !open);
+    openBooksBtn.setAttribute('aria-expanded', String(open));
+    if (open && focusFirst) {
+      const target = openBooksMenu.querySelector('.open-book-item.active .open-book-link') ||
+        openBooksMenu.querySelector('.open-book-link, .open-book-close');
+      target?.focus();
+    }
+  };
+  openBooksBtn?.addEventListener('click', (ev) => {
+    const willOpen = openBooksMenu?.classList.contains('hidden');
+    setOpenBooksOpen(!!willOpen, { focusFirst: ev.detail === 0 });
+  }, { signal: viewerUiSignal });
+  openBooksMenu?.addEventListener('click', (ev) => {
+    const closeBtn = ev.target.closest?.('[data-close-open-book]');
+    if (closeBtn) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const id = closeBtn.dataset.closeOpenBook;
+      const remaining = removeOpenBook(id);
+      if (id === (book.id || bookId)) {
+        const next = remaining[0];
+        location.hash = next ? `#/doc/${encodeURIComponent(next.id)}/0` : '#/';
+        return;
+      }
+      closeBtn.closest('.open-book-item')?.remove();
+      const list = openBooksMenu.querySelector('.open-books-list');
+      if (list && !list.querySelector('.open-book-item')) {
+        list.innerHTML = '<li class="muted open-books-empty">開いている本はありません</li>';
+      }
+      return;
+    }
+    if (ev.target.closest?.('.open-book-link')) setOpenBooksOpen(false);
+  }, { signal: viewerUiSignal });
+  document.addEventListener('pointerdown', (ev) => {
+    if (!openBooksMenu || openBooksMenu.classList.contains('hidden')) return;
+    if (openBooksBtn?.contains(ev.target) || openBooksMenu.contains(ev.target)) return;
+    setOpenBooksOpen(false);
+  }, { signal: viewerUiSignal });
+  document.addEventListener('keydown', (ev) => {
+    if (!openBooksMenu || openBooksMenu.classList.contains('hidden')) return;
+    if (ev.key === 'Escape') {
+      ev.preventDefault();
+      setOpenBooksOpen(false);
+      openBooksBtn?.focus();
+      return;
+    }
+    if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+      const nodes = Array.from(openBooksMenu.querySelectorAll('a, button'));
+      if (!nodes.length) return;
+      ev.preventDefault();
+      const idx = nodes.indexOf(document.activeElement);
+      const nextIdx = ev.key === 'ArrowDown'
+        ? (idx + 1 + nodes.length) % nodes.length
+        : (idx - 1 + nodes.length) % nodes.length;
+      nodes[nextIdx].focus();
+    }
+  }, { signal: viewerUiSignal });
   const go = (n) => {
     if (n < 0 || n >= total) return;
     location.hash = `#/doc/${encodeURIComponent(bookId)}/${n}`;
   };
+  let outlineCollapsedState = outlineCollapsed;
+  const viewerEl = root.querySelector('.viewer');
+  const outlineToggle = document.getElementById('outline-toggle');
+  const updateOutlineToggle = () => {
+    if (!outlineToggle) return;
+    const label = outlineCollapsedState ? '目次を表示' : '目次を隠す';
+    outlineToggle.setAttribute('aria-expanded', String(!outlineCollapsedState));
+    outlineToggle.setAttribute('aria-label', label);
+    outlineToggle.title = label;
+    outlineToggle.classList.toggle('active', !outlineCollapsedState);
+  };
+  outlineToggle?.addEventListener('click', () => {
+    outlineCollapsedState = !outlineCollapsedState;
+    viewerEl?.classList.toggle('outline-collapsed', outlineCollapsedState);
+    try { localStorage.setItem(OUTLINE_STORAGE_KEY, outlineCollapsedState ? '1' : '0'); } catch { /* ignore */ }
+    updateOutlineToggle();
+    window.dispatchEvent(new Event('resize'));
+  });
+  updateOutlineToggle();
   document.getElementById('prev-btn')?.addEventListener('click', () => go(page - 1));
   document.getElementById('next-btn')?.addEventListener('click', () => go(page + 1));
   document.getElementById('page-input')?.addEventListener('change', (ev) => {
@@ -1168,37 +1377,14 @@ async function renderViewer(bookId, page) {
     window.__viewerKeyHandler = (ev) => {
       if (!location.hash.startsWith('#/doc/')) return;
       if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
+      const menu = document.getElementById('open-books-menu');
+      if (menu && !menu.classList.contains('hidden')) return;
       const cur = parseHash();
       if (ev.key === 'ArrowRight' || ev.key === 'PageDown') go(cur.page + 1);
       if (ev.key === 'ArrowLeft' || ev.key === 'PageUp') go(cur.page - 1);
     };
     window.addEventListener('keydown', window.__viewerKeyHandler);
   }
-  document.getElementById('export-btn')?.addEventListener('click', async (ev) => {
-    const btn = ev.target;
-    btn.disabled = true;
-    btn.textContent = '書き出し中…';
-    try {
-      const job = await api(`/api/v1/books/${encodeURIComponent(bookId)}/exports`, {
-        method: 'POST', body: { annotations: false },
-      });
-      for (;;) {
-        await new Promise((r) => setTimeout(r, 1000));
-        const j = await api(`/api/v1/jobs/${encodeURIComponent(job.job_id)}`);
-        if (j.state === 'done') {
-          triggerDownload(`/api/v1/exports/${encodeURIComponent(job.job_id)}/file`);
-          break;
-        }
-        if (j.state === 'failed') throw new Error(j.error || '書き出しに失敗しました');
-        btn.textContent = `書き出し中… ${j.progress || 0}%`;
-      }
-    } catch (e) {
-      alert(e.message || '書き出しに失敗しました');
-    } finally {
-      btn.disabled = false;
-      btn.textContent = '書き出し PDF';
-    }
-  });
 }
 
 window.addEventListener('hashchange', () => {

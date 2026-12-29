@@ -49,6 +49,7 @@ type textOut struct {
 	Type     string     `json:"type"`
 	Frame    [4]float64 `json:"frame"`
 	Text     string     `json:"text"`
+	Font     string     `json:"font"`
 	FontSize float64    `json:"font_size"`
 	Color    [4]float64 `json:"color"`
 	Align    string     `json:"align"`
@@ -124,7 +125,7 @@ func ValidateElement(raw json.RawMessage, elemID string) (string, json.RawMessag
 		}
 		return "stroke", b, nil
 	case "text":
-		if err := allowFields(fields, "id", "type", "frame", "text", "font_size", "color", "align"); err != nil {
+		if err := allowFields(fields, "id", "type", "frame", "text", "font", "font_size", "color", "align"); err != nil {
 			return "", nil, err
 		}
 		frame, err := parseFrame(fields["frame"])
@@ -134,6 +135,16 @@ func ValidateElement(raw json.RawMessage, elemID string) (string, json.RawMessag
 		text, err := requiredString(fields, "text")
 		if err != nil {
 			return "", nil, err
+		}
+		font := "sans"
+		if rawFont, ok := fields["font"]; ok {
+			font, err = decodeString(rawFont)
+			if err != nil {
+				return "", nil, fmt.Errorf("font: %w", err)
+			}
+			if font != "sans" && font != "serif" {
+				return "", nil, errors.New("font must be sans or serif")
+			}
 		}
 		fontSize, err := parseNumber(fields["font_size"])
 		if err != nil {
@@ -156,7 +167,7 @@ func ValidateElement(raw json.RawMessage, elemID string) (string, json.RawMessag
 				return "", nil, errors.New("align must be left, center, or right")
 			}
 		}
-		out := textOut{ID: canonicalID, Type: "text", Frame: frame, Text: text, FontSize: fontSize, Color: color, Align: align}
+		out := textOut{ID: canonicalID, Type: "text", Frame: frame, Text: text, Font: font, FontSize: fontSize, Color: color, Align: align}
 		b, err := json.Marshal(out)
 		if err != nil {
 			return "", nil, err
