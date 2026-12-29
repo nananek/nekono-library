@@ -1,0 +1,169 @@
+import { test, expect, Page, BrowserContext } from '@playwright/test';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+
+const BASE_URL = process.env.E2E_BASE_URL || 'http://localhost:8080';
+const USERNAME = process.env.E2E_USERNAME || 'owner';
+const PASSWORD = process.env.E2E_PASSWORD || 'e2e-password';
+const FIXTURES = path.resolve(__dirname, '..', 'fixtures');
+
+async function uploadBook(
+  page: Page,
+  filePath: string,
+  meta: { title: string; author?: string; folder: string; tags: string },
+) {
+  const chooserPromise = page.waitForEvent('filechooser');
+  await page.click('#upload-button');
+  const chooser = await chooserPromise;
+  await chooser.setFiles(filePath);
+  await expect(page.locator('.modal')).toBeVisible();
+  await page.fill('#up-title', meta.title);
+  if (meta.author) await page.fill('#up-author', meta.author);
+  await page.fill('#up-folder', meta.folder);
+  await page.fill('#up-tags', meta.tags);
+  await page.click('#up-start');
+  await expect(page.locator('#up-status')).toContainText('取り込み完了', { timeout: 90_000 });
+  await page.click('#up-cancel');
+  await expect(page.locator('.modal-backdrop')).toHaveCount(0);
+  await expect(page.locator('.book-card .title').filter({ hasText: meta.title })).toBeVisible();
+}
+
+async function waitForPageImage(page: Page, expectedPage: number) {
+  await expect(page.locator('#page-input')).toHaveValue(String(expectedPage));
+  await page.waitForFunction(() => {
+    const img = document.getElementById('page-image') as HTMLImageElement | null;
+    return !!img && img.complete && img.naturalWidth > 0;
+  });
+}
+
+test.describe('M1 browser E2E', () => {
+  test('login, passkey registration/login, upload, search, viewer, export', async ({ page, context }) => {
+    const cdp = await context.newCDPSession(page);
+    await cdp.send('WebAuthn.enable');
+    const { authenticatorId } = await cdp.send('WebAuthn.addVirtualAuthenticator', {
+      options: {
+        protocol: 'ctap2',
+        transport: 'internal',
+        hasResidentKey: true,
+        hasUserVerification: true,
+        isUserVerified: true,
+        automaticPresenceSimulation: true,
+      },
+    });
+    expect(authenticatorId).toBeTruthy();
+
+    page.on('dialog', async (dialog) => {
+      await dialog.accept('E2E Key');
+    });
+
+    // 1) Password login form with password-manager friendly attributes.
+    await page.goto('/');
+    const usernameInput = page.locator('input[name="username"]');
+    const passwordInput = page.locator('input[name="password"]');
+    await expect(usernameInput).toBeVisible();
+    await expect(usernameInput).toHaveAttribute('autocomplete', 'username');
+    await expect(passwordInput).toHaveAttribute('autocomplete', 'current-password');
+    await expect(passwordInput).toHaveAttribute('type', 'password');
+    await usernameInput.fill(USERNAME);
+    await passwordInput.fill(PASSWORD);
+    await page.click('#login-form button[type="submit"]');
+    await expect(page.locator('#upload-button')).toBeVisible();
+
+    // 2) Register a passkey via CDP virtual authenticator, logout, and log in with passkey.
+    await expect(page.locator('#register-passkey')).toHaveText('パスキーを登録');
+    await page.click('#register-passkey');
+    await expect(page.locator('#register-passkey')).toHaveText('パスキーを追加');
+    await page.click('#logout');
+    await expect(page.locator('#passkey-login')).toBeVisible();
+    await expect(page.locator('input[name="password"]')).toHaveCount(0);
+
+    // Password login must now be rejected by the server.
+    const rejected = await page.request.post(`${BASE_URL}/api/v1/auth/password/login`, {
+      data: { username: USERNAME, password: PASSWORD },
+    });
+    expect(rejected.status()).toBe(403);
+    const rejectedBody = await rejected.json();
+    expect(rejectedBody.error.code).toBe('passkey_required');
+
+    await page.click('#passkey-login');
+    await expect(page.locator('#upload-button')).toBeVisible();
+    const cookies = await context.cookies();
+    const session = cookies.find((c) => c.name === 'library_session');
+    expect(session).toBeTruthy();
+    expect(session?.httpOnly).toBe(true);
+    expect(session?.secure).toBe(true);
+    expect(session?.sameSite).toBe('Lax');
+
+    // 3) Upload a scan ZIP and a PDF through the upload form.
+    await uploadBook(page, path.join(FIXTURES, 'scan-book.zip'), {
+      title: 'E2E スキャン本',
+      author: 'E2E 著者',
+      folder: 'E2E/スキャン',
+      tags: 'e2e-scan, スキャン',
+    });
+    await uploadBook(page, path.join(FIXTURES, 'sample.pdf'), {
+      title: 'E2E PDF 本',
+      author: 'E2E 著者',
+      folder: 'E2E/PDF',
+      tags: 'e2e-pdf',
+    });
+
+    // 4) Library folder/tag display and filtering.
+    await expect(page.locator('button[data-folder]').filter({ hasText: 'E2E' })).toBeVisible();
+    await expect(page.locator('button[data-folder]').filter({ hasText: 'スキャン' })).toBeVisible();
+    await expect(page.locator('button[data-tag]').filter({ hasText: 'e2e-scan' })).toBeVisible();
+    await page.locator('button[data-tag]').filter({ hasText: 'e2e-scan' }).click();
+    await expect(page.locator('.book-card')).toHaveCount(1);
+    await expect(page.locator('.book-card .title')).toHaveText('E2E スキャン本');
+    await page.locator('button[data-tag]').filter({ hasText: 'e2e-scan' }).click();
+    await expect(page.locator('.book-card')).toHaveCount(2);
+
+    await page.locator('button[data-folder]').filter({ hasText: 'スキャン' }).click();
+    await expect(page.locator('.book-card')).toHaveCount(1);
+    await expect(page.locator('.book-card .title')).toHaveText('E2E スキャン本');
+    await page.locator('button[data-folder]').filter({ hasText: 'すべて' }).click();
+    await expect(page.locator('.book-card')).toHaveCount(2);
+
+    // Search via /api/v1/search, showing snippet and viewer_url.
+    await page.fill('#search-input', 'e2e-searchterm');
+    const searchResponsePromise = page.waitForResponse(
+      (resp) => resp.url().includes('/api/v1/search') && resp.request().method() === 'GET',
+    );
+    await page.click('#search-button');
+    const searchResponse = await searchResponsePromise;
+    expect(searchResponse.status()).toBe(200);
+    const hit = page.locator('.search-hit').first();
+    await expect(hit).toBeVisible();
+    await expect(hit.locator('.search-snippet')).toContainText('e2e-searchterm');
+    const href = await hit.getAttribute('href');
+    expect(href).toContain('#/doc/');
+    await expect(hit).toContainText('#/doc/');
+    await hit.click();
+
+    // Viewer: page image, text, outline, page navigation.
+    await page.waitForURL(/#\/doc\/.+\/0$/);
+    await waitForPageImage(page, 1);
+    await expect(page.locator('.page-text').first()).toContainText('e2e-searchterm');
+    await expect(page.locator('.viewer-side [data-page="0"]')).toContainText('第1章 検索対象');
+    await expect(page.locator('.viewer-side [data-page="1"]')).toContainText('第2章 次のページ');
+
+    await page.click('#next-btn');
+    await waitForPageImage(page, 2);
+    await expect(page.locator('.page-text').first()).toContainText('2ページ目の本文');
+
+    await page.locator('.viewer-side [data-page="0"]').click();
+    await waitForPageImage(page, 1);
+    await expect(page.locator('.page-text').first()).toContainText('e2e-searchterm');
+
+    // 5) Export annotated-free PDF and verify the download.
+    const downloadPromise = page.waitForEvent('download', { timeout: 60_000 });
+    await page.click('#export-btn');
+    const download = await downloadPromise;
+    expect(download.suggestedFilename()).toMatch(/\.pdf$/);
+    const downloadedPath = await download.path();
+    expect(downloadedPath).toBeTruthy();
+    const bytes = await fs.readFile(downloadedPath as string);
+    expect(bytes.subarray(0, 5).toString()).toBe('%PDF-');
+    expect(bytes.length).toBeGreaterThan(300);
+  });
+});

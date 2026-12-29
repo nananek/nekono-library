@@ -1,0 +1,473 @@
+package db
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+
+	"github.com/nananek/nekono-library/server/internal/model"
+	"github.com/nananek/nekono-library/server/internal/search"
+)
+
+func getOrCreateFolderPathTx(ctx context.Context, tx pgx.Tx, folderPath string) (*string, error) {
+	parts := strings.Split(folderPath, "/")
+	var parent *string
+	var last *string
+	for _, raw := range parts {
+		name := strings.TrimSpace(raw)
+		if name == "" {
+			continue
+		}
+		var id string
+		if parent == nil {
+			err := tx.QueryRow(ctx, `SELECT id::text FROM folders WHERE parent_id IS NULL AND name=$1`, name).Scan(&id)
+			if errors.Is(err, pgx.ErrNoRows) {
+				id = uuid.NewString()
+				_, err = tx.Exec(ctx, `INSERT INTO folders(id, parent_id, name, sort_key) VALUES($1::uuid, NULL, $2, $3)`, id, name, name)
+			}
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			err := tx.QueryRow(ctx, `SELECT id::text FROM folders WHERE parent_id=$1::uuid AND name=$2`, *parent, name).Scan(&id)
+			if errors.Is(err, pgx.ErrNoRows) {
+				id = uuid.NewString()
+				_, err = tx.Exec(ctx, `INSERT INTO folders(id, parent_id, name, sort_key) VALUES($1::uuid, $2::uuid, $3, $4)`, id, *parent, name, name)
+			}
+			if err != nil {
+				return nil, err
+			}
+		}
+		idCopy := id
+		parent = &idCopy
+		last = &idCopy
+	}
+	return last, nil
+}
+
+func (s *Store) ListFolders(ctx context.Context) ([]model.Folder, error) {
+	rows, err := s.pool.Query(ctx, `SELECT id::text, parent_id::text, name, sort_key FROM folders ORDER BY sort_key, name, id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.Folder
+	for rows.Next() {
+		var f model.Folder
+		if err := rows.Scan(&f.ID, &f.ParentID, &f.Name, &f.SortKey); err != nil {
+			return nil, err
+		}
+		out = append(out, f)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) CreateFolder(ctx context.Context, parentID *string, name string) (model.Folder, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return model.Folder{}, errors.New("folder name is required")
+	}
+	f := model.Folder{ID: uuid.NewString(), ParentID: parentID, Name: name, SortKey: name}
+	_, err := s.pool.Exec(ctx, `INSERT INTO folders(id, parent_id, name, sort_key) VALUES($1::uuid, $2::uuid, $3, $4)`,
+		f.ID, parentID, f.Name, f.SortKey)
+	if err != nil {
+		return model.Folder{}, err
+	}
+	return f, nil
+}
+
+func (s *Store) CreateFolderByPath(ctx context.Context, path string) (*string, error) {
+	return s.GetOrCreateFolderPath(ctx, path)
+}
+
+func (s *Store) UpdateFolder(ctx context.Context, id string, name *string, parentSet bool, parentID *string) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if parentSet && parentID != nil {
+		if *parentID == id {
+			return errors.New("folder cannot be its own parent")
+		}
+		// Reject cycles.
+		var cycle bool
+		if err := tx.QueryRow(ctx, `WITH RECURSIVE d AS (
+			SELECT id, parent_id FROM folders WHERE id=$1::uuid
+			UNION ALL SELECT f.id, f.parent_id FROM folders f JOIN d ON f.parent_id=d.id
+		) SELECT EXISTS(SELECT 1 FROM d WHERE id=$2::uuid)`, *parentID, id).Scan(&cycle); err != nil {
+			return err
+		}
+		if cycle {
+			return errors.New("folder cycle detected")
+		}
+	}
+	var nameVal string
+	if name != nil {
+		nameVal = strings.TrimSpace(*name)
+		if nameVal == "" {
+			return errors.New("folder name is required")
+		}
+		_, err = tx.Exec(ctx, `UPDATE folders SET name=$2, sort_key=$2 WHERE id=$1::uuid`, id, nameVal)
+		if err != nil {
+			return err
+		}
+	}
+	if parentSet {
+		tag, err := tx.Exec(ctx, `UPDATE folders SET parent_id=$2::uuid WHERE id=$1::uuid`, id, parentID)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrNotFound
+		}
+	}
+	if name == nil && !parentSet {
+		return nil
+	}
+	return tx.Commit(ctx)
+}
+
+func (s *Store) DeleteFolder(ctx context.Context, id string, recursive bool) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	var exists bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM folders WHERE id=$1::uuid)`, id).Scan(&exists); err != nil {
+		return err
+	}
+	if !exists {
+		return ErrNotFound
+	}
+	if !recursive {
+		var childFolders, books int
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM folders WHERE parent_id=$1::uuid`, id).Scan(&childFolders); err != nil {
+			return err
+		}
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM books WHERE folder_id=$1::uuid AND deleted_at IS NULL`, id).Scan(&books); err != nil {
+			return err
+		}
+		if childFolders > 0 || books > 0 {
+			return errors.New("folder is not empty")
+		}
+		_, err := tx.Exec(ctx, `DELETE FROM folders WHERE id=$1::uuid`, id)
+		if err != nil {
+			return err
+		}
+		return tx.Commit(ctx)
+	}
+	// Recursive delete: detach books in the subtree, then remove folders bottom-up.
+	if _, err := tx.Exec(ctx, `WITH RECURSIVE d AS (
+		SELECT id FROM folders WHERE id=$1::uuid
+		UNION ALL SELECT f.id FROM folders f JOIN d ON f.parent_id=d.id
+	) UPDATE books SET folder_id=NULL WHERE folder_id IN (SELECT id FROM d)`, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `WITH RECURSIVE d AS (
+		SELECT id, parent_id FROM folders WHERE id=$1::uuid
+		UNION ALL SELECT f.id, f.parent_id FROM folders f JOIN d ON f.parent_id=d.id
+	) DELETE FROM folders WHERE id IN (SELECT id FROM d)`, id); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func scanBook(row interface{ Scan(...any) error }) (model.Book, error) {
+	var b model.Book
+	var meta []byte
+	err := row.Scan(&b.ID, &b.Title, &b.Author, &b.FolderID, &b.SourceKind, &b.SHA256,
+		&b.PageCount, &b.CoverPath, &b.Lang, &meta, &b.CreatedAt, &b.UpdatedAt)
+	if err != nil {
+		return b, err
+	}
+	if len(meta) > 0 {
+		var m any
+		if json.Unmarshal(meta, &m) == nil {
+			b.Meta = m
+		}
+	}
+	return b, nil
+}
+
+const bookCols = `id::text, title, author, folder_id::text, source_kind, sha256, page_count, cover_path, lang, meta, created_at, updated_at`
+
+func (s *Store) attachTags(ctx context.Context, b *model.Book) error {
+	rows, err := s.pool.Query(ctx, `SELECT t.name FROM book_tags bt JOIN tags t ON t.id=bt.tag_id WHERE bt.book_id=$1::uuid ORDER BY t.name`, b.ID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return err
+		}
+		b.Tags = append(b.Tags, name)
+	}
+	return rows.Err()
+}
+
+func (s *Store) GetBook(ctx context.Context, id string) (model.Book, error) {
+	b, err := scanBook(s.pool.QueryRow(ctx, `SELECT `+bookCols+` FROM books WHERE id=$1::uuid AND deleted_at IS NULL`, id))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return b, ErrNotFound
+	}
+	if err != nil {
+		return b, err
+	}
+	if err := s.attachTags(ctx, &b); err != nil {
+		return b, err
+	}
+	return b, nil
+}
+
+func (s *Store) GetBookBySHA(ctx context.Context, sha string) (model.Book, error) {
+	b, err := scanBook(s.pool.QueryRow(ctx, `SELECT `+bookCols+` FROM books WHERE sha256=$1 AND deleted_at IS NULL`, sha))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return b, ErrNotFound
+	}
+	if err != nil {
+		return b, err
+	}
+	if err := s.attachTags(ctx, &b); err != nil {
+		return b, err
+	}
+	return b, nil
+}
+
+func (s *Store) ListBooks(ctx context.Context, folder, tag, q, sortBy string, limit, offset int) ([]model.Book, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	args := []any{}
+	var conds []string
+	conds = append(conds, `b.deleted_at IS NULL`)
+	if folder != "" {
+		args = append(args, folder)
+		n := len(args)
+		conds = append(conds, fmt.Sprintf(`b.folder_id IN (
+			WITH RECURSIVE d AS (SELECT id FROM folders WHERE id=$%d::uuid
+			UNION ALL SELECT f.id FROM folders f JOIN d ON f.parent_id=d.id)
+			SELECT id FROM d)`, n))
+	}
+	if tag != "" {
+		args = append(args, tag)
+		n := len(args)
+		conds = append(conds, fmt.Sprintf(`EXISTS (SELECT 1 FROM book_tags bt JOIN tags t ON t.id=bt.tag_id WHERE bt.book_id=b.id AND t.name=$%d)`, n))
+	}
+	if q != "" {
+		args = append(args, "%"+q+"%")
+		n := len(args)
+		nq := search.Normalize(q)
+		args = append(args, "%"+search.EscapeLike(nq)+"%")
+		m := len(args)
+		conds = append(conds, fmt.Sprintf(`(b.title ILIKE $%d OR b.author ILIKE $%d OR EXISTS (SELECT 1 FROM pages p WHERE p.book_id=b.id AND p.search_text LIKE $%d ESCAPE '\'))`, n, n, m))
+	}
+	order := "b.created_at DESC, b.id"
+	switch sortBy {
+	case "title":
+		order = "b.title ASC, b.id"
+	case "updated":
+		order = "b.updated_at DESC, b.id"
+	case "created":
+		order = "b.created_at DESC, b.id"
+	}
+	args = append(args, limit, offset)
+	sql := fmt.Sprintf(`SELECT %s FROM books b WHERE %s ORDER BY %s LIMIT $%d OFFSET $%d`,
+		prefixCols("b."), strings.Join(conds, " AND "), order, len(args)-1, len(args))
+	rows, err := s.pool.Query(ctx, sql, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.Book
+	for rows.Next() {
+		b, err := scanBook(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, b)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for i := range out {
+		if err := s.attachTags(ctx, &out[i]); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+func prefixCols(p string) string {
+	cols := []string{"id::text", "title", "author", "folder_id::text", "source_kind", "sha256", "page_count", "cover_path", "lang", "meta", "created_at", "updated_at"}
+	for i, c := range cols {
+		if strings.Contains(c, "::text") {
+			parts := strings.SplitN(c, "::text", 2)
+			cols[i] = p + parts[0] + "::text"
+		} else {
+			cols[i] = p + c
+		}
+	}
+	return strings.Join(cols, ", ")
+}
+
+func (s *Store) UpdateBook(ctx context.Context, id string, title, author *string, folderSet bool, folderID *string, tags []string) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	var exists bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM books WHERE id=$1::uuid AND deleted_at IS NULL)`, id).Scan(&exists); err != nil {
+		return err
+	}
+	if !exists {
+		return ErrNotFound
+	}
+	if title != nil {
+		if _, err := tx.Exec(ctx, `UPDATE books SET title=$2, updated_at=now() WHERE id=$1::uuid`, id, *title); err != nil {
+			return err
+		}
+	}
+	if author != nil {
+		if _, err := tx.Exec(ctx, `UPDATE books SET author=$2, updated_at=now() WHERE id=$1::uuid`, id, *author); err != nil {
+			return err
+		}
+	}
+	if folderSet {
+		if _, err := tx.Exec(ctx, `UPDATE books SET folder_id=$2::uuid, updated_at=now() WHERE id=$1::uuid`, id, folderID); err != nil {
+			return err
+		}
+	}
+	if tags != nil {
+		if _, err := tx.Exec(ctx, `DELETE FROM book_tags WHERE book_id=$1::uuid`, id); err != nil {
+			return err
+		}
+		for _, raw := range tags {
+			name := strings.TrimSpace(raw)
+			if name == "" {
+				continue
+			}
+			var tid string
+			err := tx.QueryRow(ctx, `SELECT id::text FROM tags WHERE name=$1`, name).Scan(&tid)
+			if errors.Is(err, pgx.ErrNoRows) {
+				tid = uuid.NewString()
+				_, err = tx.Exec(ctx, `INSERT INTO tags(id, name) VALUES($1::uuid, $2)`, tid, name)
+			}
+			if err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `INSERT INTO book_tags(book_id, tag_id) VALUES($1::uuid, $2::uuid) ON CONFLICT DO NOTHING`, id, tid); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit(ctx)
+}
+
+func (s *Store) DeleteBook(ctx context.Context, id string) error {
+	tag, err := s.pool.Exec(ctx, `UPDATE books SET deleted_at=now(), updated_at=now() WHERE id=$1::uuid AND deleted_at IS NULL`, id)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) ListTags(ctx context.Context) ([]map[string]any, error) {
+	rows, err := s.pool.Query(ctx, `SELECT t.id::text, t.name, count(bt.book_id) FILTER (WHERE b.deleted_at IS NULL)
+		FROM tags t LEFT JOIN book_tags bt ON bt.tag_id=t.id
+		LEFT JOIN books b ON b.id=bt.book_id
+		GROUP BY t.id, t.name ORDER BY t.name`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []map[string]any
+	for rows.Next() {
+		var id, name string
+		var n int
+		if err := rows.Scan(&id, &name, &n); err != nil {
+			return nil, err
+		}
+		out = append(out, map[string]any{"id": id, "name": name, "count": n})
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetPage(ctx context.Context, bookID string, idx int) (model.Page, error) {
+	var p model.Page
+	var bg, words []byte
+	err := s.pool.QueryRow(ctx, `SELECT book_id::text, idx, width_pt, height_pt, bg_ref, text, search_text, text_source, text_revision, words
+		FROM pages WHERE book_id=$1::uuid AND idx=$2`, bookID, idx).Scan(
+		&p.BookID, &p.Idx, &p.WidthPt, &p.HeightPt, &bg, &p.Text, &p.SearchText, &p.TextSource, &p.TextRevision, &words)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return p, ErrNotFound
+	}
+	if err != nil {
+		return p, err
+	}
+	p.BgRef = bg
+	if len(words) > 0 {
+		_ = json.Unmarshal(words, &p.Words)
+	}
+	return p, nil
+}
+
+func (s *Store) ListOutlines(ctx context.Context, bookID string) ([]model.OutlineNode, error) {
+	rows, err := s.pool.Query(ctx, `SELECT node_id::text, parent_id::text, title, page_idx, sort_key
+		FROM outlines WHERE book_id=$1::uuid ORDER BY sort_key, node_id`, bookID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var flat []model.OutlineNode
+	for rows.Next() {
+		var n model.OutlineNode
+		if err := rows.Scan(&n.ID, &n.ParentID, &n.Title, &n.PageIdx, &n.SortKey); err != nil {
+			return nil, err
+		}
+		flat = append(flat, n)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	byParent := map[string][]model.OutlineNode{}
+	ids := map[string]bool{}
+	for _, n := range flat {
+		ids[n.ID] = true
+	}
+	for _, n := range flat {
+		key := ""
+		if n.ParentID != nil && ids[*n.ParentID] {
+			key = *n.ParentID
+		}
+		byParent[key] = append(byParent[key], n)
+	}
+	var build func(key string) []model.OutlineNode
+	build = func(key string) []model.OutlineNode {
+		nodes := byParent[key]
+		for i := range nodes {
+			nodes[i].Children = build(nodes[i].ID)
+		}
+		return nodes
+	}
+	out := build("")
+	if out == nil {
+		out = []model.OutlineNode{}
+	}
+	return out, nil
+}

@@ -1,0 +1,809 @@
+package importer
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"image"
+	"image/color"
+	"image/jpeg"
+	"image/png"
+	"math"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+type memSink struct {
+	files map[string][]byte
+	types map[string]string
+}
+
+func newMemSink() *memSink {
+	return &memSink{files: map[string][]byte{}, types: map[string]string{}}
+}
+
+func (m *memSink) PutBytes(_ context.Context, data []byte, ct string) (string, error) {
+	sum := sha256.Sum256(data)
+	key := "assets/" + hex.EncodeToString(sum[:])
+	cp := append([]byte(nil), data...)
+	m.files[key] = cp
+	m.types[key] = ct
+	return key, nil
+}
+
+func makeImage(t *testing.T, format string, w, h int) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.Set(x, y, color.RGBA{uint8(x * 7), uint8(y * 5), 120, 255})
+		}
+	}
+	var buf bytes.Buffer
+	var err error
+	if format == "jpeg" {
+		err = jpeg.Encode(&buf, img, &jpeg.Options{Quality: 80})
+	} else {
+		err = png.Encode(&buf, img)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func writeZip(t *testing.T, files map[string][]byte) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "book.zip")
+	f, err := os.Create(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(f)
+	for name, data := range files {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write(data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	return p
+}
+
+func TestParseScanZIPValid(t *testing.T) {
+	jpg := makeImage(t, "jpeg", 100, 200)
+	pngData := makeImage(t, "png", 200, 100)
+	meta := map[string]any{
+		"format":   "nekono-library-scan/1",
+		"title":    "書名",
+		"author":   "著者",
+		"language": "ja",
+		"dpi":      72,
+		"tags":     []string{"民事法"},
+		"folder":   "演習/民事",
+		"extra":    "keep me",
+		"pages": []any{
+			map[string]any{
+				"file": "pages/0001.jpg", "text_file": "ocr/0001.txt",
+				"words":    [][]float64{{0, 4, 10, 20, 30, 10}},
+				"width_pt": 100.0, "height_pt": 200.0,
+			},
+			map[string]any{
+				"file": "pages/0002.png",
+				"text": "OCR テキストを直接書いてもよい",
+			},
+		},
+		"outline": []any{
+			map[string]any{"title": "第1章", "page": 1, "children": []any{
+				map[string]any{"title": "節", "page": 2, "children": []any{}},
+			}},
+		},
+	}
+	metaBytes, _ := json.Marshal(meta)
+	zipPath := writeZip(t, map[string][]byte{
+		"meta.json":      metaBytes,
+		"pages/0001.jpg": jpg,
+		"pages/0002.png": pngData,
+		"ocr/0001.txt":   []byte("テスト本文"),
+	})
+	sink := newMemSink()
+	book, err := ParseScanZIP(context.Background(), zipPath, sink)
+	if err != nil {
+		t.Fatalf("ParseScanZIP: %v", err)
+	}
+	if book.Title != "書名" || book.Author != "著者" || book.SourceKind != "images" || book.Lang != "ja" {
+		t.Fatalf("book meta: %+v", book)
+	}
+	if len(book.Pages) != 2 {
+		t.Fatalf("pages=%d", len(book.Pages))
+	}
+	if book.Meta["extra"] != "keep me" {
+		t.Fatalf("unknown field lost: %+v", book.Meta)
+	}
+	if book.Pages[0].Text != "テスト本文" || len(book.Pages[0].Words) != 1 {
+		t.Fatalf("page0: %+v", book.Pages[0])
+	}
+	if book.Pages[0].Words[0].Off != 0 || book.Pages[0].Words[0].Len != 4 || book.Pages[0].Words[0].W != 30 {
+		t.Fatalf("word: %+v", book.Pages[0].Words[0])
+	}
+	if book.Pages[1].WidthPt != 200 || book.Pages[1].HeightPt != 100 {
+		t.Fatalf("dpi dimensions: %vx%v", book.Pages[1].WidthPt, book.Pages[1].HeightPt)
+	}
+	if book.Pages[1].Text != "OCR テキストを直接書いてもよい" {
+		t.Fatalf("page1 text=%q", book.Pages[1].Text)
+	}
+	ref0 := book.Pages[0].BgRef.(map[string]any)
+	key := ref0["object_key"].(string)
+	if !strings.HasPrefix(key, "assets/") || len(sink.files[key]) != len(jpg) {
+		t.Fatalf("asset missing: %q", key)
+	}
+	if book.CoverKey != key {
+		t.Fatalf("cover=%q want %q", book.CoverKey, key)
+	}
+	if len(book.Outline) != 1 || book.Outline[0].Title != "第1章" || book.Outline[0].PageIdx != 0 || len(book.Outline[0].Children) != 1 || book.Outline[0].Children[0].PageIdx != 1 {
+		t.Fatalf("outline=%+v", book.Outline)
+	}
+}
+
+func TestParseScanZIPRejections(t *testing.T) {
+	validMeta := func() map[string]any {
+		return map[string]any{
+			"format": "nekono-library-scan/1", "title": "T",
+			"pages": []any{map[string]any{"file": "pages/1.jpg"}},
+		}
+	}
+	writeMeta := func(m map[string]any) []byte { b, _ := json.Marshal(m); return b }
+	img := makeImage(t, "jpeg", 10, 10)
+	cases := []struct {
+		name  string
+		files map[string][]byte
+		want  error
+	}{
+		{
+			name:  "missing meta",
+			files: map[string][]byte{"pages/1.jpg": img},
+			want:  ErrInvalidBook,
+		},
+		{
+			name: "wrong format",
+			files: func() map[string][]byte {
+				m := validMeta()
+				m["format"] = "other/1"
+				return map[string][]byte{"meta.json": writeMeta(m), "pages/1.jpg": img}
+			}(),
+			want: ErrInvalidBook,
+		},
+		{
+			name: "no pages",
+			files: func() map[string][]byte {
+				m := validMeta()
+				m["pages"] = []any{}
+				return map[string][]byte{"meta.json": writeMeta(m)}
+			}(),
+			want: ErrInvalidBook,
+		},
+		{
+			name:  "path traversal",
+			files: map[string][]byte{"../evil": []byte("x"), "meta.json": writeMeta(validMeta()), "pages/1.jpg": img},
+			want:  ErrInvalidArchive,
+		},
+		{
+			name:  "absolute path",
+			files: map[string][]byte{"/abs": []byte("x"), "meta.json": writeMeta(validMeta()), "pages/1.jpg": img},
+			want:  ErrInvalidArchive,
+		},
+		{
+			name: "missing page image",
+			files: map[string][]byte{
+				"meta.json": writeMeta(validMeta()),
+			},
+			want: ErrInvalidBook,
+		},
+		{
+			name: "corrupt image",
+			files: map[string][]byte{
+				"meta.json":   writeMeta(validMeta()),
+				"pages/1.jpg": []byte("not an image"),
+			},
+			want: ErrInvalidBook,
+		},
+		{
+			name: "outline out of range",
+			files: func() map[string][]byte {
+				m := validMeta()
+				m["outline"] = []any{map[string]any{"title": "X", "page": 2}}
+				return map[string][]byte{"meta.json": writeMeta(m), "pages/1.jpg": img}
+			}(),
+			want: ErrInvalidBook,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ParseScanZIP(context.Background(), writeZip(t, tc.files), newMemSink())
+			if err == nil || !strings.Contains(err.Error(), tc.want.Error()) {
+				t.Fatalf("err=%v want %v", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseScanZIPSymlinkRejected(t *testing.T) {
+	meta, _ := json.Marshal(map[string]any{
+		"format": "nekono-library-scan/1", "title": "T",
+		"pages": []any{map[string]any{"file": "pages/1.jpg"}},
+	})
+	p := filepath.Join(t.TempDir(), "sym.zip")
+	f, _ := os.Create(p)
+	zw := zip.NewWriter(f)
+	h := &zip.FileHeader{Name: "link"}
+	h.SetMode(os.ModeSymlink | 0o777)
+	w, _ := zw.CreateHeader(h)
+	_, _ = w.Write([]byte("pages/1.jpg"))
+	for name, data := range map[string][]byte{"meta.json": meta, "pages/1.jpg": makeImage(t, "jpeg", 10, 10)} {
+		w, _ := zw.Create(name)
+		_, _ = w.Write(data)
+	}
+	zw.Close()
+	f.Close()
+	if _, err := ParseScanZIP(context.Background(), p, newMemSink()); err == nil || !strings.Contains(err.Error(), ErrInvalidArchive.Error()) {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+func makeJPEGWithOrientation(t *testing.T, orientation int) []byte {
+	t.Helper()
+	base := makeImage(t, "jpeg", 40, 20)
+	// TIFF little-endian IFD0 with Orientation tag.
+	var tiff bytes.Buffer
+	tiff.WriteString("II")
+	binary.Write(&tiff, binary.LittleEndian, uint16(42))
+	binary.Write(&tiff, binary.LittleEndian, uint32(8))
+	binary.Write(&tiff, binary.LittleEndian, uint16(1))
+	binary.Write(&tiff, binary.LittleEndian, uint16(0x0112))
+	binary.Write(&tiff, binary.LittleEndian, uint16(3))
+	binary.Write(&tiff, binary.LittleEndian, uint32(1))
+	binary.Write(&tiff, binary.LittleEndian, uint16(orientation))
+	binary.Write(&tiff, binary.LittleEndian, uint16(0))
+	binary.Write(&tiff, binary.LittleEndian, uint32(0))
+	payload := append([]byte("Exif\x00\x00"), tiff.Bytes()...)
+	app1 := []byte{0xFF, 0xE1}
+	app1 = binary.BigEndian.AppendUint16(app1, uint16(len(payload)+2))
+	app1 = append(app1, payload...)
+	out := append([]byte{}, base[:2]...)
+	out = append(out, app1...)
+	out = append(out, base[2:]...)
+	return out
+}
+
+func TestScanAppliesEXIFOrientation(t *testing.T) {
+	data := makeJPEGWithOrientation(t, 6)
+	if got := jpegOrientation(data); got != 6 {
+		t.Fatalf("orientation=%d", got)
+	}
+	meta, _ := json.Marshal(map[string]any{
+		"format": "nekono-library-scan/1", "title": "T", "dpi": 72,
+		"pages": []any{map[string]any{"file": "pages/1.jpg"}},
+	})
+	zipPath := writeZip(t, map[string][]byte{"meta.json": meta, "pages/1.jpg": data})
+	sink := newMemSink()
+	book, err := ParseScanZIP(context.Background(), zipPath, sink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Original is 40x20; orientation 6 swaps to 20x40.
+	if book.Pages[0].WidthPt != 20 || book.Pages[0].HeightPt != 40 {
+		t.Fatalf("dims=%vx%v", book.Pages[0].WidthPt, book.Pages[0].HeightPt)
+	}
+	key := book.Pages[0].BgRef.(map[string]any)["object_key"].(string)
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(sink.files[key]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Width != 20 || cfg.Height != 40 {
+		t.Fatalf("decoded dims=%dx%d", cfg.Width, cfg.Height)
+	}
+}
+
+// --- protobuf helpers for goodnotes tests ---
+
+func pbVarint(v uint64) []byte { return binary.AppendUvarint(nil, v) }
+func pbTag(num, wire int) []byte {
+	return pbVarint(uint64(num<<3 | wire))
+}
+func pbFieldVarint(num int, v uint64) []byte {
+	out := pbTag(num, 0)
+	return append(out, pbVarint(v)...)
+}
+func pbFieldBytes(num int, b []byte) []byte {
+	out := pbTag(num, 2)
+	out = append(out, pbVarint(uint64(len(b)))...)
+	return append(out, b...)
+}
+func pbFieldDouble(num int, v float64) []byte {
+	out := pbTag(num, 1)
+	var buf [8]byte
+	binary.LittleEndian.PutUint64(buf[:], math.Float64bits(v))
+	return append(out, buf[:]...)
+}
+func gnEventBytes(kind int, payload []byte) []byte {
+	b := pbFieldVarint(1, uint64(kind))
+	b = append(b, pbFieldBytes(2, payload)...)
+	return b
+}
+
+func buildTwoPagePDF() []byte {
+	var b bytes.Buffer
+	var offsets []int
+	b.WriteString("%PDF-1.4\n")
+	add := func(s string) {
+		offsets = append(offsets, b.Len())
+		b.WriteString(s)
+	}
+	add("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+	add("2 0 obj\n<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>\nendobj\n")
+	add("3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Contents 4 0 R /Resources << /Font << /F1 7 0 R >> >> >>\nendobj\n")
+	s1 := "BT /F1 12 Tf 20 360 Td (Page One Text) Tj ET\n"
+	add(fmt.Sprintf("4 0 obj\n<< /Length %d >>\nstream\n%sendstream\nendobj\n", len(s1), s1))
+	add("5 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Contents 6 0 R /Resources << /Font << /F1 7 0 R >> >> >>\nendobj\n")
+	s2 := "BT /F1 12 Tf 20 360 Td (Page Two Text) Tj ET\n"
+	add(fmt.Sprintf("6 0 obj\n<< /Length %d >>\nstream\n%sendstream\nendobj\n", len(s2), s2))
+	add("7 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n")
+	xref := b.Len()
+	fmt.Fprintf(&b, "xref\n0 8\n0000000000 65535 f \n")
+	for _, o := range offsets {
+		fmt.Fprintf(&b, "%010d 00000 n \n", o)
+	}
+	fmt.Fprintf(&b, "trailer\n<< /Size 8 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", xref)
+	return b.Bytes()
+}
+
+func pbFieldFixed32(num int, v float32) []byte {
+	out := pbTag(num, 5)
+	var buf [4]byte
+	binary.LittleEndian.PutUint32(buf[:], math.Float32bits(v))
+	return append(out, buf[:]...)
+}
+
+func pbDelimited(records ...[]byte) []byte {
+	var out []byte
+	for _, r := range records {
+		out = append(out, pbVarint(uint64(len(r)))...)
+		out = append(out, r...)
+	}
+	return out
+}
+
+func lwwString(s string, counter uint64) []byte {
+	ver := append(pbFieldVarint(1, counter), pbFieldVarint(2, 12345)...)
+	return append(pbFieldBytes(1, []byte(s)), pbFieldBytes(2, ver)...)
+}
+
+func gnEventRecord(evType int, objUUID string, payload []byte) []byte {
+	b := pbFieldBytes(1, []byte(objUUID))
+	b = append(b, pbFieldBytes(evType, payload)...)
+	return b
+}
+
+func gnFrame(x, y, w, h float32) []byte {
+	pos := append(pbFieldFixed32(1, x), pbFieldFixed32(2, y)...)
+	size := append(pbFieldFixed32(1, w), pbFieldFixed32(2, h)...)
+	return append(pbFieldBytes(1, pos), pbFieldBytes(2, size)...)
+}
+
+func TestParseGoodNotesSynthetic(t *testing.T) {
+	pdfData := buildTwoPagePDF()
+	pdfSum := sha256.Sum256(pdfData)
+	pdfKey := "assets/" + hex.EncodeToString(pdfSum[:])
+	imgData := makeImage(t, "png", 30, 30)
+	imgSum := sha256.Sum256(imgData)
+	imgKey := "assets/" + hex.EncodeToString(imgSum[:])
+	docUUID := "DOC-UUID-0000"
+	pageUUID1 := "PAGE-UUID-0001"
+	pageUUID2 := "PAGE-UUID-0002"
+	entryUUID1 := "4F9E602E-0000-4000-8000-9E7B12F3BAFF" // last byte FF -> derived 00 (no carry)
+	entryUUID2 := "4F9E602E-0000-4000-8000-9E7B12F3B234"
+	deletedEntry := "DELETED-ENTRY-0001"
+	elemStroke := "11111111-1111-4111-8111-111111111111"
+	elemImage := "22222222-2222-4222-8222-222222222222"
+	elemText := "33333333-3333-4333-8333-333333333333"
+	attObjA := "ATT-OBJ-A"
+	attObjB := "ATT-OBJ-B"
+	fileUUID := "file-bg-1"
+	imgAttUUID := "att-img-1"
+
+	var events [][]byte
+	events = append(events, gnEventRecord(31, docUUID,
+		append(pbFieldBytes(1, []byte(docUUID)), pbFieldBytes(2, lwwString("My Notes", 1))...)))
+	events = append(events, gnEventRecord(60, docUUID,
+		append(pbFieldBytes(1, []byte(docUUID)), pbFieldBytes(2, lwwString("ja_JP", 1))...)))
+	// Two chunk attachment objects pointing at the same 2-page PDF file.
+	attPayloadA := append(pbFieldBytes(1, []byte(attObjA)), pbFieldBytes(2, []byte(fileUUID))...)
+	attPayloadA = append(attPayloadA, pbFieldVarint(5, uint64(len(pdfData)))...)
+	attPayloadA = append(attPayloadA, pbFieldBytes(6, []byte(docUUID))...)
+	attPayloadA = append(attPayloadA, pbFieldBytes(12, append(pbFieldVarint(1, 1), pbFieldVarint(2, 1)...))...)
+	events = append(events, gnEventRecord(6, attObjA, attPayloadA))
+	attPayloadB := append(pbFieldBytes(1, []byte(attObjB)), pbFieldBytes(2, []byte(fileUUID))...)
+	attPayloadB = append(attPayloadB, pbFieldVarint(5, uint64(len(pdfData)))...)
+	attPayloadB = append(attPayloadB, pbFieldBytes(6, []byte(docUUID))...)
+	attPayloadB = append(attPayloadB, pbFieldBytes(12, append(pbFieldVarint(1, 2), pbFieldVarint(2, 1)...))...)
+	events = append(events, gnEventRecord(6, attObjB, attPayloadB))
+	// Page objects: GoodNotes dims are PDF pt * 11/6.
+	mkPageObj := func(pageUUID, attObj string, origPage int) []byte {
+		p := append(pbFieldBytes(1, []byte(docUUID)), pbFieldBytes(2, []byte(pageUUID))...)
+		p = append(p, pbFieldBytes(4, []byte(attObj))...)
+		p = append(p, pbFieldVarint(5, uint64(origPage))...)
+		dim := append(pbFieldFixed32(1, float32(300*11.0/6.0)), pbFieldFixed32(2, float32(400*11.0/6.0))...)
+		p = append(p, pbFieldBytes(8, dim)...)
+		return p
+	}
+	events = append(events, gnEventRecord(2, pageUUID1, mkPageObj(pageUUID1, attObjA, 1)))
+	events = append(events, gnEventRecord(2, pageUUID2, mkPageObj(pageUUID2, attObjB, 2)))
+	// Page list entries; deleted entry has the lowest order key and must vanish.
+	mkEntry := func(entry, pageUUID, order string) []byte {
+		p := append(pbFieldBytes(1, []byte(docUUID)), pbFieldBytes(2, []byte(entry))...)
+		p = append(p, pbFieldBytes(3, lwwString(pageUUID, 1))...)
+		p = append(p, pbFieldBytes(4, lwwString(order, 1))...)
+		return p
+	}
+	events = append(events, gnEventRecord(54, entryUUID1, mkEntry(entryUUID1, pageUUID1, "4uZpq002")))
+	events = append(events, gnEventRecord(54, entryUUID2, mkEntry(entryUUID2, pageUUID2, "4uZpq001")))
+	events = append(events, gnEventRecord(54, deletedEntry, mkEntry(deletedEntry, pageUUID1, "4uZpq000")))
+	events = append(events, gnEventRecord(55, deletedEntry,
+		append(pbFieldBytes(1, []byte(docUUID)), pbFieldBytes(2, []byte(deletedEntry))...)))
+	// Outline with LWW title edit.
+	mkOutline := func(target, item, title string, counter uint64) []byte {
+		p := append(pbFieldBytes(1, []byte(target)), pbFieldBytes(2, []byte(item))...)
+		p = append(p, pbFieldBytes(5, lwwString(title, counter))...)
+		return p
+	}
+	events = append(events, gnEventRecord(65, entryUUID1, mkOutline(entryUUID1, "item-1", "Old Title", 1)))
+	events = append(events, gnEventRecord(65, entryUUID2, mkOutline(entryUUID2, "item-2", "第2章", 1)))
+	events = append(events, gnEventRecord(65, entryUUID1, mkOutline(entryUUID1, "item-1", "第1章", 2)))
+
+	// Notes stream for entryUUID1: adjacent (version, payload) pairs.
+	verRecord := func(elemUUID string, counter, hash uint64, att string) []byte {
+		ver := append(pbFieldVarint(1, counter), pbFieldVarint(2, hash)...)
+		b := append(pbFieldBytes(1, []byte(elemUUID)), pbFieldBytes(2, ver)...)
+		if att != "" {
+			b = append(b, pbFieldBytes(4, []byte(att))...)
+		}
+		b = append(b, pbFieldVarint(8, 1)...)
+		b = append(b, pbFieldVarint(9, 1)...)
+		return b
+	}
+	// bv41 raw blob with header, pen width 25.2, two raw float pairs (GN coords).
+	var blob bytes.Buffer
+	blob.WriteString("bv41")
+	blob.Write([]byte{1, 2, 3, 4})
+	blob.WriteString("vA(f)")
+	blob.Write([]byte{0, 2, 0})
+	_ = binary.Write(&blob, binary.LittleEndian, float32(25.2))
+	blob.Write([]byte{0xFF, 0xFF, 0xFF, 0xFF})
+	for _, f := range []float32{110, 110, 132, 110} {
+		_ = binary.Write(&blob, binary.LittleEndian, f)
+	}
+	blob.Write([]byte{0xFE, 0xFF, 0xFF, 0xFF})
+	blob.WriteString("bv4$")
+	strokePayload := pbFieldBytes(1, []byte(elemStroke))
+	strokePayload = append(strokePayload, pbFieldBytes(2, blob.Bytes())...)
+	strokeColor := append(pbFieldFixed32(1, 1.0), pbFieldFixed32(4, 1.0)...)
+	strokePayload = append(strokePayload, pbFieldBytes(4, strokeColor)...)
+	strokeRecord := pbFieldBytes(7, strokePayload)
+
+	imgPayload := pbFieldBytes(1, []byte(elemImage))
+	imgPayload = append(imgPayload, pbFieldBytes(2, gnFrame(110, 110, 55, 55))...)
+	imgPayload = append(imgPayload, pbFieldBytes(3, gnFrame(110, 110, 55, 55))...)
+	imgPayload = append(imgPayload, pbFieldBytes(4, []byte(imgAttUUID))...)
+	imageRecord := pbFieldBytes(1, imgPayload)
+
+	textPayload := pbFieldBytes(1, []byte(elemText))
+	textPayload = append(textPayload, pbFieldBytes(2, gnFrame(110, 110, 110, 55))...)
+	textPayload = append(textPayload, pbFieldBytes(3, gnFrame(110, 110, 110, 55))...)
+	textColor := pbFieldFixed32(1, 1.0)
+	textPayload = append(textPayload, pbFieldBytes(4, textColor)...)
+	textPayload = append(textPayload, pbFieldBytes(6, []byte(`{\rtf1\ansi Hello Note}`))...)
+	textPayload = append(textPayload, pbFieldFixed32(10, 12.0)...)
+	textRecord := pbFieldBytes(8, textPayload)
+
+	notesData := pbDelimited(
+		verRecord(elemStroke, 3, 99, ""), strokeRecord,
+		verRecord(elemImage, 2, 88, imgAttUUID), imageRecord,
+		verRecord(elemText, 1, 77, ""), textRecord,
+	)
+	notesPath1 := "notes/" + deriveUUIDFilename(entryUUID1)
+	if !strings.HasSuffix(notesPath1, "BA00") {
+		t.Fatalf("unexpected derived notes path %q", notesPath1)
+	}
+	// Handwriting recognition search file for entryUUID1.
+	searchBlock := pbFieldBytes(3, []byte("手書き認識テスト"))
+	searchMsg := append(pbFieldBytes(5, []byte(entryUUID1)), pbFieldBytes(6, searchBlock)...)
+	searchPath := "search/" + deriveUUIDFilename(entryUUID1)
+
+	zipPath := writeZip(t, map[string][]byte{
+		"index.events.pb":           pbDelimited(events...),
+		"attachments/" + fileUUID:   pdfData,
+		"attachments/" + imgAttUUID: imgData,
+		notesPath1:                  notesData,
+		searchPath:                  searchMsg,
+	})
+	sink := newMemSink()
+	book, err := ParseGoodNotes(context.Background(), zipPath, sink)
+	if err != nil {
+		t.Fatalf("ParseGoodNotes: %v", err)
+	}
+	if book.Title != "My Notes" || book.Author != "" || book.Lang != "ja_JP" {
+		t.Fatalf("meta title=%q author=%q lang=%q", book.Title, book.Author, book.Lang)
+	}
+	if len(book.Pages) != 2 {
+		t.Fatalf("pages=%d", len(book.Pages))
+	}
+	// entryUUID2 has order key 4uZpq001 so it is page 0; entryUUID1 is page 1.
+	if !strings.Contains(book.Pages[0].Text, "Page Two Text") || !strings.Contains(book.Pages[1].Text, "Page One Text") {
+		t.Fatalf("page texts: %q / %q", book.Pages[0].Text, book.Pages[1].Text)
+	}
+	if !strings.Contains(book.Pages[1].Text, "Hello Note") || !strings.Contains(book.Pages[1].Text, "✍ 手書き認識テスト") {
+		t.Fatalf("page1 extras missing: %q", book.Pages[1].Text)
+	}
+	if book.Pages[0].WidthPt < 299 || book.Pages[0].WidthPt > 301 || book.Pages[0].HeightPt < 399 || book.Pages[0].HeightPt > 401 {
+		t.Fatalf("page0 dims=%vx%v", book.Pages[0].WidthPt, book.Pages[0].HeightPt)
+	}
+	ref := book.Pages[1].BgRef.(map[string]any)
+	if ref["kind"] != "pdf" || ref["object_key"] != pdfKey || ref["page"] != 0 {
+		t.Fatalf("page1 bg_ref=%+v", ref)
+	}
+	if len(sink.files[pdfKey]) == 0 || len(sink.files[imgKey]) == 0 {
+		t.Fatalf("assets missing: pdf=%d img=%d", len(sink.files[pdfKey]), len(sink.files[imgKey]))
+	}
+	if len(book.Outline) != 2 || book.Outline[0].Title != "第2章" || book.Outline[0].PageIdx != 0 || book.Outline[1].Title != "第1章" || book.Outline[1].PageIdx != 1 {
+		t.Fatalf("outline=%+v", book.Outline)
+	}
+	// Notes elements: stroke, image and text box on page index 1 (entryUUID1).
+	if len(book.Elements) != 3 {
+		t.Fatalf("elements=%d: %+v", len(book.Elements), book.Elements)
+	}
+	byKind := map[string]ParsedElement{}
+	for _, el := range book.Elements {
+		if el.PageIdx != 1 {
+			t.Fatalf("element page=%d want 1", el.PageIdx)
+		}
+		byKind[el.Kind] = el
+	}
+	stroke := byKind["stroke"]
+	if stroke.ElemID != elemStroke || stroke.LWWCounter != 3 || stroke.LWWHash != "99" {
+		t.Fatalf("stroke meta=%+v", stroke)
+	}
+	sd := stroke.Data.(map[string]any)
+	if sd["type"] != "stroke" || sd["tool"] != "pen" {
+		t.Fatalf("stroke data=%+v", sd)
+	}
+	pts := sd["points"].([][]float64)
+	if len(pts) != 2 {
+		t.Fatalf("stroke points=%v", pts)
+	}
+	if math.Abs(pts[0][0]-60) > 0.1 || math.Abs(pts[0][1]-340) > 0.1 {
+		t.Fatalf("stroke point0=%v", pts[0])
+	}
+	if math.Abs(pts[1][0]-72) > 0.1 || pts[0][2] != 1 {
+		t.Fatalf("stroke point1=%v", pts[1])
+	}
+	img := byKind["image"]
+	id := img.Data.(map[string]any)
+	if id["type"] != "image" || id["attachment"] != hex.EncodeToString(imgSum[:]) {
+		t.Fatalf("image data=%+v", id)
+	}
+	frame := id["frame"].([]float64)
+	if len(frame) != 4 || math.Abs(frame[0]-60) > 0.1 || math.Abs(frame[1]-310) > 0.1 || math.Abs(frame[2]-30) > 0.1 || math.Abs(frame[3]-30) > 0.1 {
+		t.Fatalf("image frame=%v", frame)
+	}
+	txt := byKind["text"]
+	td := txt.Data.(map[string]any)
+	if td["type"] != "text" || td["text"] != "Hello Note" || td["font_size"].(float64) != 12 {
+		t.Fatalf("text data=%+v", td)
+	}
+	tf := td["frame"].([]float64)
+	if len(tf) != 4 || math.Abs(tf[0]-60) > 0.1 || math.Abs(tf[2]-60) > 0.1 || math.Abs(tf[3]-30) > 0.1 {
+		t.Fatalf("text frame=%v", tf)
+	}
+}
+
+func TestDetectKind(t *testing.T) {
+	dir := t.TempDir()
+	pdfPath := filepath.Join(dir, "random-name.bin")
+	_ = os.WriteFile(pdfPath, buildTwoPagePDF(), 0o644)
+	if k, err := DetectKind(pdfPath); err != nil || k != "pdf" {
+		t.Fatalf("pdf kind=%q err=%v", k, err)
+	}
+	meta, _ := json.Marshal(map[string]any{
+		"format": "nekono-library-scan/1", "title": "T",
+		"pages": []any{map[string]any{"file": "pages/1.jpg"}},
+	})
+	scanPath := writeZip(t, map[string][]byte{
+		"meta.json": meta, "pages/1.jpg": makeImage(t, "jpeg", 10, 10),
+	})
+	if k, err := DetectKind(scanPath); err != nil || k != "images" {
+		t.Fatalf("scan kind=%q err=%v", k, err)
+	}
+	gnPath := writeZip(t, map[string][]byte{"index.events.pb": []byte{0x08, 0x01}})
+	if k, err := DetectKind(gnPath); err != nil || k != "goodnotes" {
+		t.Fatalf("gn kind=%q err=%v", k, err)
+	}
+	badPath := filepath.Join(dir, "bad.txt")
+	_ = os.WriteFile(badPath, []byte("hello"), 0o644)
+	if _, err := DetectKind(badPath); err == nil {
+		t.Fatal("expected error for unknown content")
+	}
+}
+
+func TestScanSizeMismatchAddsWarning(t *testing.T) {
+	meta, _ := json.Marshal(map[string]any{
+		"format": "nekono-library-scan/1", "title": "T", "dpi": 72,
+		"pages": []any{map[string]any{
+			"file": "pages/1.jpg", "width_pt": 999.0, "height_pt": 50.0,
+		}},
+	})
+	zipPath := writeZip(t, map[string][]byte{
+		"meta.json": meta, "pages/1.jpg": makeImage(t, "jpeg", 100, 100),
+	})
+	book, err := ParseScanZIP(context.Background(), zipPath, newMemSink())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(book.Warnings) == 0 {
+		t.Fatal("expected size mismatch warning")
+	}
+	// Declared dimensions are kept; only a warning is emitted.
+	if book.Pages[0].WidthPt != 999 || book.Pages[0].HeightPt != 50 {
+		t.Fatalf("dims=%vx%v", book.Pages[0].WidthPt, book.Pages[0].HeightPt)
+	}
+}
+
+func TestReadZipBudgetRejectsActualExpansion(t *testing.T) {
+	zipPath := writeZip(t, map[string][]byte{"a.txt": []byte("0123456789"), "b.txt": []byte("abcdefghij")})
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer zr.Close()
+	budget := &zipReadBudget{limit: 15}
+	if _, err := readZipFileBudget(zr.File[0], 1024, budget); err != nil {
+		t.Fatalf("first file: %v", err)
+	}
+	if _, err := readZipFileBudget(zr.File[1], 1024, budget); err == nil || !strings.Contains(err.Error(), ErrInvalidArchive.Error()) {
+		t.Fatalf("expected archive limit error, got %v", err)
+	}
+}
+
+func TestParseBV41PackedLineApproximation(t *testing.T) {
+	var blob bytes.Buffer
+	blob.WriteString("bv41")
+	blob.Write([]byte{1, 2, 3, 4})
+	blob.WriteString("vA(f)")
+	blob.Write([]byte{0, 2, 0})
+	_ = binary.Write(&blob, binary.LittleEndian, float32(20.0))
+	blob.Write([]byte{0xFF, 0xFF, 0xFF, 0xFF})
+	_ = binary.Write(&blob, binary.LittleEndian, float32(110))
+	_ = binary.Write(&blob, binary.LittleEndian, float32(110))
+	blob.Write([]byte{0x08, 0x00, 0x31})
+	blob.Write([]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0})
+	_ = binary.Write(&blob, binary.LittleEndian, float32(220))
+	_ = binary.Write(&blob, binary.LittleEndian, float32(110))
+	blob.Write([]byte{0xFE, 0xFF, 0xFF, 0xFF})
+	blob.WriteString("bv4$")
+	pts, width := parseBV41(blob.Bytes())
+	if len(pts) < 2 {
+		t.Fatalf("packed points=%v", pts)
+	}
+	if math.Abs(pts[0][0]-110) > 1 || math.Abs(pts[len(pts)-1][0]-220) > 1 {
+		t.Fatalf("packed endpoints=%v", pts)
+	}
+	if math.Abs(width-20) > 0.1 {
+		t.Fatalf("width=%v", width)
+	}
+}
+
+func TestGoodNotesSharedPDFAttachmentReadOnce(t *testing.T) {
+	pdfData := buildTwoPagePDF()
+	docUUID := "DOC-SHARED"
+	attObj := "ATT-SHARED-PDF"
+	fileUUID := "shared-pdf-file"
+	var events [][]byte
+	attPayload := append(pbFieldBytes(1, []byte(attObj)), pbFieldBytes(2, []byte(fileUUID))...)
+	attPayload = append(attPayload, pbFieldVarint(5, uint64(len(pdfData)))...)
+	attPayload = append(attPayload, pbFieldBytes(6, []byte(docUUID))...)
+	attPayload = append(attPayload, pbFieldBytes(12, append(pbFieldVarint(1, 1), pbFieldVarint(2, 2)...))...)
+	events = append(events, gnEventRecord(6, attObj, attPayload))
+	for i, orig := range []int{1, 2, 1} {
+		pageUUID := fmt.Sprintf("PAGE-SHARED-%d", i+1)
+		entryUUID := fmt.Sprintf("ENTRY-SHARED-%d", i+1)
+		pagePayload := append(pbFieldBytes(1, []byte(docUUID)), pbFieldBytes(2, []byte(pageUUID))...)
+		pagePayload = append(pagePayload, pbFieldBytes(4, []byte(attObj))...)
+		pagePayload = append(pagePayload, pbFieldVarint(5, uint64(orig))...)
+		events = append(events, gnEventRecord(2, pageUUID, pagePayload))
+		entryPayload := append(pbFieldBytes(1, []byte(docUUID)), pbFieldBytes(2, []byte(entryUUID))...)
+		entryPayload = append(entryPayload, pbFieldBytes(3, lwwString(pageUUID, 1))...)
+		entryPayload = append(entryPayload, pbFieldBytes(4, lwwString(fmt.Sprintf("000%d", i+1), 1))...)
+		events = append(events, gnEventRecord(54, entryUUID, entryPayload))
+	}
+	idxData := pbDelimited(events...)
+	zipPath := writeZip(t, map[string][]byte{
+		"index.events.pb":         idxData,
+		"attachments/" + fileUUID: pdfData,
+	})
+	oldLimit := maxZipTotalUnpacked
+	defer func() { maxZipTotalUnpacked = oldLimit }()
+	maxZipTotalUnpacked = int64(len(idxData) + len(pdfData) + 16)
+	book, err := ParseGoodNotes(context.Background(), zipPath, newMemSink())
+	if err != nil {
+		t.Fatalf("ParseGoodNotes with shared PDF: %v", err)
+	}
+	if len(book.Pages) != 3 {
+		t.Fatalf("pages=%d want 3", len(book.Pages))
+	}
+	if !strings.Contains(book.Pages[0].Text, "Page One") || !strings.Contains(book.Pages[1].Text, "Page Two") || !strings.Contains(book.Pages[2].Text, "Page One") {
+		t.Fatalf("unexpected texts: %q / %q / %q", book.Pages[0].Text, book.Pages[1].Text, book.Pages[2].Text)
+	}
+}
+
+func TestGoodNotesSharedImageAttachmentReadOnce(t *testing.T) {
+	imgData := makeImage(t, "png", 20, 20)
+	docUUID := "DOC-SHARED-IMG"
+	attObj := "ATT-SHARED-IMG"
+	fileUUID := "shared-img-file"
+	var events [][]byte
+	attPayload := append(pbFieldBytes(1, []byte(attObj)), pbFieldBytes(2, []byte(fileUUID))...)
+	attPayload = append(attPayload, pbFieldVarint(5, uint64(len(imgData)))...)
+	attPayload = append(attPayload, pbFieldBytes(6, []byte(docUUID))...)
+	events = append(events, gnEventRecord(6, attObj, attPayload))
+	for i := 0; i < 3; i++ {
+		pageUUID := fmt.Sprintf("PAGE-IMG-%d", i+1)
+		entryUUID := fmt.Sprintf("ENTRY-IMG-%d", i+1)
+		pagePayload := append(pbFieldBytes(1, []byte(docUUID)), pbFieldBytes(2, []byte(pageUUID))...)
+		pagePayload = append(pagePayload, pbFieldBytes(4, []byte(attObj))...)
+		pagePayload = append(pagePayload, pbFieldVarint(5, 1)...)
+		dim := append(pbFieldFixed32(1, 110), pbFieldFixed32(2, 110)...)
+		pagePayload = append(pagePayload, pbFieldBytes(8, dim)...)
+		events = append(events, gnEventRecord(2, pageUUID, pagePayload))
+		entryPayload := append(pbFieldBytes(1, []byte(docUUID)), pbFieldBytes(2, []byte(entryUUID))...)
+		entryPayload = append(entryPayload, pbFieldBytes(3, lwwString(pageUUID, 1))...)
+		entryPayload = append(entryPayload, pbFieldBytes(4, lwwString(fmt.Sprintf("000%d", i+1), 1))...)
+		events = append(events, gnEventRecord(54, entryUUID, entryPayload))
+	}
+	idxData := pbDelimited(events...)
+	zipPath := writeZip(t, map[string][]byte{
+		"index.events.pb":         idxData,
+		"attachments/" + fileUUID: imgData,
+	})
+	oldLimit := maxZipTotalUnpacked
+	defer func() { maxZipTotalUnpacked = oldLimit }()
+	maxZipTotalUnpacked = int64(len(idxData) + len(imgData) + 16)
+	sink := newMemSink()
+	book, err := ParseGoodNotes(context.Background(), zipPath, sink)
+	if err != nil {
+		t.Fatalf("ParseGoodNotes with shared image: %v", err)
+	}
+	if len(book.Pages) != 3 {
+		t.Fatalf("pages=%d want 3", len(book.Pages))
+	}
+	for i, p := range book.Pages {
+		ref := p.BgRef.(map[string]any)
+		if ref["kind"] != "image" || ref["object_key"] == "" {
+			t.Fatalf("page %d bg_ref=%+v", i, ref)
+		}
+	}
+	if len(sink.files) != 1 {
+		t.Fatalf("expected one cached image asset, got %d", len(sink.files))
+	}
+}

@@ -1,0 +1,961 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"image"
+	"image/color"
+	"image/jpeg"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/nananek/nekono-library/server/internal/auth"
+	"github.com/nananek/nekono-library/server/internal/config"
+	"github.com/nananek/nekono-library/server/internal/db"
+	"github.com/nananek/nekono-library/server/internal/model"
+	"github.com/nananek/nekono-library/server/internal/search"
+	"github.com/nananek/nekono-library/server/internal/storage"
+)
+
+type fakeAuthStore struct {
+	auth.Store
+	mu         sync.Mutex
+	passkeys   []model.Passkey
+	sessions   map[string]model.Session
+	byHash     map[string]string
+	challenges map[string]fakeChallenge
+}
+
+type fakeChallenge struct {
+	kind      string
+	challenge []byte
+	userID    string
+	expires   time.Time
+	used      bool
+}
+
+func newFakeAuthStore() *fakeAuthStore {
+	return &fakeAuthStore{
+		sessions: map[string]model.Session{}, byHash: map[string]string{},
+		challenges: map[string]fakeChallenge{},
+	}
+}
+
+func (f *fakeAuthStore) EnsureOwner(context.Context, string, string) error { return nil }
+func (f *fakeAuthStore) CountPasskeys(context.Context, string) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.passkeys), nil
+}
+func (f *fakeAuthStore) ListPasskeys(context.Context, string) ([]model.Passkey, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]model.Passkey(nil), f.passkeys...), nil
+}
+func (f *fakeAuthStore) GetPasskeyByCredential(context.Context, []byte) (model.Passkey, error) {
+	return model.Passkey{}, errors.New("not found")
+}
+func (f *fakeAuthStore) InsertPasskey(_ context.Context, p model.Passkey) error {
+	f.mu.Lock()
+	f.passkeys = append(f.passkeys, p)
+	f.mu.Unlock()
+	return nil
+}
+func (f *fakeAuthStore) UpdatePasskeyUsage(context.Context, string, uint32, bool, bool, time.Time) error {
+	return nil
+}
+func (f *fakeAuthStore) DeletePasskey(context.Context, string, string) error { return nil }
+func (f *fakeAuthStore) ClearPasskeys(context.Context, string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.passkeys = nil
+	f.sessions = map[string]model.Session{}
+	f.byHash = map[string]string{}
+	return nil
+}
+func (f *fakeAuthStore) CreateChallenge(_ context.Context, kind string, ch []byte, userID string, exp time.Time) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	id := uuid.NewString()
+	f.challenges[id] = fakeChallenge{kind: kind, challenge: append([]byte(nil), ch...), userID: userID, expires: exp}
+	return id, nil
+}
+func (f *fakeAuthStore) ConsumeChallenge(_ context.Context, id, kind string) ([]byte, string, time.Time, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	c, ok := f.challenges[id]
+	if !ok || c.used || c.kind != kind || time.Now().After(c.expires) {
+		return nil, "", time.Time{}, errors.New("invalid challenge")
+	}
+	c.used = true
+	f.challenges[id] = c
+	return c.challenge, c.userID, c.expires, nil
+}
+func (f *fakeAuthStore) InsertSession(_ context.Context, s model.Session, tokenHash []byte) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.sessions[s.ID] = s
+	f.byHash[hex.EncodeToString(tokenHash)] = s.ID
+	return nil
+}
+func (f *fakeAuthStore) SessionByTokenHash(_ context.Context, tokenHash []byte) (model.Session, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	id, ok := f.byHash[hex.EncodeToString(tokenHash)]
+	if !ok {
+		return model.Session{}, errors.New("not found")
+	}
+	return f.sessions[id], nil
+}
+func (f *fakeAuthStore) TouchSession(context.Context, string, time.Time) error { return nil }
+func (f *fakeAuthStore) RevokeSession(_ context.Context, id string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s, ok := f.sessions[id]
+	if ok {
+		now := time.Now()
+		s.RevokedAt = &now
+		f.sessions[id] = s
+	}
+	return nil
+}
+func (f *fakeAuthStore) ListSessions(context.Context, string) ([]model.Session, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []model.Session
+	for _, s := range f.sessions {
+		if s.RevokedAt == nil {
+			out = append(out, s)
+		}
+	}
+	return out, nil
+}
+func (f *fakeAuthStore) RevokeSessionByID(ctx context.Context, _, id string) error {
+	return f.RevokeSession(ctx, id)
+}
+
+type fakeStore struct {
+	Store
+	mu sync.Mutex
+
+	books      []model.Book
+	bookByID   map[string]model.Book
+	pages      map[string]map[int]model.Page
+	elements   map[string]map[int][]json.RawMessage
+	outlines   map[string][]model.OutlineNode
+	folders    []model.Folder
+	tags       []map[string]any
+	uploads    map[string]model.Upload
+	jobs       map[string]model.Job
+	lastList   map[string]string
+	lastUpdate map[string]any
+	nextJobID  int
+}
+
+func newFakeStore() *fakeStore {
+	return &fakeStore{
+		bookByID: map[string]model.Book{},
+		pages:    map[string]map[int]model.Page{},
+		elements: map[string]map[int][]json.RawMessage{},
+		outlines: map[string][]model.OutlineNode{},
+		uploads:  map[string]model.Upload{},
+		jobs:     map[string]model.Job{},
+	}
+}
+
+func (f *fakeStore) ListBooks(_ context.Context, folder, tag, q, sortBy string, limit, offset int) ([]model.Book, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lastList = map[string]string{"folder": folder, "tag": tag, "q": q, "sort": sortBy, "limit": fmt.Sprint(limit), "offset": fmt.Sprint(offset)}
+	return append([]model.Book(nil), f.books...), nil
+}
+func (f *fakeStore) GetBook(_ context.Context, id string) (model.Book, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	b, ok := f.bookByID[id]
+	if !ok {
+		return b, db.ErrNotFound
+	}
+	return b, nil
+}
+func (f *fakeStore) UpdateBook(_ context.Context, id string, title, author *string, folderSet bool, folderID *string, tags []string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	b, ok := f.bookByID[id]
+	if !ok {
+		return db.ErrNotFound
+	}
+	if title != nil {
+		b.Title = *title
+	}
+	if author != nil {
+		b.Author = *author
+	}
+	if folderSet {
+		b.FolderID = folderID
+	}
+	if tags != nil {
+		b.Tags = tags
+	}
+	f.bookByID[id] = b
+	f.lastUpdate = map[string]any{"title": title, "tags": tags}
+	return nil
+}
+func (f *fakeStore) DeleteBook(_ context.Context, id string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.bookByID[id]; !ok {
+		return db.ErrNotFound
+	}
+	delete(f.bookByID, id)
+	return nil
+}
+func (f *fakeStore) GetPage(_ context.Context, bookID string, idx int) (model.Page, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	m := f.pages[bookID]
+	if m == nil {
+		return model.Page{}, db.ErrNotFound
+	}
+	p, ok := m[idx]
+	if !ok {
+		return model.Page{}, db.ErrNotFound
+	}
+	return p, nil
+}
+func (f *fakeStore) ListElements(_ context.Context, bookID string, pageIdx int) ([]json.RawMessage, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if m := f.elements[bookID]; m != nil {
+		return m[pageIdx], nil
+	}
+	return nil, nil
+}
+
+func (f *fakeStore) ListOutlines(_ context.Context, bookID string) ([]model.OutlineNode, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.outlines[bookID], nil
+}
+func (f *fakeStore) ListFolders(context.Context) ([]model.Folder, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]model.Folder(nil), f.folders...), nil
+}
+func (f *fakeStore) CreateFolder(_ context.Context, parentID *string, name string) (model.Folder, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	fl := model.Folder{ID: uuid.NewString(), ParentID: parentID, Name: name}
+	f.folders = append(f.folders, fl)
+	return fl, nil
+}
+func (f *fakeStore) UpdateFolder(context.Context, string, *string, bool, *string) error { return nil }
+func (f *fakeStore) DeleteFolder(context.Context, string, bool) error                   { return nil }
+func (f *fakeStore) ListTags(context.Context) ([]map[string]any, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.tags, nil
+}
+func (f *fakeStore) InsertUpload(_ context.Context, u model.Upload) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.uploads[u.ID] = u
+	return nil
+}
+func (f *fakeStore) GetUpload(_ context.Context, id string) (model.Upload, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	u, ok := f.uploads[id]
+	if !ok {
+		return u, db.ErrNotFound
+	}
+	return u, nil
+}
+func (f *fakeStore) SetUploadPart(_ context.Context, id string, part int, info model.UploadPartInfo) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	u, ok := f.uploads[id]
+	if !ok {
+		return 0, db.ErrNotFound
+	}
+	if u.Parts == nil {
+		u.Parts = map[string]model.UploadPartInfo{}
+	}
+	u.Parts[fmt.Sprint(part)] = info
+	var total int64
+	for _, p := range u.Parts {
+		total += p.Size
+	}
+	u.Received = total
+	f.uploads[id] = u
+	return total, nil
+}
+func (f *fakeStore) SetUploadMultipartID(_ context.Context, id, multipartID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	u, ok := f.uploads[id]
+	if !ok {
+		return db.ErrNotFound
+	}
+	u.MultipartID = multipartID
+	f.uploads[id] = u
+	return nil
+}
+func (f *fakeStore) CompleteUpload(_ context.Context, id string, metadata map[string]any, jobID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	u, ok := f.uploads[id]
+	if !ok || u.State != "open" {
+		return db.ErrNotFound
+	}
+	u.State = "completed"
+	u.Metadata = metadata
+	u.JobID = &jobID
+	f.uploads[id] = u
+	return nil
+}
+func (f *fakeStore) DeleteUpload(_ context.Context, id string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.uploads, id)
+	return nil
+}
+func (f *fakeStore) CreateJob(_ context.Context, kind string, args any) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.nextJobID++
+	id := uuid.NewString()
+	f.jobs[id] = model.Job{ID: id, Kind: kind, Args: args, State: "pending", CreatedAt: time.Now()}
+	return id, nil
+}
+func (f *fakeStore) GetJob(_ context.Context, id string) (model.Job, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	j, ok := f.jobs[id]
+	if !ok {
+		return j, db.ErrNotFound
+	}
+	return j, nil
+}
+func (f *fakeStore) ListPages(_ context.Context, bookID string) ([]model.Page, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []model.Page
+	for _, p := range f.pages[bookID] {
+		out = append(out, p)
+	}
+	return out, nil
+}
+
+type fakeSearcher struct {
+	got  search.Query
+	hits []model.Hit
+}
+
+func (f *fakeSearcher) Search(_ context.Context, q search.Query) ([]model.Hit, error) {
+	f.got = q
+	return f.hits, nil
+}
+
+type testEnv struct {
+	srv       *Server
+	store     *fakeStore
+	authStore *fakeAuthStore
+	blobs     *storage.Local
+	searcher  *fakeSearcher
+	cookie    string
+}
+
+func newTestEnv(t *testing.T) *testEnv {
+	t.Helper()
+	store := newFakeStore()
+	authStore := newFakeAuthStore()
+	blobs, err := storage.NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash, err := auth.HashPassword("secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Config{
+		Username: "owner", PasswordHash: hash, RPID: "localhost", Origin: "https://localhost",
+		CacheDir: t.TempDir(),
+	}
+	svc, err := auth.NewService(authStore, auth.Config{
+		Username: cfg.Username, PasswordHash: cfg.PasswordHash, RPID: cfg.RPID, Origin: cfg.Origin,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.EnsureOwner(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	searcher := &fakeSearcher{}
+	srv := New(Options{Config: cfg, Store: store, Auth: svc, Blobs: blobs, Searcher: searcher})
+	return &testEnv{srv: srv, store: store, authStore: authStore, blobs: blobs, searcher: searcher}
+}
+
+func (e *testEnv) request(t *testing.T, method, path string, body any, cookie string) *httptest.ResponseRecorder {
+	t.Helper()
+	var r io.Reader
+	if body != nil {
+		switch v := body.(type) {
+		case []byte:
+			r = bytes.NewReader(v)
+		case string:
+			r = bytes.NewReader([]byte(v))
+		default:
+			b, _ := json.Marshal(v)
+			r = bytes.NewReader(b)
+		}
+	}
+	req := httptest.NewRequest(method, path, r)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if cookie != "" {
+		req.Header.Set("Cookie", cookie)
+	}
+	rr := httptest.NewRecorder()
+	e.srv.ServeHTTP(rr, req)
+	return rr
+}
+
+func (e *testEnv) login(t *testing.T) string {
+	t.Helper()
+	rr := e.request(t, "POST", "/api/v1/auth/password/login", map[string]string{"username": "owner", "password": "secret"}, "")
+	if rr.Code != 200 {
+		t.Fatalf("login status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	for _, c := range rr.Result().Cookies() {
+		if c.Name == sessionCookieName {
+			return c.Name + "=" + c.Value
+		}
+	}
+	t.Fatal("no session cookie")
+	return ""
+}
+
+func decodeBody(t *testing.T, rr *httptest.ResponseRecorder) map[string]any {
+	t.Helper()
+	var out map[string]any
+	if err := json.Unmarshal(rr.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode body %q: %v", rr.Body.String(), err)
+	}
+	return out
+}
+
+func TestStaticServesPWA(t *testing.T) {
+	e := newTestEnv(t)
+	rr := e.request(t, "GET", "/", nil, "")
+	if rr.Code != 200 || !bytes.Contains(rr.Body.Bytes(), []byte(`id="app"`)) {
+		t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	if ct := rr.Header().Get("Content-Type"); ct != "text/html; charset=utf-8" {
+		t.Fatalf("content-type=%q", ct)
+	}
+	rr = e.request(t, "GET", "/app.js", nil, "")
+	if rr.Code != 200 || !bytes.Contains(rr.Body.Bytes(), []byte("api/v1/auth/password/login")) {
+		t.Fatalf("app.js status=%d", rr.Code)
+	}
+	js := rr.Body.String()
+	for _, want := range []string{"/api/v1/search", "viewer_url", "snippet"} {
+		if !strings.Contains(js, want) {
+			t.Errorf("PWA app.js lacks search integration %q", want)
+		}
+	}
+}
+
+func TestAuthFlow(t *testing.T) {
+	e := newTestEnv(t)
+	rr := e.request(t, "GET", "/api/v1/auth/me", nil, "")
+	if rr.Code != 200 || decodeBody(t, rr)["authenticated"] != false {
+		t.Fatalf("me: %d %s", rr.Code, rr.Body.String())
+	}
+	// Origin check.
+	req := httptest.NewRequest("POST", "/api/v1/auth/logout", nil)
+	req.Header.Set("Origin", "https://evil.example")
+	rr = httptest.NewRecorder()
+	e.srv.ServeHTTP(rr, req)
+	if rr.Code != 403 {
+		t.Fatalf("origin mismatch status=%d", rr.Code)
+	}
+	// Wrong password.
+	rr = e.request(t, "POST", "/api/v1/auth/password/login", map[string]string{"username": "owner", "password": "bad"}, "")
+	if rr.Code != 401 {
+		t.Fatalf("wrong password status=%d", rr.Code)
+	}
+	body := decodeBody(t, rr)
+	if body["error"].(map[string]any)["code"] != "invalid_credentials" {
+		t.Fatalf("error body=%v", body)
+	}
+	// Correct password sets secure HttpOnly cookie.
+	rr = e.request(t, "POST", "/api/v1/auth/password/login", map[string]string{"username": "owner", "password": "secret"}, "")
+	if rr.Code != 200 {
+		t.Fatalf("login status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var sessionCookie *http.Cookie
+	for _, c := range rr.Result().Cookies() {
+		if c.Name == sessionCookieName {
+			sessionCookie = c
+		}
+	}
+	if sessionCookie == nil || !sessionCookie.HttpOnly || !sessionCookie.Secure || sessionCookie.SameSite != http.SameSiteLaxMode {
+		t.Fatalf("cookie attributes: %+v", sessionCookie)
+	}
+	cookie := sessionCookie.Name + "=" + sessionCookie.Value
+	rr = e.request(t, "GET", "/api/v1/books", nil, "")
+	if rr.Code != 401 {
+		t.Fatalf("unauthenticated books status=%d", rr.Code)
+	}
+	rr = e.request(t, "GET", "/api/v1/auth/me", nil, cookie)
+	b := decodeBody(t, rr)
+	if b["authenticated"] != true || b["username"] != "owner" {
+		t.Fatalf("me authed=%v", b)
+	}
+	rr = e.request(t, "POST", "/api/v1/auth/logout", nil, cookie)
+	if rr.Code != 200 {
+		t.Fatalf("logout status=%d", rr.Code)
+	}
+	rr = e.request(t, "GET", "/api/v1/auth/me", nil, cookie)
+	if decodeBody(t, rr)["authenticated"] != false {
+		t.Fatal("session survived logout")
+	}
+}
+
+func TestPasswordLoginBlockedWhenPasskeyExists(t *testing.T) {
+	e := newTestEnv(t)
+	e.authStore.mu.Lock()
+	e.authStore.passkeys = append(e.authStore.passkeys, model.Passkey{ID: uuid.NewString(), UserID: "x", CredentialID: []byte("c1")})
+	e.authStore.mu.Unlock()
+	rr := e.request(t, "GET", "/api/v1/auth/me", nil, "")
+	if decodeBody(t, rr)["has_passkeys"] != true {
+		t.Fatalf("me body=%s", rr.Body.String())
+	}
+	rr = e.request(t, "POST", "/api/v1/auth/password/login", map[string]string{"username": "owner", "password": "secret"}, "")
+	if rr.Code != 403 || decodeBody(t, rr)["error"].(map[string]any)["code"] != "passkey_required" {
+		t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
+	}
+}
+
+func TestPasswordLoginFormAttributes(t *testing.T) {
+	e := newTestEnv(t)
+	// The PWA login screen must expose a password-manager friendly form.
+	rr := e.request(t, "GET", "/app.js", nil, "")
+	if rr.Code != 200 {
+		t.Fatalf("app.js status=%d", rr.Code)
+	}
+	body := rr.Body.String()
+	for _, want := range []string{
+		`id="username"`, `name="username"`, `type="text"`, `autocomplete="username"`,
+		`id="password"`, `name="password"`, `type="password"`, `autocomplete="current-password"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("login form lacks %q", want)
+		}
+	}
+}
+
+func TestLibraryEndpoints(t *testing.T) {
+	e := newTestEnv(t)
+	cookie := e.login(t)
+	bookID := uuid.NewString()
+	book := model.Book{ID: bookID, Title: "Book", Author: "A", SourceKind: "pdf", PageCount: 2, Tags: []string{"t1"}}
+	e.store.bookByID[bookID] = book
+	e.store.books = []model.Book{book}
+	e.store.folders = []model.Folder{{ID: "f1", Name: "Root"}, {ID: "f2", ParentID: strptr("f1"), Name: "Child"}}
+	e.store.tags = []map[string]any{{"id": "t1", "name": "tag1", "count": 1}}
+	page := model.Page{BookID: bookID, Idx: 0, WidthPt: 200, HeightPt: 300, Text: "hello", TextSource: "pdf", TextRevision: 1,
+		BgRef: json.RawMessage(`{"kind":"image","object_key":"assets/abc"}`), Words: []model.Word{{Off: 0, Len: 5, X: 1, Y: 2, W: 3, H: 4}}}
+	e.store.pages[bookID] = map[int]model.Page{0: page}
+	e.store.elements[bookID] = map[int][]json.RawMessage{0: {json.RawMessage(`{"id":"e1","type":"stroke"}`)}}
+	e.store.outlines[bookID] = []model.OutlineNode{{ID: "n1", Title: "Chapter", PageIdx: 0}}
+
+	rr := e.request(t, "GET", "/api/v1/books?folder=f1&tag=tag1&q=hello&limit=5", nil, cookie)
+	if rr.Code != 200 {
+		t.Fatalf("books status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	if e.store.lastList["folder"] != "f1" || e.store.lastList["tag"] != "tag1" || e.store.lastList["q"] != "hello" || e.store.lastList["limit"] != "5" {
+		t.Fatalf("list args=%v", e.store.lastList)
+	}
+	rr = e.request(t, "GET", "/api/v1/books/"+bookID, nil, cookie)
+	if rr.Code != 200 || decodeBody(t, rr)["title"] != "Book" {
+		t.Fatalf("get book status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	rr = e.request(t, "GET", "/api/v1/books/unknown", nil, cookie)
+	if rr.Code != 404 || decodeBody(t, rr)["error"].(map[string]any)["code"] != "not_found" {
+		t.Fatalf("404 body=%s", rr.Body.String())
+	}
+	rr = e.request(t, "PATCH", "/api/v1/books/"+bookID, map[string]any{"title": "Renamed", "tags": []string{"new"}}, cookie)
+	if rr.Code != 200 || decodeBody(t, rr)["title"] != "Renamed" {
+		t.Fatalf("patch status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	rr = e.request(t, "GET", "/api/v1/books/"+bookID+"/pages/0", nil, cookie)
+	if rr.Code != 200 {
+		t.Fatalf("page status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	pb := decodeBody(t, rr)
+	if pb["text"] != "hello" || pb["width_pt"].(float64) != 200 {
+		t.Fatalf("page body=%v", pb)
+	}
+	if els, ok := pb["elements"].([]any); !ok || len(els) != 1 {
+		t.Fatalf("page elements=%v", pb["elements"])
+	}
+	rr = e.request(t, "GET", "/api/v1/books/"+bookID+"/outline", nil, cookie)
+	if rr.Code != 200 || len(decodeBody(t, rr)["outline"].([]any)) != 1 {
+		t.Fatalf("outline body=%s", rr.Body.String())
+	}
+	// Page image from blob storage.
+	rr = e.request(t, "GET", "/api/v1/books/"+bookID+"/pages/0/image?w=100", nil, cookie)
+	if rr.Code != 404 {
+		t.Fatalf("missing blob expected 404, got %d", rr.Code)
+	}
+	imgData := testJPEG(t, 160, 80)
+	if err := e.blobs.Put(context.Background(), "assets/abc", bytes.NewReader(imgData), int64(len(imgData)), "image/jpeg"); err != nil {
+		t.Fatal(err)
+	}
+	rr = e.request(t, "GET", "/api/v1/books/"+bookID+"/pages/0/image?w=80", nil, cookie)
+	if rr.Code != 200 || rr.Header().Get("ETag") == "" {
+		t.Fatalf("image status=%d etag=%q body=%s", rr.Code, rr.Header().Get("ETag"), rr.Body.String())
+	}
+	if ct := rr.Header().Get("Content-Type"); ct != "image/jpeg" {
+		t.Fatalf("content-type=%q", ct)
+	}
+	img, format, err := image.Decode(bytes.NewReader(rr.Body.Bytes()))
+	if err != nil || format != "jpeg" || img.Bounds().Dx() != 80 || img.Bounds().Dy() != 40 {
+		t.Fatalf("resized image format=%s bounds=%v err=%v", format, img.Bounds(), err)
+	}
+	cachePath := filepath.Join(e.srv.cfg.CacheDir, "pages", "abc_img_w80.jpg")
+	if _, err := os.Stat(cachePath); err != nil {
+		t.Fatalf("cache not written: %v", err)
+	}
+	etag := rr.Header().Get("ETag")
+	req := httptest.NewRequest("GET", "/api/v1/books/"+bookID+"/pages/0/image?w=80", nil)
+	req.Header.Set("Cookie", cookie)
+	req.Header.Set("If-None-Match", etag)
+	rr2 := httptest.NewRecorder()
+	e.srv.ServeHTTP(rr2, req)
+	if rr2.Code != 304 {
+		t.Fatalf("expected 304, got %d", rr2.Code)
+	}
+
+	// Folders and tags.
+	rr = e.request(t, "GET", "/api/v1/folders", nil, cookie)
+	if rr.Code != 200 {
+		t.Fatalf("folders status=%d", rr.Code)
+	}
+	rootTree := decodeBody(t, rr)["folders"].([]any)
+	if len(rootTree) != 1 || len(rootTree[0].(map[string]any)["children"].([]any)) != 1 {
+		t.Fatalf("folder tree=%v", rootTree)
+	}
+	rr = e.request(t, "POST", "/api/v1/folders", map[string]any{"name": "New"}, cookie)
+	if rr.Code != 201 {
+		t.Fatalf("create folder status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	rr = e.request(t, "GET", "/api/v1/tags", nil, cookie)
+	if rr.Code != 200 || len(decodeBody(t, rr)["tags"].([]any)) != 1 {
+		t.Fatalf("tags body=%s", rr.Body.String())
+	}
+	// Search.
+	e.searcher.hits = []model.Hit{{BookID: bookID, BookTitle: "Book", Page: 0, Text: "hello", Snippet: "hello", MatchOffset: 0, MatchLen: 5, ViewerURL: model.ViewerURL(bookID, 0)}}
+	rr = e.request(t, "GET", "/api/v1/search?q=hello&folder=f1&tag=tag1&doc_id="+bookID+"&limit=7", nil, cookie)
+	if rr.Code != 200 || len(decodeBody(t, rr)["hits"].([]any)) != 1 {
+		t.Fatalf("search status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	if e.searcher.got.Query != "hello" || e.searcher.got.Folder != "f1" || e.searcher.got.Tag != "tag1" || e.searcher.got.BookID != bookID || e.searcher.got.Limit != 7 {
+		t.Fatalf("search query=%+v", e.searcher.got)
+	}
+	// Delete book.
+	rr = e.request(t, "DELETE", "/api/v1/books/"+bookID, nil, cookie)
+	if rr.Code != 204 {
+		t.Fatalf("delete book status=%d", rr.Code)
+	}
+}
+
+func strptr(s string) *string { return &s }
+
+func testJPEG(t *testing.T, w, h int) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.Set(x, y, color.RGBA{uint8(x * 5), uint8(y * 7), 120, 255})
+		}
+	}
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 80}); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestUploadFlow(t *testing.T) {
+	e := newTestEnv(t)
+	cookie := e.login(t)
+	data := []byte("hello")
+	rr := e.request(t, "POST", "/api/v1/uploads", map[string]any{"filename": "book.pdf", "size": len(data)}, cookie)
+	if rr.Code != 201 {
+		t.Fatalf("create upload status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	body := decodeBody(t, rr)
+	uploadID := body["upload_id"].(string)
+	if body["chunk_size"].(float64) <= 0 || uploadID == "" {
+		t.Fatalf("create upload body=%v", body)
+	}
+	// Out-of-range chunk is rejected with the out_of_range error code.
+	rr = e.request(t, "PUT", "/api/v1/uploads/"+uploadID+"?offset=0", []byte("toolong"), cookie)
+	if rr.Code != 400 || decodeBody(t, rr)["error"].(map[string]any)["code"] != "out_of_range" {
+		t.Fatalf("out of range status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	// Correct chunk.
+	rr = e.request(t, "PUT", "/api/v1/uploads/"+uploadID+"?offset=0", data, cookie)
+	if rr.Code != 200 {
+		t.Fatalf("put chunk status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	if decodeBody(t, rr)["received"].(float64) != float64(len(data)) {
+		t.Fatalf("put response=%s", rr.Body.String())
+	}
+	// Complete.
+	rr = e.request(t, "POST", "/api/v1/uploads/"+uploadID+"/complete", map[string]any{
+		"title": "My Book", "author": "Me", "folder_path": "a/b", "tags": []string{"x", "y"},
+	}, cookie)
+	if rr.Code != 202 {
+		t.Fatalf("complete status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	comp := decodeBody(t, rr)
+	jobID := comp["job_id"].(string)
+	if jobID == "" {
+		t.Fatal("no job id")
+	}
+	e.store.mu.Lock()
+	u := e.store.uploads[uploadID]
+	j := e.store.jobs[jobID]
+	e.store.mu.Unlock()
+	if u.State != "completed" || u.JobID == nil || *u.JobID != jobID || u.Metadata["title"] != "My Book" {
+		t.Fatalf("upload state=%+v", u)
+	}
+	if j.Kind != "import_upload" {
+		t.Fatalf("job kind=%q", j.Kind)
+	}
+	// Multipart completed into storage object uploads/<id>.
+	rc, err := e.blobs.Get(context.Background(), "uploads/"+uploadID)
+	if err != nil {
+		t.Fatalf("object not in storage: %v", err)
+	}
+	got, _ := io.ReadAll(rc)
+	rc.Close()
+	if !bytes.Equal(got, data) {
+		t.Fatalf("object data=%q", got)
+	}
+	// DELETE a second upload.
+	rr = e.request(t, "POST", "/api/v1/uploads", map[string]any{"filename": "x.bin", "size": 3}, cookie)
+	id2 := decodeBody(t, rr)["upload_id"].(string)
+	rr = e.request(t, "DELETE", "/api/v1/uploads/"+id2, nil, cookie)
+	if rr.Code != 204 {
+		t.Fatalf("delete upload status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	e.store.mu.Lock()
+	_, exists := e.store.uploads[id2]
+	e.store.mu.Unlock()
+	if exists {
+		t.Fatal("upload row not deleted")
+	}
+}
+
+func TestUploadArbitraryOffsetsStaged(t *testing.T) {
+	e := newTestEnv(t)
+	cookie := e.login(t)
+	rr := e.request(t, "POST", "/api/v1/uploads", map[string]any{"filename": "split.pdf", "size": 10}, cookie)
+	if rr.Code != 201 {
+		t.Fatalf("create status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	uploadID := decodeBody(t, rr)["upload_id"].(string)
+	// Out-of-order and unaligned small chunks are accepted via local staging.
+	rr = e.request(t, "PUT", "/api/v1/uploads/"+uploadID+"?offset=5", []byte("world"), cookie)
+	if rr.Code != 200 {
+		t.Fatalf("put 5 status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	rr = e.request(t, "PUT", "/api/v1/uploads/"+uploadID+"?offset=0", []byte("hello"), cookie)
+	if rr.Code != 200 {
+		t.Fatalf("put 0 status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	rr = e.request(t, "POST", "/api/v1/uploads/"+uploadID+"/complete", map[string]any{"title": "Split"}, cookie)
+	if rr.Code != 202 {
+		t.Fatalf("complete status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	rc, err := e.blobs.Get(context.Background(), "uploads/"+uploadID)
+	if err != nil {
+		t.Fatalf("object missing: %v", err)
+	}
+	got, _ := io.ReadAll(rc)
+	rc.Close()
+	if string(got) != "helloworld" {
+		t.Fatalf("got %q", got)
+	}
+	// Missing range rejected.
+	rr = e.request(t, "POST", "/api/v1/uploads", map[string]any{"filename": "gap.pdf", "size": 10}, cookie)
+	gapID := decodeBody(t, rr)["upload_id"].(string)
+	_ = e.request(t, "PUT", "/api/v1/uploads/"+gapID+"?offset=0", []byte("abc"), cookie)
+	_ = e.request(t, "PUT", "/api/v1/uploads/"+gapID+"?offset=6", []byte("defg"), cookie)
+	rr = e.request(t, "POST", "/api/v1/uploads/"+gapID+"/complete", map[string]any{}, cookie)
+	if rr.Code != 409 {
+		t.Fatalf("gap complete status=%d body=%s", rr.Code, rr.Body.String())
+	}
+}
+
+func TestUploadSwitchesFromMultipartToStagedObject(t *testing.T) {
+	e := newTestEnv(t)
+	cookie := e.login(t)
+	id := uuid.NewString()
+	key := storage.UploadKey(id)
+	mp, err := e.blobs.CreateMultipartUpload(context.Background(), key, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.store.uploads[id] = model.Upload{
+		ID: id, State: "open", Filename: "mix.bin", Size: 20, ObjectKey: key,
+		ChunkSize: 10, MultipartID: mp, ExpiresAt: time.Now().Add(time.Hour),
+		Metadata: map[string]any{}, Parts: map[string]model.UploadPartInfo{},
+	}
+	for _, step := range []struct {
+		off  int64
+		data string
+	}{
+		{0, "0123456789"},
+		{10, "abcde"},
+		{15, "fghij"},
+		{0, "AB"}, // retry an overlapping range already covered by the former multipart part
+	} {
+		rr := e.request(t, "PUT", "/api/v1/uploads/"+id+"?offset="+fmt.Sprint(step.off), []byte(step.data), cookie)
+		if rr.Code != 200 {
+			t.Fatalf("put offset %d status=%d body=%s", step.off, rr.Code, rr.Body.String())
+		}
+	}
+	e.store.mu.Lock()
+	mid := e.store.uploads[id].MultipartID
+	e.store.mu.Unlock()
+	if mid != uploadStagedMode {
+		t.Fatalf("expected staged mode after unaligned chunk, got %q", mid)
+	}
+	rr := e.request(t, "POST", "/api/v1/uploads/"+id+"/complete", map[string]any{"title": "Mix"}, cookie)
+	if rr.Code != 202 {
+		t.Fatalf("complete status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	rc, err := e.blobs.Get(context.Background(), key)
+	if err != nil {
+		t.Fatalf("object missing: %v", err)
+	}
+	got, _ := io.ReadAll(rc)
+	rc.Close()
+	if string(got) != "AB23456789abcdefghij" {
+		t.Fatalf("object=%q", got)
+	}
+}
+
+func TestUploadSequentialStagedAppend(t *testing.T) {
+	e := newTestEnv(t)
+	cookie := e.login(t)
+	rr := e.request(t, "POST", "/api/v1/uploads", map[string]any{"filename": "seq.bin", "size": 10}, cookie)
+	if rr.Code != 201 {
+		t.Fatalf("create status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	id := decodeBody(t, rr)["upload_id"].(string)
+	// Both chunks are shorter than chunk_size and non-final, forcing staged mode.
+	if rr = e.request(t, "PUT", "/api/v1/uploads/"+id+"?offset=0", []byte("hello"), cookie); rr.Code != 200 {
+		t.Fatalf("put0 status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	if rr = e.request(t, "PUT", "/api/v1/uploads/"+id+"?offset=5", []byte("world"), cookie); rr.Code != 200 {
+		t.Fatalf("put5 status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	if rr = e.request(t, "POST", "/api/v1/uploads/"+id+"/complete", map[string]any{"title": "Seq"}, cookie); rr.Code != 202 {
+		t.Fatalf("complete status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	rc, err := e.blobs.Get(context.Background(), "uploads/"+id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := io.ReadAll(rc)
+	rc.Close()
+	if string(got) != "helloworld" {
+		t.Fatalf("object=%q", got)
+	}
+}
+
+func TestUploadIncompleteRejected(t *testing.T) {
+	e := newTestEnv(t)
+	cookie := e.login(t)
+	id := uuid.NewString()
+	key := storage.UploadKey(id)
+	mp, err := e.blobs.CreateMultipartUpload(context.Background(), key, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.store.uploads[id] = model.Upload{
+		ID: id, State: "open", Filename: "x", Size: 10, ObjectKey: key,
+		ChunkSize: 5, MultipartID: mp, ExpiresAt: time.Now().Add(time.Hour),
+		Metadata: map[string]any{}, Parts: map[string]model.UploadPartInfo{"1": {Size: 5, ETag: "e"}},
+	}
+	rr := e.request(t, "POST", "/api/v1/uploads/"+id+"/complete", map[string]any{}, cookie)
+	if rr.Code != 409 || decodeBody(t, rr)["error"].(map[string]any)["code"] != "incomplete_upload" {
+		t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
+	}
+}
+
+func TestExportEndpoints(t *testing.T) {
+	e := newTestEnv(t)
+	cookie := e.login(t)
+	bookID := uuid.NewString()
+	e.store.bookByID[bookID] = model.Book{ID: bookID, Title: "B", SourceKind: "pdf"}
+	rr := e.request(t, "POST", "/api/v1/books/"+bookID+"/exports", map[string]any{"annotations": true}, cookie)
+	if rr.Code != 400 {
+		t.Fatalf("annotations true status=%d", rr.Code)
+	}
+	rr = e.request(t, "POST", "/api/v1/books/"+bookID+"/exports", map[string]any{"annotations": false}, cookie)
+	if rr.Code != 202 {
+		t.Fatalf("create export status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	jobID := decodeBody(t, rr)["job_id"].(string)
+	// Not done yet.
+	rr = e.request(t, "GET", "/api/v1/exports/"+jobID+"/file", nil, cookie)
+	if rr.Code != 404 {
+		t.Fatalf("export not ready status=%d", rr.Code)
+	}
+	e.store.mu.Lock()
+	j := e.store.jobs[jobID]
+	j.State = "done"
+	e.store.jobs[jobID] = j
+	e.store.mu.Unlock()
+	pdfData := []byte("%PDF-1.4 fake")
+	if err := e.blobs.Put(context.Background(), storage.ExportKey(jobID), bytes.NewReader(pdfData), int64(len(pdfData)), "application/pdf"); err != nil {
+		t.Fatal(err)
+	}
+	rr = e.request(t, "GET", "/api/v1/exports/"+jobID+"/file", nil, cookie)
+	if rr.Code != 200 || !bytes.Equal(rr.Body.Bytes(), pdfData) || rr.Header().Get("Content-Type") != "application/pdf" {
+		t.Fatalf("export file status=%d ct=%q", rr.Code, rr.Header().Get("Content-Type"))
+	}
+	rr = e.request(t, "GET", "/api/v1/jobs/"+jobID, nil, cookie)
+	if rr.Code != 200 || decodeBody(t, rr)["state"] != "done" {
+		t.Fatalf("job status=%d body=%s", rr.Code, rr.Body.String())
+	}
+}
+
+var _ = multipart.NewWriter
+var _ = sha256.Sum256
+var _ = filepath.Join
+var _ = os.TempDir

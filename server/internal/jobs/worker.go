@@ -1,0 +1,385 @@
+package jobs
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/nananek/nekono-library/server/internal/db"
+	"github.com/nananek/nekono-library/server/internal/events"
+	"github.com/nananek/nekono-library/server/internal/importer"
+	"github.com/nananek/nekono-library/server/internal/storage"
+)
+
+type Worker struct {
+	Store    *db.Store
+	Blobs    storage.BlobStore
+	CacheDir string
+	Hub      *events.Hub
+	Poll     time.Duration
+	Cleanup  time.Duration
+}
+
+func NewWorker(store *db.Store, blobs storage.BlobStore, cacheDir string, hub *events.Hub) *Worker {
+	return &Worker{
+		Store: store, Blobs: blobs, CacheDir: cacheDir, Hub: hub,
+		Poll: 2 * time.Second, Cleanup: 10 * time.Minute,
+	}
+}
+
+func (w *Worker) Start(ctx context.Context) {
+	if err := os.MkdirAll(filepath.Join(w.CacheDir, "tmp"), 0o755); err != nil {
+		log.Printf("worker: mkdir cache: %v", err)
+	}
+	if err := w.Store.RecoverJobs(ctx); err != nil {
+		log.Printf("worker: recover jobs: %v", err)
+	}
+	go func() {
+		t := time.NewTicker(w.Cleanup)
+		defer t.Stop()
+		w.CleanupOnce(ctx)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				w.CleanupOnce(ctx)
+			}
+		}
+	}()
+	go func() {
+		poll := w.Poll
+		if poll <= 0 {
+			poll = 2 * time.Second
+		}
+		for {
+			if ctx.Err() != nil {
+				return
+			}
+			processed, err := w.RunOnce(ctx)
+			if err != nil {
+				log.Printf("worker: %v", err)
+			}
+			if processed {
+				continue
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(poll):
+			}
+		}
+	}()
+}
+
+// RunOnce claims and processes at most one job.
+func (w *Worker) RunOnce(ctx context.Context) (bool, error) {
+	job, err := w.Store.ClaimJob(ctx)
+	if err != nil {
+		return false, err
+	}
+	if job == nil {
+		return false, nil
+	}
+	w.publish(job.ID, "running", 0, nil, "")
+	state := "done"
+	errMsg := ""
+	var result any
+	switch job.Kind {
+	case "import_upload":
+		result, err = w.handleImport(ctx, job.ID, job.Args)
+	case "export_pdf":
+		result, err = w.handleExport(ctx, job.ID, job.Args)
+	default:
+		err = fmt.Errorf("unknown job kind %q", job.Kind)
+	}
+	if err != nil {
+		state = "failed"
+		errMsg = err.Error()
+	}
+	if ferr := w.Store.FinishJob(ctx, job.ID, state, errMsg, result); ferr != nil {
+		return true, fmt.Errorf("finish job %s: %w", job.ID, ferr)
+	}
+	progress := 100
+	if state == "failed" {
+		progress = 0
+	}
+	w.publish(job.ID, state, progress, result, errMsg)
+	return true, nil
+}
+
+func (w *Worker) publish(jobID, state string, progress int, result any, errMsg string) {
+	if w.Hub == nil {
+		return
+	}
+	w.Hub.Publish("job", map[string]any{
+		"id": jobID, "state": state, "progress": progress, "result": result, "error": errMsg,
+	})
+}
+
+func (w *Worker) progress(ctx context.Context, jobID string, p int) {
+	_ = w.Store.UpdateJobProgress(ctx, jobID, p)
+	w.publish(jobID, "running", p, nil, "")
+}
+
+func argsMap(args any) map[string]any {
+	if m, ok := args.(map[string]any); ok {
+		return m
+	}
+	return map[string]any{}
+}
+
+func stringArg(m map[string]any, key string) string {
+	if v, ok := m[key].(string); ok {
+		return v
+	}
+	return ""
+}
+
+func boolArg(m map[string]any, key string) (bool, bool) {
+	if v, ok := m[key].(bool); ok {
+		return v, true
+	}
+	return false, false
+}
+
+func stringSliceArg(m map[string]any, key string) []string {
+	v, ok := m[key]
+	if !ok || v == nil {
+		return nil
+	}
+	switch t := v.(type) {
+	case []any:
+		out := make([]string, 0, len(t))
+		for _, x := range t {
+			if s, ok := x.(string); ok && strings.TrimSpace(s) != "" {
+				out = append(out, strings.TrimSpace(s))
+			}
+		}
+		return out
+	case []string:
+		return t
+	case string:
+		if strings.TrimSpace(t) == "" {
+			return nil
+		}
+		parts := strings.Split(t, ",")
+		out := make([]string, 0, len(parts))
+		for _, p := range parts {
+			if s := strings.TrimSpace(p); s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+type blobSink struct {
+	ctx   context.Context
+	blobs storage.BlobStore
+}
+
+func (s blobSink) PutBytes(ctx context.Context, data []byte, contentType string) (string, error) {
+	sum := sha256.Sum256(data)
+	key := storage.AssetKey(hex.EncodeToString(sum[:]))
+	if _, err := s.blobs.Stat(ctx, key); err == nil {
+		return key, nil
+	}
+	if err := s.blobs.Put(ctx, key, bytes.NewReader(data), int64(len(data)), contentType); err != nil {
+		return "", err
+	}
+	return key, nil
+}
+
+func (w *Worker) handleImport(ctx context.Context, jobID string, args any) (any, error) {
+	m := argsMap(args)
+	uploadID := stringArg(m, "upload_id")
+	if uploadID == "" {
+		return nil, errors.New("upload_id missing")
+	}
+	up, err := w.Store.GetUpload(ctx, uploadID)
+	if err != nil {
+		return nil, fmt.Errorf("get upload: %w", err)
+	}
+	w.progress(ctx, jobID, 5)
+	tmpDir := filepath.Join(w.CacheDir, "tmp")
+	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
+		return nil, err
+	}
+	tmp, err := os.CreateTemp(tmpDir, "import-*")
+	if err != nil {
+		return nil, err
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+	defer tmp.Close()
+	cleanupUpload := func() {
+		_ = w.Blobs.Delete(ctx, up.ObjectKey)
+		_ = w.Store.DeleteUpload(ctx, uploadID)
+	}
+	rc, err := w.Blobs.Get(ctx, up.ObjectKey)
+	if err != nil {
+		cleanupUpload()
+		return nil, fmt.Errorf("get upload object: %w", err)
+	}
+	h := sha256.New()
+	n, err := io.Copy(io.MultiWriter(tmp, h), rc)
+	rc.Close()
+	if err != nil {
+		cleanupUpload()
+		return nil, fmt.Errorf("download upload: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		cleanupUpload()
+		return nil, err
+	}
+	sha := hex.EncodeToString(h.Sum(nil))
+	if up.Size > 0 && n != up.Size {
+		cleanupUpload()
+		return nil, fmt.Errorf("upload size mismatch: got %d, expected %d", n, up.Size)
+	}
+	if up.SHA256 != "" && !strings.EqualFold(up.SHA256, sha) {
+		cleanupUpload()
+		return nil, fmt.Errorf("sha256 mismatch")
+	}
+	w.progress(ctx, jobID, 20)
+	if existing, err := w.Store.GetBookBySHA(ctx, sha); err == nil {
+		cleanupUpload()
+		return map[string]any{"book_id": existing.ID, "duplicate": true}, nil
+	}
+	kind, err := importer.DetectKind(tmpPath)
+	if err != nil {
+		cleanupUpload()
+		return nil, err
+	}
+	w.progress(ctx, jobID, 35)
+	data, err := os.ReadFile(tmpPath)
+	if err != nil {
+		cleanupUpload()
+		return nil, err
+	}
+	sink := blobSink{ctx: ctx, blobs: w.Blobs}
+	var parsed *importer.ParsedBook
+	switch kind {
+	case "pdf":
+		parsed, err = importer.ParsePDFBook(ctx, data, sha, sink)
+		if err == nil {
+			key := storage.AssetKey(sha)
+			if _, serr := w.Blobs.Stat(ctx, key); serr != nil {
+				err = w.Blobs.Put(ctx, key, bytes.NewReader(data), int64(len(data)), "application/pdf")
+			}
+		}
+	case "goodnotes":
+		parsed, err = importer.ParseGoodNotes(ctx, tmpPath, sink)
+	case "images":
+		parsed, err = importer.ParseScanZIP(ctx, tmpPath, sink)
+	default:
+		err = fmt.Errorf("unsupported kind %q", kind)
+	}
+	if err != nil {
+		cleanupUpload()
+		return nil, fmt.Errorf("parse %s: %w", kind, err)
+	}
+	w.progress(ctx, jobID, 70)
+	for _, warning := range parsed.Warnings {
+		log.Printf("import warning (%s): %s", uploadID, warning)
+	}
+	var title, author, folderID, folderPath string
+	if v, ok := up.Metadata["title"].(string); ok {
+		title = v
+	}
+	if v, ok := up.Metadata["author"].(string); ok {
+		author = v
+	}
+	if v, ok := up.Metadata["folder_id"].(string); ok {
+		folderID = v
+	}
+	if v, ok := up.Metadata["folder_path"].(string); ok {
+		folderPath = v
+	}
+	tags := stringSliceArg(up.Metadata, "tags")
+	input := db.ImportBookInput{
+		Title: title, Author: author, FolderID: folderID, FolderPath: folderPath,
+		Tags: tags, Filename: up.Filename,
+	}
+	bookID, duplicate, err := w.Store.PersistImportedBook(ctx, input, parsed, sha)
+	if err != nil {
+		cleanupUpload()
+		return nil, fmt.Errorf("persist book: %w", err)
+	}
+	cleanupUpload()
+	result := map[string]any{"book_id": bookID, "duplicate": duplicate}
+	if len(parsed.Warnings) > 0 {
+		result["warnings"] = parsed.Warnings
+	}
+	return result, nil
+}
+
+func (w *Worker) handleExport(ctx context.Context, jobID string, args any) (any, error) {
+	m := argsMap(args)
+	bookID := stringArg(m, "book_id")
+	if bookID == "" {
+		return nil, errors.New("book_id missing")
+	}
+	if annotations, ok := boolArg(m, "annotations"); ok && annotations {
+		return nil, errors.New("annotated export is not available yet")
+	}
+	book, err := w.Store.GetBook(ctx, bookID)
+	if err != nil {
+		return nil, fmt.Errorf("get book: %w", err)
+	}
+	w.progress(ctx, jobID, 15)
+	pages, err := w.Store.ListPages(ctx, bookID)
+	if err != nil {
+		return nil, err
+	}
+	pe := make([]pageForExport, 0, len(pages))
+	for _, p := range pages {
+		var ref map[string]any
+		_ = json.Unmarshal(p.BgRef, &ref)
+		pe = append(pe, pageForExport{Idx: p.Idx, WidthPt: p.WidthPt, HeightPt: p.HeightPt, BgRef: ref})
+	}
+	outlines, err := w.Store.ListOutlines(ctx, bookID)
+	if err != nil {
+		return nil, err
+	}
+	runner := &exportRunner{blobs: w.Blobs, cacheDir: w.CacheDir}
+	w.progress(ctx, jobID, 40)
+	key, err := runner.run(ctx, jobID, bookID, book.SourceKind, pe, outlines)
+	if err != nil {
+		return nil, err
+	}
+	w.progress(ctx, jobID, 95)
+	return map[string]any{"key": key, "url": "/api/v1/exports/" + jobID + "/file"}, nil
+}
+
+func (w *Worker) CleanupOnce(ctx context.Context) {
+	now := time.Now()
+	ups, err := w.Store.ListExpiredUploads(ctx, now)
+	if err == nil {
+		for _, u := range ups {
+			if u.MultipartID != "" && u.MultipartID != "staged" {
+				_ = w.Blobs.AbortMultipartUpload(ctx, u.ObjectKey, u.MultipartID)
+			}
+			_ = w.Blobs.Delete(ctx, u.ObjectKey)
+			_ = w.Store.DeleteUpload(ctx, u.ID)
+		}
+	}
+	old, err := w.Store.OldDoneExportJobs(ctx, now.Add(-7*24*time.Hour))
+	if err == nil {
+		for _, id := range old {
+			_ = w.Blobs.Delete(ctx, storage.ExportKey(id))
+		}
+	}
+}
