@@ -17,6 +17,7 @@ import (
 	"github.com/google/uuid"
 
 	pdfpkg "github.com/nananek/nekono-library/server/internal/pdf"
+	"github.com/nananek/nekono-library/server/internal/textsanitize"
 )
 
 const gnCoordScale = 6.0 / 11.0
@@ -621,7 +622,7 @@ func ParseGoodNotes(ctx context.Context, zipPath string, sink AssetSink) (*Parse
 		}
 		book.Outline = append(book.Outline, OutlineInput{Title: r.Title, PageIdx: idx})
 	}
-	return book, nil
+	return sanitizeParsedBook(book), nil
 }
 
 func appendHandwriting(p *ParsedPage, text string) {
@@ -723,8 +724,11 @@ func lwwStringField(fs []pbField, num int) (string, uint64, bool) {
 			val := ""
 			if s, ok := vf.asString(); ok {
 				val = s
-			} else if len(vf.Bytes) > 0 && isPrintableUTF8(vf.Bytes) {
-				val = string(vf.Bytes)
+			} else if len(vf.Bytes) > 0 && utf8.Valid(vf.Bytes) {
+				s := textsanitize.String(string(vf.Bytes))
+				if isPrintableUTF8([]byte(s)) {
+					val = s
+				}
 			}
 			if val != "" {
 				var counter uint64
@@ -1252,10 +1256,7 @@ func rtfToText(rtf string) string {
 		if idx := strings.Index(rtf, "{\\rtf"); idx >= 0 {
 			rtf = rtf[idx:]
 		} else {
-			if isPrintableUTF8([]byte(rtf)) {
-				return strings.TrimSpace(rtf)
-			}
-			return strings.TrimSpace(rtf)
+			return strings.TrimSpace(textsanitize.String(rtf))
 		}
 	}
 	var b strings.Builder
@@ -1359,8 +1360,5 @@ func rtfToText(rtf string) string {
 		}
 	}
 	txt := strings.TrimSpace(b.String())
-	if !utf8.ValidString(txt) {
-		return strings.ToValidUTF8(txt, "")
-	}
-	return txt
+	return textsanitize.String(txt)
 }

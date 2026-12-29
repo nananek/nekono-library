@@ -18,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nananek/nekono-library/server/internal/model"
+	"github.com/nananek/nekono-library/server/internal/textsanitize"
 )
 
 var (
@@ -123,6 +124,16 @@ func ParseScanZIP(ctx context.Context, zipPath string, sink AssetSink) (*ParsedB
 	if err := json.Unmarshal(metaBytes, &meta); err != nil {
 		return nil, fmt.Errorf("%w: meta.json: %v", ErrInvalidBook, err)
 	}
+	meta.Title = textsanitize.String(meta.Title)
+	meta.Author = textsanitize.String(meta.Author)
+	meta.Language = textsanitize.String(meta.Language)
+	meta.Folder = textsanitize.String(meta.Folder)
+	for i := range meta.Tags {
+		meta.Tags[i] = textsanitize.String(meta.Tags[i])
+	}
+	if v, ok := textsanitize.Value(raw).(map[string]any); ok {
+		raw = v
+	}
 	if meta.Format != "nekono-library-scan/1" {
 		return nil, fmt.Errorf("%w: unsupported format %q", ErrInvalidBook, meta.Format)
 	}
@@ -175,9 +186,9 @@ func ParseScanZIP(ctx context.Context, zipPath string, sink AssetSink) (*ParsedB
 			if err != nil {
 				return nil, err
 			}
-			text = string(b)
+			text = textsanitize.String(string(b))
 		} else if hasText {
-			text = *pm.Text
+			text = textsanitize.String(*pm.Text)
 		}
 		words := make([]model.Word, 0, len(pm.Words))
 		runeLen := utf8.RuneCountInString(text)
@@ -240,7 +251,7 @@ func ParseScanZIP(ctx context.Context, zipPath string, sink AssetSink) (*ParsedB
 		return nil, err
 	}
 	book.Outline = outline
-	return book, nil
+	return sanitizeParsedBook(book), nil
 }
 
 func convertScanOutline(in []scanOutline, pageCount int) ([]OutlineInput, error) {

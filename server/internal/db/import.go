@@ -14,6 +14,7 @@ import (
 	"github.com/nananek/nekono-library/server/internal/importer"
 	"github.com/nananek/nekono-library/server/internal/model"
 	"github.com/nananek/nekono-library/server/internal/search"
+	"github.com/nananek/nekono-library/server/internal/textsanitize"
 )
 
 type ImportBookInput struct {
@@ -46,11 +47,11 @@ func (s *Store) PersistImportedBook(ctx context.Context, input ImportBookInput, 
 	if len(parsed.Pages) == 0 {
 		return "", false, errors.New("imported book has no pages")
 	}
-	folderID := strings.TrimSpace(input.FolderID)
+	folderID := strings.TrimSpace(textsanitize.String(input.FolderID))
 	if folderID == "" {
-		path := input.FolderPath
+		path := textsanitize.String(input.FolderPath)
 		if path == "" {
-			path = parsed.Folder
+			path = textsanitize.String(parsed.Folder)
 		}
 		if strings.TrimSpace(path) != "" {
 			fid, err := getOrCreateFolderPathTx(ctx, tx, path)
@@ -66,28 +67,28 @@ func (s *Store) PersistImportedBook(ctx context.Context, input ImportBookInput, 
 	if folderID != "" {
 		folderVal = &folderID
 	}
-	title := strings.TrimSpace(input.Title)
+	title := strings.TrimSpace(textsanitize.String(input.Title))
 	if title == "" {
-		title = strings.TrimSpace(parsed.Title)
+		title = strings.TrimSpace(textsanitize.String(parsed.Title))
 	}
 	if title == "" {
-		base := filepath.Base(input.Filename)
+		base := filepath.Base(textsanitize.String(input.Filename))
 		title = strings.TrimSuffix(base, filepath.Ext(base))
 	}
 	if strings.TrimSpace(title) == "" {
 		title = "Untitled"
 	}
-	author := strings.TrimSpace(input.Author)
+	author := strings.TrimSpace(textsanitize.String(input.Author))
 	if author == "" {
-		author = parsed.Author
+		author = textsanitize.String(parsed.Author)
 	}
 	bookID = uuid.NewString()
 	meta := parsed.Meta
 	if meta == nil {
 		meta = map[string]any{}
 	}
-	metaJSON, _ := json.Marshal(meta)
-	lang := parsed.Lang
+	metaJSON, _ := json.Marshal(textsanitize.Value(meta))
+	lang := textsanitize.String(parsed.Lang)
 	_, err = tx.Exec(ctx, `INSERT INTO books(id, title, author, folder_id, source_kind, sha256, page_count, cover_path, lang, meta)
 		VALUES($1::uuid, $2, $3, $4::uuid, $5, $6, $7, $8, $9, $10)`,
 		bookID, title, author, folderVal, parsed.SourceKind, sha, len(parsed.Pages), parsed.CoverKey, lang, metaJSON)
@@ -101,7 +102,7 @@ func (s *Store) PersistImportedBook(ctx context.Context, input ImportBookInput, 
 		textSource = "goodnotes"
 	}
 	for _, p := range parsed.Pages {
-		bg, _ := json.Marshal(p.BgRef)
+		bg, _ := json.Marshal(textsanitize.Value(p.BgRef))
 		if len(bg) == 0 || string(bg) == "null" {
 			bg = []byte("{}")
 		}
@@ -110,16 +111,17 @@ func (s *Store) PersistImportedBook(ctx context.Context, input ImportBookInput, 
 			words = []model.Word{}
 		}
 		wordsJSON, _ := json.Marshal(words)
-		searchText := search.Normalize(p.Text)
+		text := textsanitize.String(p.Text)
+		searchText := search.Normalize(text)
 		_, err = tx.Exec(ctx, `INSERT INTO pages(book_id, idx, width_pt, height_pt, bg_ref, text, search_text, text_source, text_revision, words)
 			VALUES($1::uuid, $2, $3, $4, $5, $6, $7, $8, 1, $9)`,
-			bookID, p.Idx, p.WidthPt, p.HeightPt, bg, p.Text, searchText, textSource, wordsJSON)
+			bookID, p.Idx, p.WidthPt, p.HeightPt, bg, text, searchText, textSource, wordsJSON)
 		if err != nil {
 			return "", false, fmt.Errorf("insert page %d: %w", p.Idx, err)
 		}
 		_, err = tx.Exec(ctx, `INSERT INTO page_text_revisions(book_id, page_idx, revision, text, search_text, words, source, created_by)
 			VALUES($1::uuid, $2, 1, $3, $4, $5, $6, 'import')`,
-			bookID, p.Idx, p.Text, searchText, wordsJSON, textSource)
+			bookID, p.Idx, text, searchText, wordsJSON, textSource)
 		if err != nil {
 			return "", false, err
 		}
@@ -131,7 +133,7 @@ func (s *Store) PersistImportedBook(ctx context.Context, input ImportBookInput, 
 		if el.ElemID == "" {
 			continue
 		}
-		data, _ := json.Marshal(el.Data)
+		data, _ := json.Marshal(textsanitize.Value(el.Data))
 		if len(data) == 0 || string(data) == "null" {
 			data = []byte("{}")
 		}
@@ -147,7 +149,7 @@ func (s *Store) PersistImportedBook(ctx context.Context, input ImportBookInput, 
 	allTags = append(allTags, parsed.Tags...)
 	seen := map[string]bool{}
 	for _, raw := range allTags {
-		name := strings.TrimSpace(raw)
+		name := strings.TrimSpace(textsanitize.String(raw))
 		if name == "" || seen[name] {
 			continue
 		}
@@ -180,7 +182,7 @@ func insertOutlineTx(ctx context.Context, tx pgx.Tx, bookID string, nodes []impo
 			pageIdx = 0
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO outlines(book_id, node_id, parent_id, title, page_idx, sort_key)
-			VALUES($1::uuid, $2::uuid, $3::uuid, $4, $5, $6)`, bookID, id, parentID, n.Title, pageIdx, sortKey); err != nil {
+			VALUES($1::uuid, $2::uuid, $3::uuid, $4, $5, $6)`, bookID, id, parentID, textsanitize.String(n.Title), pageIdx, sortKey); err != nil {
 			return err
 		}
 		if len(n.Children) > 0 {

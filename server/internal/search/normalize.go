@@ -14,6 +14,11 @@ func NormalizeWithOffsets(s string) (string, []int) {
 	offsets := make([]int, 0, len(s))
 	origIdx := 0
 	for _, r := range s {
+		if r == 0 {
+			// Treat NUL like the space used when sanitizing stored text.
+			origIdx++
+			continue
+		}
 		transformed := strings.ToLower(norm.NFKC.String(string(r)))
 		for _, tr := range transformed {
 			if unicode.IsSpace(tr) {
