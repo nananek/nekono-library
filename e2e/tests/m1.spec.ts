@@ -36,6 +36,31 @@ async function waitForPageImage(page: Page, expectedPage: number) {
   });
 }
 
+
+async function waitAnnotationSaved(page: Page) {
+  await expect(page.locator('#annot-status')).toHaveAttribute('data-pending', '0');
+  await expect(page.locator('#annot-status')).toContainText('保存済み');
+}
+
+async function waitOpsResponse(page: Page) {
+  return page.waitForResponse(
+    (resp) => resp.url().includes('/api/v1/books/') && resp.url().endsWith('/ops') && resp.request().method() === 'POST',
+  );
+}
+
+async function paintedPixels(page: Page): Promise<number> {
+  return page.locator('#annot-committed').evaluate((canvas: HTMLCanvasElement) => {
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return 0;
+    const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+    let count = 0;
+    for (let i = 3; i < data.length; i += 4) {
+      if (data[i] > 0) count++;
+    }
+    return count;
+  });
+}
+
 test.describe('M1 browser E2E', () => {
   test('login, passkey registration/login, upload, search, viewer, export', async ({ page, context }) => {
     const cdp = await context.newCDPSession(page);
@@ -154,6 +179,105 @@ test.describe('M1 browser E2E', () => {
     await page.locator('.viewer-side [data-page="0"]').click();
     await waitForPageImage(page, 1);
     await expect(page.locator('.page-text').first()).toContainText('e2e-searchterm');
+
+    // 4b) Annotation UI: pen, marker, text, reload persistence, eraser, undo/redo.
+    await page.waitForFunction(() => document.getElementById('annot-drawing')?.getAttribute('data-ready') === '1');
+    await page.evaluate(() => window.scrollTo(0, 0));
+    const canvas = page.locator('#annot-drawing');
+    const box = await canvas.boundingBox();
+    expect(box).toBeTruthy();
+    const b = box!;
+
+    await page.click('[data-tool="pen"]');
+    await page.locator('#annot-color').evaluate((el: HTMLInputElement) => {
+      el.value = '#1f4e8c';
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await page.locator('#annot-width').evaluate((el: HTMLInputElement) => {
+      el.value = '3';
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    let opsPromise = waitOpsResponse(page);
+    await page.mouse.move(b.x + b.width * 0.2, b.y + b.height * 0.06);
+    await page.mouse.down();
+    await page.mouse.move(b.x + b.width * 0.27, b.y + b.height * 0.08, { steps: 4 });
+    await page.mouse.move(b.x + b.width * 0.34, b.y + b.height * 0.10, { steps: 4 });
+    await page.mouse.up();
+    await opsPromise;
+    await waitAnnotationSaved(page);
+    await expect(page.locator('#annot-count')).toHaveAttribute('data-count', '1');
+
+    await page.click('[data-tool="marker"]');
+    await page.locator('#annot-color').evaluate((el: HTMLInputElement) => {
+      el.value = '#e0a800';
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await page.locator('#annot-width').evaluate((el: HTMLInputElement) => {
+      el.value = '14';
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    opsPromise = waitOpsResponse(page);
+    await page.mouse.move(b.x + b.width * 0.25, b.y + b.height * 0.14);
+    await page.mouse.down();
+    await page.mouse.move(b.x + b.width * 0.5, b.y + b.height * 0.15, { steps: 5 });
+    await page.mouse.up();
+    await opsPromise;
+    await waitAnnotationSaved(page);
+    await expect(page.locator('#annot-count')).toHaveAttribute('data-count', '2');
+
+    await page.click('[data-tool="text"]');
+    await page.mouse.click(b.x + b.width * 0.5, b.y + b.height * 0.22);
+    await expect(page.locator('#annot-text-panel')).toBeVisible();
+    await page.fill('#annot-text-content', 'E2E 注釈テキスト');
+    await page.fill('#annot-text-font-size', '18');
+    await page.locator('#annot-text-color').evaluate((el: HTMLInputElement) => {
+      el.value = '#a33a2c';
+    });
+    opsPromise = waitOpsResponse(page);
+    await page.click('#annot-text-save');
+    await opsPromise;
+    await waitAnnotationSaved(page);
+    await expect(page.locator('#annot-count')).toHaveAttribute('data-count', '3');
+    expect(await paintedPixels(page)).toBeGreaterThan(100);
+
+    // Reload and confirm annotations are restored from the page snapshot.
+    await page.reload();
+    await waitForPageImage(page, 1);
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await page.waitForFunction(() => document.getElementById('annot-count')?.getAttribute('data-count') === '3');
+    await expect(page.locator('#annot-count')).toHaveAttribute('data-count', '3');
+    await page.waitForFunction(() => document.getElementById('annot-drawing')?.getAttribute('data-ready') === '1');
+    expect(await paintedPixels(page)).toBeGreaterThan(100);
+
+    const boxAfterReload = await page.locator('#annot-drawing').boundingBox();
+    expect(boxAfterReload).toBeTruthy();
+    const b2 = boxAfterReload!;
+
+    // Eraser deletes an element; undo restores it; redo deletes it again.
+    await page.click('[data-tool="eraser"]');
+    opsPromise = waitOpsResponse(page);
+    await page.mouse.click(b2.x + b2.width * 0.2, b2.y + b2.height * 0.06);
+    await opsPromise;
+    await waitAnnotationSaved(page);
+    await expect(page.locator('#annot-count')).toHaveAttribute('data-count', '2');
+
+    opsPromise = waitOpsResponse(page);
+    await page.click('#annot-undo');
+    await opsPromise;
+    await waitAnnotationSaved(page);
+    await expect(page.locator('#annot-count')).toHaveAttribute('data-count', '3');
+
+    opsPromise = waitOpsResponse(page);
+    await page.click('#annot-redo');
+    await opsPromise;
+    await waitAnnotationSaved(page);
+    await expect(page.locator('#annot-count')).toHaveAttribute('data-count', '2');
+
+    await page.reload();
+    await waitForPageImage(page, 1);
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await page.waitForFunction(() => document.getElementById('annot-count')?.getAttribute('data-count') === '2');
+    expect(await paintedPixels(page)).toBeGreaterThan(100);
 
     // 5) Export annotated-free PDF and verify the download.
     const downloadPromise = page.waitForEvent('download', { timeout: 60_000 });
