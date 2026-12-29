@@ -1,6 +1,6 @@
 # nekono-library 設計書
 
-- 状態: 第2版（2026-12-29）
+- 状態: 第3版（2026-12-29）
 - 対象: 電子書籍ライブラリアプリ `nekono-library`
 
 ## 1. 概要
@@ -13,6 +13,9 @@ nekono-library は、PDF と GoodNotes 6 の `.goodnotes` を同じ蔵書とし�
 - DB は PostgreSQL、日本語全文検索は PGroonga を使う。
 - オブジェクトストレージは VersityGW の POSIX バックエンド（普通のファイル＋xattr）に置く。
 - コンテナ間の通信は Unix ドメインソケット（UDS）に統一する。外部ネットワークを持つのは `tailscale` と、そのネットワーク名前空間を共有する Caddy だけにする。`app`、`db`、`storage` は `network_mode: none` にする。
+- 人間の認証はパスキー（WebAuthn）にする。パスワードは持たず、サーバーに保存するのは公開鍵とハッシュだけにする。
+- 各フロントは書籍の背景ページ・本文・目次・注釈を端末にキャッシュし、オフラインで閲覧と書き込みができるようにする。
+- PDF でも `.goodnotes` でもないスキャン画像の本は、トップに `meta.json` を置いた決まった形の ZIP で取り込めるようにする。
 - 書き出しは PDF のみとする。`.goodnotes` への書き出しは対象外。
 - PDF 処理は UniPDF を使う。ライセンスは AGPL-3.0 とし、リポジトリ全体を AGPL-3.0 で公開する。
 - フロントエンドは Web/PWA と Flutter（Android スマートフォン、Linux）の2つ。
@@ -25,9 +28,12 @@ nekono-library は、PDF と GoodNotes 6 の `.goodnotes` を同じ蔵書とし�
 |---|---|
 | 蔵書の集中管理 | Go の `app`、PostgreSQL の `db`、オブジェクトストレージの `storage` を Docker Compose で動かす |
 | 原本と書き出しの保存 | VersityGW（POSIX + xattr）を UDS 経由で使い、`app` から S3 API で読み書きする |
-| コンテナ間通信 | 共有ボリューム上の UDS。`app`、`db`、`storage` は `network_mode: none`。`tailscale` のみがネットワークを持つ |
+| コンテナ間通信 | 共有ボリューム上の UDS。`app`、`db`、`storage` は `network_mode: none`。ネットワークを持つのは `tailscale` と、その名前空間を共有する Caddy だけ |
 | Tailscale サイドカー | tailscale serve が 443 を TLS 終端し、UDS の `app.sock` へ転送する。Caddy を `network_mode: service:tailscale` で動かし、80 → 443 のリダイレクトを担う |
+| 認証 | 人間はパスキー（WebAuthn）。パスワードは保存しない。エージェントは発行時に一度だけ表示するトークンで、サーバーにはハッシュだけを保存する |
+| オフライン | 背景ページ画像を不変キーで端末にキャッシュし、本文・目次・注釈も持つ。編集はキューに貯めて再接続時に同期する |
 | `.goodnotes` / `.pdf` 読み込み | 取込パイプラインで解析し、書誌・ページ・注釈・本文を DB に格納。原本は blob として保存 |
+| スキャン本の取り込み | トップに `meta.json` を置いた ZIP（画像は JPEG / PNG、OCR テキストと単語 bbox は任意）を `source_kind=images` として同じページモデルに入れる |
 | 階層とタグ | `folders` のツリーと `tags` の多対多。検索の絞り込みに使う |
 | 全文検索 | PGroonga でページ本文を索引。手書き認識とテキストボックスも対象にする |
 | GoodNotes 互換の書き込み | ペン・マーカー・テキストボックス・消しゴムの操作系を提供し、PDF に焼き込む |
@@ -62,7 +68,7 @@ nekono-library は、PDF と GoodNotes 6 の `.goodnotes` を同じ蔵書とし�
 - コンテナは `app`、`db`、`storage`、`caddy`、`tailscale` の5つです。`caddy` だけが `network_mode: service:tailscale` で tailscale のネットワーク名前空間を共有し、80 番で待ち受けます。`app`、`db`、`storage` は `network_mode: none` で、共有ボリューム上の UDS だけで通信します。
 - ジョブは `app` 内の goroutine ワーカーが `jobs` 表を `FOR UPDATE SKIP LOCKED` で取得して処理します。負荷が増えた場合はワーカーを別コンテナへ分けられます。
 - 通信は HTTP/1.1 上の JSON REST、Server-Sent Events（進捗通知）、バイナリ配信で構成します。gRPC と WebSocket は使いません。
-- 認証は Bearer トークンで、人間用とエージェント用の2種に分けます。tailnet 内限定なので、ユーザー管理と OAuth は置きません。Web/PWA は初回に人間用トークンを入力して保存します。詳細は 12.3 に書きます。
+- 認証はパスキー（WebAuthn）とエージェント用トークンに分けます。人間用のパスワードは持ちません。単一オーナーなのでユーザー管理と OAuth は置きません。詳細は 5.5 と 12.4 に書きます。
 - ページ画像は要求された幅で Go が UniPDF により描画し、`app-cache` に置きます。返すのは背景だけで、注釈はクライアントがベクターで重ねます。
 
 ## 4. 技術選定
@@ -75,6 +81,7 @@ nekono-library は、PDF と GoodNotes 6 の `.goodnotes` を同じ蔵書とし�
 | 全文検索 | PGroonga | 日本語を形態素解析なしで索引でき、フレーズ検索、ハイライト、スニペット、類義語辞書を DB 側で持てる |
 | DB ドライバ | `pgx/v5` | PostgreSQL の機能を素直に使える。UDS 接続に対応する |
 | オブジェクトストレージ | VersityGW v1.12.0（Apache-2.0） | 普通のファイルシステムを S3 にする。オブジェクトはキーと同じパスのファイル、メタデータは xattr。ファイルとして直接読め、既存のバックアップ手段を使える。UDS 待受に対応する |
+| 画像デコード | Go の画像ライブラリ（image） | スキャン本の JPEG / PNG の検証、寸法取得、表示用画像の生成に使う。独自デコーダは持たない |
 | MCP | 公式 Go SDK | Streamable HTTP のサーバー実装を自力で書かずに済む |
 | スキーマ管理 | 埋め込み SQL のマイグレーション | 起動時に適用し、外部ツールを要らないようにする |
 
@@ -82,7 +89,7 @@ nekono-library は、PDF と GoodNotes 6 の `.goodnotes` を同じ蔵書とし�
 
 ### 4.1 既存実装の引き継ぎ
 
-goodnotes-tools の `app/`（PWA ビューア）と goodnotes-mcp（蔵書検索 MCP）がすでに使われています。次の挙動を新サーバーでも引き継ぎます。
+既存のビューアと蔵書検索 MCP の実装があり、そこで使われている挙動を新サーバーでも引き継ぎます。
 
 - 検索の正規化: NFKC、大文字小文字の統一、空白の除去。手書き認識が語の途中に空白や全角文字を混ぜるため、`国 会 中 心` でも `国会中心` に当てる。
 - ビューアのディープリンク: `#/doc/{id}/{page}` と `#/lib/{folder}`。ページ位置を URL に持つ。
@@ -94,7 +101,7 @@ goodnotes-tools の `app/`（PWA ビューア）と goodnotes-mcp（蔵書検索
 
 | テーブル | 主な列 | 内容 |
 |---|---|---|
-| `books` | `id`, `title`, `author`, `folder_id`, `source_kind`(pdf/goodnotes), `sha256`, `page_count`, `cover_path`, `lang`, `meta`(jsonb), `deleted_at`, `created_at`, `updated_at` | 書誌。`sha256` で重複取込を防ぐ。削除は `deleted_at` を立てる |
+| `books` | `id`, `title`, `author`, `folder_id`, `source_kind`(pdf/goodnotes/images), `sha256`, `page_count`, `cover_path`, `lang`, `meta`(jsonb), `deleted_at`, `created_at`, `updated_at` | 書誌。`sha256` で重複取込を防ぐ。削除は `deleted_at` を立てる |
 | `folders` | `id`, `parent_id`, `name`, `sort_key` | 任意深さの階層。兄弟間で名前一意 |
 | `tags` / `book_tags` | `id`, `name` / `book_id`, `tag_id` | タグと多対多 |
 | `pages` | `book_id`, `idx`, `width_pt`, `height_pt`, `bg_ref`(jsonb), `text`, `search_text`, `text_source`, `words`(jsonb) | ページ寸法、本文、検索用の正規化文字列、単語 bbox（PDF pt、`[off, len, x, y, w, h]`） |
@@ -103,6 +110,11 @@ goodnotes-tools の `app/`（PWA ビューア）と goodnotes-mcp（蔵書検索
 | `outlines` | `book_id`, `node_id`, `parent_id`, `title`, `page_idx`, `sort_key` | 目次のツリー |
 | `jobs` | `id`, `kind`, `args`(jsonb), `state`, `progress`, `error`, `created_at`, `started_at`, `finished_at` | 取込と書き出しのジョブ |
 | `devices` | `id`, `name`, `last_seen` | 端末識別。LWW のタイブレークにも使う |
+| `users` | `id`, `display_name`, `created_at` | オーナー1人。パスワード列は持たない |
+| `passkeys` | `id`, `user_id`, `credential_id`, `public_key`, `sign_count`, `transports`, `aaguid`, `backup_eligible`, `backup_state`, `label`, `created_at`, `last_used_at` | パスキーの公開鍵情報 |
+| `auth_challenges` | `id`, `kind`, `challenge`, `user_id`, `expires_at`, `used_at` | 登録・ログインのチャレンジ。1回限り |
+| `sessions` | `id`, `token_hash`, `user_id`, `created_at`, `expires_at`, `last_seen_at`, `revoked_at`, `user_agent` | 人間のセッション。トークンはハッシュ保存 |
+| `agent_tokens` | `id`, `name`, `token_hash`, `scopes`, `created_at`, `last_used_at`, `revoked_at` | エージェント用トークン。ハッシュ保存 |
 | `approvals` | `id`, `tool`, `args`(jsonb), `args_hash`, `summary`(jsonb), `state`(pending/approved/denied/expired/executed/failed), `requested_by`, `decided_at`, `decided_by`, `expires_at`, `result`(jsonb) | エージェントの編集・削除の承認依頼 |
 | `audit_log` | `id`, `actor_type`, `actor`, `action`, `target`, `detail`(jsonb), `created_at` | 承認と実行の履歴 |
 
@@ -138,7 +150,7 @@ ID は UUID、時刻は `timestamptz`、構造化データは `jsonb` で持つ�
 
 原本、添付、書き出しは S3 互換のオブジェクトストレージに置き、DB にはオブジェクトキーだけを持ちます。
 
-- バケットは `library` の1つです。キーは `src/<sha256>`（原本）、`assets/<sha256>`（`.goodnotes` の添付画像など）、`exports/<job-id>.pdf`（書き出し）です。キーは ASCII の固定形だけを使い、`..` や末尾スラッシュを含めません。
+- バケットは `library` の1つです。キーは `src/<sha256>`（原本）、`assets/<sha256>`（`.goodnotes` の添付画像やスキャン本のページ画像）、`exports/<job-id>.pdf`（書き出し）です。キーは ASCII の固定形だけを使い、`..` や末尾スラッシュを含めません。
 - アプリは `BlobStore` インターフェース越しに操作します。本番は S3 実装、開発とテストはローカルディレクトリ実装を使います。
 - S3 クライアントは `http://storage` を宛先にし、HTTP トランスポートの DialContext で `/run/storage/s3.sock` に接続します。TCP は使いません。
 - ページ画像などの派生ファイルはオブジェクトストレージに置かず、再生成できるローカルキャッシュ（`app-cache` ボリューム）に書きます。
@@ -149,9 +161,22 @@ ID は UUID、時刻は `timestamptz`、構造化データは `jsonb` で持つ�
 - バックアップは xattr を保持する形で取ります。`rsync -aX`、`tar --xattrs`、ファイルシステムのスナップショットのいずれかを使い、復元テストで ETag や Content-Type が残ることを確かめます。
 - ファイルシステムに直接書き込まず、読み書きは S3 経由に統一します。直接変更すると ETag などの xattr が古くなります。
 
+### 5.5 認証とセッション
+
+- ユーザーはオーナー1人です。パスワードによるログインは作らず、DB にパスワードの列も持ちません。
+- パスキーは WebAuthn で登録します。サーバーが保存するのは credential_id、公開鍵（COSE）、署名カウンタ、トランスポート、バックアップ状態、ラベルだけです。秘密鍵は端末のパスキーストアにあり、サーバーへ送られません。
+- RP ID は tailnet のホスト名、Origin はその HTTPS URL にします。ホスト名を変えるとパスキーは無効になるため、変更時はブートストラップから登録し直します。
+- 初回登録は、起動時に生成する一度限りのブートストラップコードで行います。サーバーはコードのハッシュだけを保存し、ホストの `docker compose logs` から読めるようにします。最初のパスキーを登録した時点で無効にします。
+- 追加のパスキー登録はログイン済みの画面から行います。すべてのパスキーを失った場合は、ホストの CLI で認証情報をリセットして新しいブートストラップコードを出します。
+- チャレンジは 32 バイトの乱数で、有効期限は5分、1回限りです。ログインの試行にはレート制限を掛けます。
+- セッションは 256 ビット乱数のトークンで、サーバーは SHA-256 ハッシュだけを保存します。Web/PWA には HttpOnly・Secure・SameSite=Lax の Cookie を渡し、Flutter には同じトークンを端末の安全なストレージに保存させます。有効期限は30日で、端末ごとに失効できます。
+- ログイン時は `userVerification: required` を要求し、可能なら resident key を使います。
+- エージェント用トークンは 256 ビット乱数で、発行時に一度だけ表示します。DB には SHA-256 ハッシュとスコープだけを保存し、読み取りと提案だけに使えます。再発行と失効ができます。
+- DB の接続は UDS のみで、パスワードを使いません。TCP は待ち受けず、ソケットの置き場の所有権とパーミッションで接続を制限します。
+
 ## 6. 取り込み
 
-1. `app` が監視フォルダを走査し、`.pdf` と `.goodnotes` を拾います。直近数秒に更新されたファイルは書き込み中とみなして次回に回します。
+1. `app` が監視フォルダを走査し、`.pdf`、`.goodnotes`、スキャン本パッケージの `.zip` を拾います。直近数秒に更新されたファイルは書き込み中とみなして次回に回します。
 2. SHA-256 を計算し、取込済みなら既存の書誌を返します。
 3. 原本をオブジェクトストレージの `src/<sha256>` に保存します（S3 PUT）。原本は書き換えません。
 4. ファイル種別ごとに解析し、書誌、ページ、本文、注釈、目次を DB へ入れます。
@@ -165,16 +190,80 @@ ID は UUID、時刻は `timestamptz`、構造化データは `jsonb` で持つ�
 
 ### 6.2 `.goodnotes`
 
-`docs/format.md`（goodnotes-tools）の解析結果を Go に移植します。
+既存の `.goodnotes` 形式調査の解析結果を Go に移植します。
 
 - `index.events.pb` からタイトル、ページ順（type 54 の順序キー昇順から type 55 の削除分を除く）、ページ寸法、背景参照、目次（type 65 の最新 LWW）を読みます。
 - 背景は type 2 → type 6 → `attachments/` の PDF または画像を解決します。100 ページ単位のチャンク分割を考慮し、元 PDF のページ番号からチャンク内のページを引きます。
 - 本文は埋め込み PDF のテキスト層から抽出し、`search/` の手書き認識結果とテキストボックスの RTF を加えます。
 - 注釈は `notes/<entryUUID の最終バイト + 1>` のレコードから、ストローク（field 7）、画像（field 1）、テキストボックス（field 8）を取り込みます。
 
+### 6.3 スキャン本パッケージ（ZIP）
+
+スキャン画像をそのまま保管している本は、決まった形の ZIP にまとめて取り込みます。`source_kind=images` として PDF や `.goodnotes` と同じページモデルに入れるので、閲覧・検索・注釈・書き出しは共通の処理を使えます。
+
+```
+book.zip
+  meta.json
+  pages/
+    0001.jpg
+    0002.png
+  ocr/
+    0001.txt
+    0002.txt
+```
+
+- 判定は ZIP ルートの `meta.json` に `"format": "nekono-library-scan/1"` があることで行います。拡張子は `.zip` です。
+- ページ画像の対応形式は JPEG と PNG だけです。形式判定、寸法取得、デコードは Go の画像ライブラリに任せ、独自デコーダは持ちません。EXIF の向きは取り込み時に反映して正規化します。
+- ページ順は `pages` 配列の順で固定します。ページの追加と削除は v1 では扱いません。
+
+`meta.json` の例は次のとおりです。
+
+```json
+{
+  "format": "nekono-library-scan/1",
+  "title": "書名",
+  "author": "著者",
+  "language": "ja",
+  "dpi": 300,
+  "tags": ["民事法"],
+  "folder": "演習/民事",
+  "cover": "pages/0001.jpg",
+  "pages": [
+    {
+      "file": "pages/0001.jpg",
+      "text_file": "ocr/0001.txt",
+      "width_pt": 432.0,
+      "height_pt": 576.0
+    },
+    {
+      "file": "pages/0002.png",
+      "text": "OCR テキストを直接書いてもよい",
+      "words": [[0, 4, 40.0, 60.0, 120.0, 18.0]]
+    }
+  ],
+  "outline": [
+    {"title": "第1章", "page": 1, "children": []}
+  ]
+}
+```
+
+- `format`、`title`、`pages` は必須です。`pages` は1件以上必要です。
+- 各ページは `file` が必須で、`text` か `text_file` のどちらか、任意で `words` と `width_pt` / `height_pt` を持ちます。`words` は `[文字オフセット, 文字数, x, y, w, h]`（PDF pt）です。
+- `width_pt` / `height_pt` が無いページは、画素数と `dpi`（既定 72）から pt を計算します。
+- `outline` は入れ子で持ち、`page` は 1 始まりです。`tags`、`folder`、`cover` は任意です。`cover` が無い場合は 1 ページ目を使います。
+- 未知のフィールドは消さずに `books.meta` に残します。
+
+取り込みでは次を検証し、失敗したら書誌を作らずジョブを失敗させます。
+
+- ZIP のエントリ数、展開後の合計サイズ、1ファイルのサイズに上限を設け、`..` や絶対パス、シンボリックリンクを拒否する。
+- 参照されたページ画像が存在し、JPEG か PNG としてデコードでき、画素数の上限に収まることを確認する。宣言された `width_pt` と実際の寸法の食い違いは警告に留める。
+- `outline` の `page` がページ数の範囲内であることを確認する。
+
+保存先は、原本の ZIP を `src/<sha256>`、ページ画像を1枚ずつ `assets/<sha256>` に置きます。OCR テキストと単語 bbox は `pages.text` / `search_text` / `words` に入れ、PDF と同じく PGroonga で検索します。テキストの無いページは検索対象外です。`.goodnotes` のときと同じく、表紙とページ画像は要求時に描画して `app-cache` に置きます。
+
 ## 7. 検索
 
-検索の応答性と表記揺れへの強さを両立させるため、正規化した文字列に PGroonga の索引を張ります。正規化は既存の goodnotes-mcp と同じく NFKC、大文字小文字の統一、空白の除去です。手書き認識は同じ語を `国会中心立法の原則`、`国 会 中 心 立 法 の 原 則` のように出力するため、空白と全角半角を無視しないと当たりません。
+検索の応答性と表記揺れへの強さを両立させるため、正規化した文字列に PGroonga の索引を張ります。正規化は既存の蔵書検索 MCP と同じく NFKC、大文字小文字の統一、空白の除去です。手書き認識は同じ語を `国会中心立法の原則`、`国 会 中 心 立 法 の 原 則` のように出力するため、空白と全角半角を無視しないと当たりません。
 
 - `pages.text` は元の本文、`pages.search_text` は正規化後の文字列とします。索引は `search_text` に張ります。
 - クエリも同じ規則で正規化し、PGroonga の部分一致・フレーズ検索で引きます。語の途中に空白がある本文にも当たります。
@@ -207,7 +296,7 @@ iPad PWA での Apple Pencil のマーキングを快適にすることを目標
 
 書き出しは async ジョブとして実行し、完了後にダウンロード URL を返します。
 
-- **PDF（注釈なし）**: PDF 原本はそのまま返します。`.goodnotes` 原本は、ページごとの背景 PDF を順に結合して1冊の PDF を作ります。
+- **PDF（注釈なし）**: PDF 原本はそのまま返します。`.goodnotes` 原本は、ページごとの背景 PDF を順に結合して1冊の PDF を作ります。スキャン本はページ画像をページ寸法の PDF ページにして並べます。
 - **PDF（注釈あり）**: 背景の上に注釈をベクターで描きます。ストロークは線、マーカーは透明度付きの線、テキストは埋め込みフォント（Noto Sans JP）で描きます。
 - **しおり**: DB の目次ツリーを PDF の TOC として書き込みます。
 - **置き場所**: 書き出しファイルはオブジェクトストレージの `exports/<job-id>.pdf` に置き、7日を過ぎたら定期ジョブで削除します。
@@ -225,10 +314,11 @@ iPad PWA での Apple Pencil のマーキングを快適にすることを目標
 | メソッド・パス | 用途 |
 |---|---|
 | `GET /books` | 一覧。`folder`, `tag`, `q`, `sort`, `limit`, `cursor` |
-| `POST /books/import` | アップロードまたは `path` 指定。ジョブ ID を返す |
+| `POST /books/import` | アップロードまたは `path` 指定（`.pdf`、`.goodnotes`、スキャン本 `.zip`）。ジョブ ID を返す |
 | `GET /books/{id}` / `PATCH` / `DELETE` | 書誌取得、タイトル・フォルダ・タグの更新、削除 |
 | `GET /books/{id}/pages/{n}` | ページ寸法、本文、単語 bbox、注釈スナップショット |
-| `GET /books/{id}/pages/{n}/image?w=1600` | 背景ページ画像 |
+| `GET /books/{id}/pages/{n}/image?w=1600&v={etag}` | 背景ページ画像。`v` 付きで不変キャッシュ |
+| `GET /books/{id}/offline-manifest?w=1600` | オフライン保存用のページ一覧、画像 URL と ETag、本文、目次、注釈カーソル |
 | `GET /books/{id}/outline` / `PUT` | 目次の取得と更新 |
 | `GET /books/{id}/changes?since=` | 注釈の差分 |
 | `POST /books/{id}/ops` | 注釈操作の追記（冪等） |
@@ -238,9 +328,15 @@ iPad PWA での Apple Pencil のマーキングを快適にすることを目標
 | `POST /books/{id}/exports` | 書き出しジョブ作成（`annotations: true|false`） |
 | `GET /jobs/{id}` / `GET /exports/{id}/file` | 進捗と結果のダウンロード |
 | `GET /events` | SSE。取込、書き出し、承認依頼の状態変化を配信 |
-| `GET /approvals?state=pending` | 承認待ちの一覧（人間用トークン） |
-| `GET /approvals/{id}` | 承認の状態と実行結果（両トークン） |
-| `POST /approvals/{id}/approve` / `deny` | 承認・却下（人間用トークンのみ） |
+| `POST /auth/bootstrap`、`POST /auth/passkeys/register/verify` | 初回のパスキー登録 |
+| `POST /auth/passkeys/login/options`、`POST /auth/passkeys/login/verify` | パスキーによるログイン。成功でセッション Cookie を発行 |
+| `GET /auth/me`、`POST /auth/logout` | ログイン中の情報、ログアウト |
+| `GET/POST /auth/passkeys`、`DELETE /auth/passkeys/{id}` | パスキーの一覧、追加、削除（ログイン済みのみ） |
+| `GET /auth/sessions`、`DELETE /auth/sessions/{id}` | セッションの一覧と失効 |
+| `GET/POST /agent-tokens`、`DELETE /agent-tokens/{id}` | エージェント用トークンの発行（一度だけ表示）と失効 |
+| `GET /approvals?state=pending` | 承認待ちの一覧（人間のセッション） |
+| `GET /approvals/{id}` | 承認の状態と実行結果（セッションまたはエージェント用トークン） |
+| `POST /approvals/{id}/approve` / `deny` | 承認・却下（人間のセッションのみ） |
 | `/mcp` | MCP（Streamable HTTP） |
 
 エラーは `{"error": {"code", "message"}}` の形に統一し、OpenAPI 定義を生成します。
@@ -249,7 +345,7 @@ iPad PWA での Apple Pencil のマーキングを快適にすることを目標
 
 ### 12.1 読み取りツール
 
-ツール名とレスポンス項目は既存の goodnotes-mcp に合わせます。`doc_id` は書籍 ID で、`book_id` も別名として受け付けます。
+ツール名とレスポンス項目は既存の蔵書検索 MCP に合わせます。`doc_id` は書籍 ID で、`book_id` も別名として受け付けます。
 
 | ツール | 引数 | 戻り値 |
 |---|---|---|
@@ -294,15 +390,15 @@ iPad PWA での Apple Pencil のマーキングを快適にすることを目標
 5. エージェントは `get_approval` で結果を取得します。`wait_approval`（最大 60 秒のロングポーリング）も用意します。
 6. 期限切れと却下は実行しません。期限切れの依頼は、エージェントが新しい依頼として出し直します。
 
-### 12.4 トークンと権限
+### 12.4 資格情報と権限
 
-| トークン | 用途 | 許可される操作 |
+| 資格情報 | 用途 | 許可される操作 |
 |---|---|---|
-| 人間用（`LIBRARY_TOKEN`） | Web/PWA、Flutter | REST の読み書き、承認と却下 |
-| エージェント用（`LIBRARY_AGENT_TOKEN`） | MCP | 読み取りツール、管理ツールの呼び出し、承認状態の確認 |
+| 人間のセッション（パスキーでログイン） | Web/PWA、Flutter | REST の読み書き、承認と却下、パスキーとエージェント用トークンの管理 |
+| エージェント用トークン（UI で発行） | MCP | 読み取りツール、管理ツールの呼び出し、承認状態の確認 |
 
-- エージェント用トークンでは REST の変更系エンドポイントと承認エンドポイントを呼べません。
-- 承認できるのは人間用トークンを持つ画面からだけです。エージェントが承認を自身で通す経路は作りません。
+- エージェント用トークンは発行時に一度だけ表示し、サーバーには SHA-256 ハッシュだけを保存します。REST の変更系エンドポイントと承認エンドポイントは呼べません。
+- 承認できるのはパスキーでログインした人間のセッションだけです。エージェントが承認を自身で通す経路は作りません。
 - 承認依頼の引数は保存後に変更できず、承認できるのは1回だけです。
 
 ## 13. フロントエンド
@@ -310,17 +406,26 @@ iPad PWA での Apple Pencil のマーキングを快適にすることを目標
 ### 13.1 Web UI / iPad PWA
 
 - ビルド不要の ES モジュールで書き、`go:embed` でバイナリに含めます。開発時はディスクから配信します。
-- 画面構成と操作は既存ビューア（goodnotes-tools の `app/`）を引き継ぎ、画面遷移は `#/`、`#/lib/{folder}`、`#/doc/{id}/{page}` のハッシュルートにします。現在ページと続きから読む位置を URL に持たせます。
+- 画面構成と操作は既存ビューアを引き継ぎ、画面遷移は `#/`、`#/lib/{folder}`、`#/doc/{id}/{page}` のハッシュルートにします。現在ページと続きから読む位置を URL に持たせます。
 - ページ描画はサーバーが返す背景画像を使い、テキスト選択は `words` を使った透明テキスト層で行います。
 - 注釈は Canvas または SVG のオーバーレイに描きます。入力はポインターイベントで受け、描画は 8.1 の2層 Canvas 方式にします。ページめくりはキーボード、左右スワイプ、下部バーで行い、表示は「全体表示」と「幅に合わせる」を切り替えられます。
 - 画面は蔵書一覧（フォルダ、タグ、検索）、ビューア（ページめくり、目次、注釈）、書き出しの3つです。蔵書一覧に承認待ちの件数と承認画面を置きます。
-- オフライン用に Service Worker で直近のページとアプリ本体をキャッシュし、編集操作は IndexedDB に貯めて接続時に送ります。
+- ログインはパスキー（WebAuthn）で行います。初回だけブートストラップコードでパスキーを登録し、以降はログイン画面からパスキーを選びます。セッションは HttpOnly・Secure・SameSite の Cookie で持ちます。
+- Service Worker でアプリ本体をキャッシュします。背景ページ画像は `?v=<etag>&w=` の不変 URL で Cache Storage に保存し、一度取ったページは再取得しません。
+- 本文、単語 bbox、目次、注釈スナップショット、未同期の操作は IndexedDB に保存します。
+- 蔵書画面から「オフライン保存」で1冊の全ページを進捗付きでダウンロードできます。閲覧中の冊は現在ページと前後数ページを先読みします。オフライン保存した冊は削除するまで残し、自動キャッシュは容量上限を超えたら古い順に捨てます。`navigator.storage.persist()` を要求し、使用容量と未同期件数を表示します。
+- オフラインでできるのは、保存済みの冊の閲覧、本文選択、目次、注釈の追加・削除、保存済みの冊の本文検索です。できないのは、未保存の冊の閲覧、全蔵書検索、取込、書き出し、承認、書誌の変更です。
+- オンライン復帰時と画面復帰時に、未同期の操作を `POST /books/{id}/ops` へ `op_id` 付きで順に送り、`GET /books/{id}/changes?since=` で差分を取って LWW で統合します。iOS Safari は Background Sync を当てにできないため、起動と復帰のたびに同期します。
 
 ### 13.2 Flutter（Android スマートフォン / Linux）
 
 - 通信は `dio`、画面遷移は `go_router` を使います。ローカルキャッシュはアプリのデータディレクトリにファイルと JSON で持ち、SQLite は使いません。
 - 描画は背景画像と `CustomPainter` の注釈オーバーレイで、Web と同じ座標系を使います。筆圧が取れる端末では線幅に反映します。
-- オフラインの操作キューは Web と同じ同期プロトコルで送ります。
+- ローカルキャッシュは `books/<book_id>/` に置きます。`book.json`（書誌、原本ハッシュ、ページ ETag、キャッシュ幅、オフライン保存フラグ）、`pages/<page>@<etag>@<width>.<ext>`、`text/<page>.json`、`outline.json`、`annotations/snapshot.json`、`ops-queue.json` を持ちます。
+- 背景ページ画像はサーバー描画を端末幅に合わせた解像度で保存し、不変キーで再利用します。初回閲覧時に現在ページと前後数ページを先読みし、オフライン保存した冊は全ページを取得します。
+- オフライン保存した冊は削除するまで残し、自動キャッシュは容量上限で古い順に捨てます。設定画面に使用容量、冊ごとの削除、同期待ち件数を出します。
+- オフラインでできることとできないことは PWA と同じです。起動時はローカルから即時に表示し、裏で同期します。操作キューは一時ファイルに書いてから rename し、再起動しても残します。同期は同じ操作プロトコルを使います。
+- ログインはパスキーです。Android は Credential Manager を使い、アプリ連携用に `assetlinks.json` を配信します。Linux はシステムのブラウザでログインし、PKCE とループバックでセッションを受け取ります。パスキーの登録と削除は Web UI で行います。セッションは端末の安全なストレージに保存します。
 - Linux 版は同じコードを使い、キーボードショートカットとウィンドウサイズへの追従を加えます。
 
 ## 14. デプロイ
@@ -358,9 +463,9 @@ services:
       storage:
         condition: service_started
     environment:
-      - LIBRARY_TOKEN
-      - LIBRARY_AGENT_TOKEN
-      - DATABASE_DSN=host=/var/run/postgresql user=library password=${POSTGRES_PASSWORD} dbname=library sslmode=disable
+      - LIBRARY_RP_ID=${LIBRARY_RP_ID}
+      - LIBRARY_ORIGIN=${LIBRARY_ORIGIN}
+      - DATABASE_DSN=host=/var/run/postgresql user=library dbname=library sslmode=disable
       - LISTEN_UDS=/run/library/app.sock
       - LIBRARY_CACHE=/var/cache/library
       - S3_SOCKET=/run/storage/s3.sock
@@ -386,7 +491,7 @@ services:
     environment:
       - POSTGRES_DB=library
       - POSTGRES_USER=library
-      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+      - POSTGRES_HOST_AUTH_METHOD=trust
     volumes:
       - pg-data:/var/lib/postgresql/data
       - pg-socket:/var/run/postgresql
@@ -434,6 +539,8 @@ volumes:
 }
 ```
 
+`LIBRARY_RP_ID` は tailnet のホスト名、`LIBRARY_ORIGIN` はその `https://` URL を設定します。DB は TCP を待ち受けず、UDS とソケット置き場の権限だけで保護します。
+
 Caddy は tailscale のネットワーク名前空間で 80 番だけを待ち受け、HTTPS へリダイレクトします。
 
 ```
@@ -456,8 +563,11 @@ Caddy は tailscale のネットワーク名前空間で 80 番だけを待ち�
 
 - 外部ネットワークを持つのは `tailscale` と、その名前空間を共有する Caddy だけです。`app`、`db`、`storage` は `network_mode: none` で、共有ボリューム上の UDS でのみ通信します。ホストのポートは公開しません。
 - UDS のディレクトリとソケットは共有グループに絞り、ほかのユーザーから開けないようにします。Caddy は tailscale の名前空間で 80 番だけを待ち受けます。
-- トークンは環境変数から読み、ログとエラー本文に出しません。
-- 人間用とエージェント用のトークンを分け、エージェントからの編集・削除は承認依頼を経由させます。承認を通す経路は人間用トークンの画面だけです。
+- パスワードは保存しません。保存する秘密はハッシュだけです。パスキーは公開鍵と署名カウンタ、セッションとエージェント用トークンは SHA-256 ハッシュを保存し、平文のトークンを DB・ログ・エラー本文に出しません。
+- ブートストラップコードは初回だけ有効で、パスキー登録後に無効にします。ログイン試行はレート制限し、チャレンジは1回限りにします。
+- 人間の操作はパスキーでログインしたセッションだけで行い、エージェント用トークンからは承認できません。セッション Cookie は HttpOnly・Secure・SameSite とし、状態変更は Origin を検査します。
+- DB は UDS のみで TCP を待ち受けず、パスワードを持ちません。ソケット置き場は `app` と `db` だけがマウントし、共有グループで権限を絞ります。
+- S3 のルートキーはサービス間の資格情報で、ユーザーのパスワードではありません。`.env` は 0600 で管理し、DB には保存しません。
 - 承認と実行の履歴は `audit_log` に残します。
 - オブジェクトストレージも公開せず、root のアクセスキーは `app` にだけ渡します。読み書きは S3 経由に統一し、ファイルシステムを外から直接書き換えません。
 - アップロードと ZIP 展開にはサイズ上限を設け、`../` を含むエントリを拒否します。
@@ -472,9 +582,9 @@ UniPDF が AGPL-3.0 なので、リポジトリは AGPL-3.0 で公開します�
 実装の初期に次の項目を確認します。
 
 - UniPDF で日本語フォントの埋め込み、透明度付きのストローク、TOC の書き込み、ページ結合が意図どおり動くか。
-- `.goodnotes` 解析の Go 移植が `docs/format.md` の結果と一致するか。既存ツールの出力をテスト用の期待値にして照合する。
+- `.goodnotes` 解析の Go 移植が既存の形式調査の結果と一致するか。既存ツールの出力をテスト用の期待値にして照合する。
 - PGroonga で日本語のフレーズ検索、全角と半角の統一、空白を無視した一致が期待どおり動くか。`国 会 中 心 立 法 の 原 則` のような既存テストの入力で確認する。
-- MCP のツール名、レスポンス項目、`viewer_url` が既存 goodnotes-mcp と互換か。
+- MCP のツール名、レスポンス項目、`viewer_url` が既存の蔵書検索 MCP と互換か。
 - 数百ページの `.goodnotes` の取り込み時間とメモリ使用量を確認する。
 - iPad Safari と Apple Pencil で、手を置いた状態での誤描画、長いストロークのフレーム落ち、体感の遅延を測る。どこまで快適にできるかは実機の結果を見て詰める。
 - ストレージのファイルシステムで xattr が使え、VersityGW の起動時検査を通るか。ext4 なら `ea_inode`、あるいは XFS か Btrfs を使う。
@@ -484,21 +594,26 @@ UniPDF が AGPL-3.0 なので、リポジトリは AGPL-3.0 で公開します�
 - tailscale serve が 443 を `unix:/run/library/app.sock` へ転送し、Caddy が 80 から 443 へリダイレクトするか。
 - `app`、`db`、`storage` が `network_mode: none` のまま UDS で DB と S3 に接続できるか。コンテナ再起動後に残ったソケットを掃除して bind できるか。
 - UDS のディレクトリとソケットのパーミッションが共有グループで揃い、別 UID のコンテナから接続できるか。
+- パスキーの初回登録、ログイン、追加登録、失効が iPad PWA と Android、Linux の各経路で通るか。パスキー登録後にブートストラップコードが無効になるか。
+- DB とログに平文のパスワード、セッショントークン、エージェント用トークンが残らないか。
+- 保存済みの冊を機内モードで開き、ページをめくり、注釈を書いて同期できるか。再起動後も未同期キューが残り、オンライン復帰で二重登録されずに反映されるか。
+- ページ画像を一度取得した冊を再度開いたとき、背景画像を再取得しないか。容量上限とオフライン保存の削除が効くか。
+- スキャン本 ZIP の正常系（JPEG / PNG、OCR あり・なし、目次あり）と、破損・パストラバーサル・巨大展開の拒否を確かめる。
 - `groonga/pgroonga` のバージョンタグを固定できるか。
 
 ## 18. マイルストーン
 
-1. **M1**: Go サーバーの骨格、PostgreSQL スキーマ、オブジェクトストレージ接続、UDS 配線と Tailscale/Caddy、`.goodnotes` / PDF 取込、PGroonga 検索 API、PWA 閲覧
+1. **M1**: Go サーバーの骨格、PostgreSQL スキーマ、オブジェクトストレージ接続、UDS 配線と Tailscale/Caddy、パスキーの初回登録とログイン、`.goodnotes` / PDF / スキャン本 ZIP 取込、PGroonga 検索 API、PWA 閲覧
 2. **M2**: 注釈モデルと操作ログ同期、ペン・マーカー・テキスト・消しゴム、PDF 書き出し（注釈あり・なし）、目次
-3. **M3**: MCP ツール公開。読み取りツールと、承認付きの蔵書管理ツール、Web UI の承認画面
-4. **M4**: Flutter（Android / Linux）とオフライン同期
-5. **M5**: PWA オフライン、バックアップ手順、回帰テスト
+3. **M3**: MCP ツール公開。読み取りツールと、承認付きの蔵書管理ツール、Web UI の承認画面、エージェント用トークンの発行と失効
+4. **M4**: Flutter（Android / Linux）。背景ページのローカルキャッシュ、オフライン保存、操作キュー同期
+5. **M5**: PWA のオフライン保存とキャッシュ、バックアップ手順、回帰テスト
 
 ## 19. 非目標
 
 - `.goodnotes` への書き出し
 - PDF のページ追加と削除
-- OCR エンジンの内蔵
+- OCR エンジンの内蔵（スキャン本の OCR テキストは ZIP 内の `meta.json` で受け取る）
 - EPUB や CBZ の読み込み
 - 複数ユーザーと権限管理
 - GoodNotes アプリとの同期
