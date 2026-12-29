@@ -3,6 +3,7 @@ package pdf
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"image"
@@ -11,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"unicode"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"github.com/gen2brain/go-fitz"
@@ -112,7 +114,91 @@ func safeContent(p ledpdf.Page) (out []ledpdf.Text) {
 			out = nil
 		}
 	}()
-	return p.Content().Text
+	return extractText(p)
+}
+
+func decodePDFString(s string) string {
+	if s == "" {
+		return s
+	}
+	b := []byte(s)
+	if len(b) >= 2 {
+		switch {
+		case b[0] == 0xFE && b[1] == 0xFF:
+			return decodeUTF16(b[2:], binary.BigEndian)
+		case b[0] == 0xFF && b[1] == 0xFE:
+			return decodeUTF16(b[2:], binary.LittleEndian)
+		}
+	}
+	if utf8.ValidString(s) && !hasDisallowedControl(s) {
+		return s
+	}
+	candidates := []string{strings.ToValidUTF8(s, "\uFFFD")}
+	if len(b) > 0 && len(b)%2 == 0 {
+		candidates = append(candidates,
+			decodeUTF16(b, binary.BigEndian),
+			decodeUTF16(b, binary.LittleEndian),
+		)
+	}
+	best := candidates[0]
+	bestScore := textScore(best)
+	for _, candidate := range candidates[1:] {
+		if score := textScore(candidate); score > bestScore {
+			best, bestScore = candidate, score
+		}
+	}
+	return best
+}
+
+func decodeUTF16(b []byte, order binary.ByteOrder) string {
+	u := make([]uint16, len(b)/2)
+	for i := range u {
+		u[i] = order.Uint16(b[2*i:])
+	}
+	return string(utf16.Decode(u))
+}
+
+func hasDisallowedControl(s string) bool {
+	for _, r := range s {
+		if isDisallowedControl(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func isDisallowedControl(r rune) bool {
+	if r == '\t' || r == '\n' || r == '\r' {
+		return false
+	}
+	return (r >= 0x00 && r <= 0x1F) || (r >= 0x7F && r <= 0x9F)
+}
+
+func isJapaneseTextRune(r rune) bool {
+	return (r >= 0x3000 && r <= 0x30FF) ||
+		(r >= 0x4E00 && r <= 0x9FFF) ||
+		(r >= 0xF900 && r <= 0xFAFF) ||
+		(r >= 0xFF00 && r <= 0xFFEF)
+}
+
+func textScore(s string) int {
+	score := 0
+	for _, r := range s {
+		switch {
+		case r == utf8.RuneError:
+			score -= 1000
+		case r == '\t' || r == '\n' || r == '\r':
+		case isDisallowedControl(r):
+			score -= 2
+		case !unicode.IsPrint(r):
+			score -= 1000
+		case isJapaneseTextRune(r):
+			score += 5
+		case r >= 0x20 && r <= 0x7E:
+			score += 2
+		}
+	}
+	return score
 }
 
 func convertBookmarks(bms []pdfcpu.Bookmark, pageCount int) []Outline {
@@ -144,7 +230,11 @@ func layoutChars(chars []ledpdf.Text, pageW, pageH float64) (string, []model.Wor
 		if c.S == "" {
 			continue
 		}
-		list = append(list, charCluster{ch: c, run: []rune(c.S)})
+		decoded := decodePDFString(c.S)
+		if decoded == "" {
+			continue
+		}
+		list = append(list, charCluster{ch: c, run: []rune(decoded)})
 	}
 	if len(list) == 0 {
 		return "", nil
