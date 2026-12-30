@@ -141,10 +141,14 @@ async function startVersionProxy() {
         proxyRes.on('data', (chunk) => chunks.push(chunk));
         proxyRes.on('end', () => send(proxyRes.statusCode || 500, proxyRes.headers, Buffer.concat(chunks)));
       });
-      proxyReq.on('error', (error) => send(502, { 'content-type': 'text/plain' }, String(error)));
+      proxyReq.on('error', (error) => {
+        console.error('version proxy request failed', error);
+        send(502, { 'content-type': 'text/plain' }, 'Bad Gateway');
+      });
       req.pipe(proxyReq);
     } catch (error) {
-      send(500, { 'content-type': 'text/plain' }, String(error));
+      console.error('version proxy internal error', error);
+      send(500, { 'content-type': 'text/plain' }, 'Internal Server Error');
     }
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
