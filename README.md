@@ -112,7 +112,7 @@ library-server                          # HTTP サーバーとジョブワーカ
 
 実行イメージは `gcr.io/distroless/cc-debian12` ベースで、shell や `docker-entrypoint.sh` を含みません。`ENTRYPOINT` は `/usr/local/bin/library-server` を直接起動し、root で起動後に `/run/library` と `/var/cache/library` の所有権を整えて uid/gid `10001:10001` へ降権します。`/usr/local/bin/library-server` 以外の CLI も同じエントリポイント経由で実行できます。
 
-GitHub Actions で `main` への push と `v*` タグの push 時に `ghcr.io/nananek/nekono-library` へイメージを push します。Pull Request ではビルドのみ行います。
+GitHub Actions で `main` への push と `v*` タグの push 時に `ghcr.io/nananek/nekono-library` へイメージを push します。Pull Request ではビルドのみ行います。Docker ビルドは `ghcr.io/nananek/nekono-library:buildcache` にレイヤーキャッシュを保存し、同一リポジトリの Pull Request が更新したキャッシュを `main` のビルドで読みます。フォークからの Pull Request はキャッシュへの読み書きを行いません。
 
 ```sh
 docker pull ghcr.io/nananek/nekono-library:latest
@@ -158,7 +158,7 @@ Web フォントの Noto Sans JP と Noto Serif JP は git にバイナリを置
 
 ## テスト
 
-Go のツールチェーンは 1.26 が必要です。CGO を使うため gcc のある環境で実行します。GitHub Actions（`.github/workflows/ci.yml`）では、unit テスト（gofmt / go vet / go test）、PGroonga + VersityGW を UDS で立てた統合テスト、Playwright によるブラウザ E2E、`server/Dockerfile` のビルドを実行します。
+Go のツールチェーンは 1.26 が必要です。CGO を使うため gcc のある環境で実行します。GitHub Actions（`.github/workflows/ci.yml`）では、unit テスト（gofmt / go vet / go test）、PGroonga + VersityGW を UDS で立てた統合テスト、Playwright によるブラウザ E2E、`server/Dockerfile` のビルドを実行します。E2E の Playwright ブラウザは `e2e/package-lock.json` のハッシュをキーにキャッシュします。
 
 ```sh
 cd server
