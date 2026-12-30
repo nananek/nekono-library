@@ -40,8 +40,10 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({
 
 const CLIENT_APP_VERSION = (document.querySelector('meta[name="app-version"]')?.getAttribute('content') || '').trim();
 const VERSION_POLL_MS = 60_000;
+const SHELL_CACHE_PREFIX = 'nekono-shell-';
 let versionCheckInFlight = false;
 let versionPollTimer = 0;
+let shellReloadInFlight = false;
 
 function normalizeAppVersion(value) {
   return typeof value === 'string' ? value.trim() : '';
@@ -94,9 +96,23 @@ function observeVersionResponse(res) {
   observeServerVersion(res.headers.get('X-App-Version'));
 }
 
+async function deleteShellCaches() {
+  if (typeof caches === 'undefined') return;
+  let keys = [];
+  try { keys = await caches.keys(); } catch { return; }
+  await Promise.all(keys.filter((key) => key.startsWith(SHELL_CACHE_PREFIX)).map(async (key) => {
+    try { await caches.delete(key); } catch { /* ignore */ }
+  }));
+}
+
 async function reloadWithUpdatedShell() {
+  if (shellReloadInFlight) return;
+  shellReloadInFlight = true;
   const btn = document.querySelector('[data-update-banner] .update-banner-reload');
-  if (btn) btn.disabled = true;
+  if (btn) {
+    btn.disabled = true;
+    btn.setAttribute('aria-busy', 'true');
+  }
   try {
     if ('serviceWorker' in navigator) {
       try {
@@ -107,9 +123,17 @@ async function reloadWithUpdatedShell() {
         }
       } catch { /* ignore */ }
     }
+    await deleteShellCaches();
   } finally {
     location.reload();
   }
+}
+
+function refreshServiceWorkerRegistration() {
+  if (!('serviceWorker' in navigator)) return;
+  navigator.serviceWorker.getRegistration()
+    .then((reg) => reg?.update())
+    .catch(() => {});
 }
 
 async function checkAppVersion() {
@@ -127,10 +151,15 @@ async function checkAppVersion() {
 
 function startVersionWatcher() {
   if (!versionPollTimer) versionPollTimer = window.setInterval(checkAppVersion, VERSION_POLL_MS);
-  window.addEventListener('focus', checkAppVersion);
-  window.addEventListener('online', checkAppVersion);
+  const onFocus = () => { checkAppVersion(); refreshServiceWorkerRegistration(); };
+  const onOnline = () => { checkAppVersion(); refreshServiceWorkerRegistration(); };
+  window.addEventListener('focus', onFocus);
+  window.addEventListener('online', onOnline);
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') checkAppVersion();
+    if (document.visibilityState === 'visible') {
+      checkAppVersion();
+      refreshServiceWorkerRegistration();
+    }
   });
   void checkAppVersion();
 }
@@ -502,6 +531,13 @@ async function renderSettings() {
             </label>
             <p class="muted settings-hint">Apple Pencil / S Pen は pointerType=pen で区別し、最初のペン入力後に指での描画・消去を止めます。汎用静電容量式ペンは指と区別できません。</p>
           </section>
+          <section class="settings-section" aria-labelledby="version-heading">
+            <h3 id="version-heading">バージョン</h3>
+            <dl class="info-list">
+              <div><dt>アプリ</dt><dd id="settings-app-version">${esc(CLIENT_APP_VERSION || '不明')}</dd></div>
+              <div><dt>サーバー</dt><dd id="settings-server-version">確認中…</dd></div>
+            </dl>
+          </section>
         </section>
         <section class="settings-panel" id="settings-panel-passkeys" role="tabpanel" aria-labelledby="settings-tab-passkeys" tabindex="0" hidden>
           <section class="settings-section" aria-labelledby="account-heading">
@@ -646,6 +682,22 @@ async function renderSettings() {
       </div>
     </main>`;
   bindTopbar();
+  const settingsServerVersionEl = document.getElementById('settings-server-version');
+  if (settingsServerVersionEl) {
+    fetch('/api/v1/version', { credentials: 'same-origin', cache: 'no-store' })
+      .then(async (res) => {
+        observeVersionResponse(res);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        const serverVersion = normalizeAppVersion(data?.version) || normalizeAppVersion(res.headers.get('X-App-Version'));
+        if (version !== renderSeq) return;
+        settingsServerVersionEl.textContent = serverVersion || '不明';
+      })
+      .catch(() => {
+        if (version !== renderSeq) return;
+        settingsServerVersionEl.textContent = '取得できません';
+      });
+  }
   const defaultFontSelect = document.getElementById('settings-default-text-font');
   if (defaultFontSelect) {
     defaultFontSelect.value = loadDefaultTextFont();
@@ -4176,7 +4228,7 @@ window.addEventListener('hashchange', () => {
   if (state.me?.authenticated) route();
 });
 if ('serviceWorker' in navigator) {
-  window.addEventListener('load', () => navigator.serviceWorker.register('/sw.js').catch(() => {}));
+  window.addEventListener('load', () => navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' }).catch(() => {}));
 }
 boot();
 startVersionWatcher();

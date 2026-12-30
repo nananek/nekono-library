@@ -777,11 +777,19 @@ func TestStaticServesPWA(t *testing.T) {
 		t.Fatalf("sw.js status=%d", rr.Code)
 	}
 	sw := rr.Body.String()
-	if !strings.Contains(sw, "nekono-shell-v8") {
-		t.Errorf("sw.js should bump shell cache to v8")
+	if !strings.Contains(sw, "nekono-shell-v9") {
+		t.Errorf("sw.js should bump shell cache to v9")
+	}
+	if !strings.Contains(sw, "networkFirst") || !strings.Contains(sw, "isShellRequest") {
+		t.Errorf("sw.js should serve the app shell network-first")
 	}
 	if strings.Contains(sw, "/pages/") || strings.Contains(sw, "PAGE_IMAGE") {
 		t.Errorf("sw.js must not cache authenticated page images")
+	}
+	for _, want := range []string{"updateViaCache: 'none'", "SHELL_CACHE_PREFIX", "deleteShellCaches"} {
+		if !strings.Contains(js, want) {
+			t.Errorf("app.js missing service worker update marker %q", want)
+		}
 	}
 }
 
@@ -810,7 +818,7 @@ func TestAppVersionHeaderAndIndex(t *testing.T) {
 	if bytes.Contains(rr.Body.Bytes(), []byte("__APP_VERSION__")) {
 		t.Fatal("index placeholder was not replaced")
 	}
-	for _, path := range []string{"/app.js", "/styles.css", "/sw.js"} {
+	for _, path := range []string{"/app.js", "/styles.css", "/sw.js", "/manifest.webmanifest"} {
 		rr = e.request(t, "GET", path, nil, "")
 		if rr.Code != 200 {
 			t.Fatalf("%s status=%d", path, rr.Code)
