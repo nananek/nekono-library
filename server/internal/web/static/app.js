@@ -1673,7 +1673,6 @@ async function renderViewer(bookId, page) {
   };
   stage?.addEventListener('pointerup', endTouch, { capture: true, signal: viewerUiSignal });
   stage?.addEventListener('pointercancel', endTouch, { capture: true, signal: viewerUiSignal });
-  const pageImage = document.getElementById('page-image');
   const pageLoadingEl = document.getElementById('page-loading');
   const pageErrorEl = document.getElementById('page-error');
   const pageIndicatorEl = document.getElementById('page-indicator');
@@ -1715,32 +1714,9 @@ async function renderViewer(bookId, page) {
       pageLoadingEl?.classList.add('hidden');
     }
   };
-  const waitForPageImageLoad = (image, url, signal) => new Promise((resolve) => {
-    let settled = false;
-    const cleanup = () => {
-      image.removeEventListener('load', onLoad);
-      image.removeEventListener('error', onError);
-      signal.removeEventListener('abort', onAbort);
-    };
-    const finish = (ok) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      resolve(ok);
-    };
-    const onLoad = () => {
-      if (image.getAttribute('src') === url) finish(true);
-    };
-    const onError = () => {
-      if (image.getAttribute('src') === url) finish(false);
-    };
-    const onAbort = () => finish(false);
-    image.addEventListener('load', onLoad);
-    image.addEventListener('error', onError);
-    signal.addEventListener('abort', onAbort, { once: true });
-  });
   const setupPageImage = (idx, signal, onLowReady) => {
-    if (!pageImage) {
+    let currentImage = document.getElementById('page-image');
+    if (!currentImage) {
       onLowReady?.();
       return;
     }
@@ -1750,10 +1726,11 @@ async function renderViewer(bookId, page) {
     let lowState = 'pending';
     let highState = 'pending';
     let highShown = false;
-    let highSwapInFlight = false;
+    let highSwapping = false;
+    let lowHandled = false;
     let readySignaled = false;
     let loadingActive = true;
-    const active = () => !signal.aborted && pageImage.isConnected;
+    const active = () => !signal.aborted;
     const finishLoading = () => {
       if (!loadingActive) return;
       loadingActive = false;
@@ -1764,105 +1741,122 @@ async function renderViewer(bookId, page) {
       readySignaled = true;
       onLowReady?.();
     };
-    pageImage.dataset.quality = 'low';
-    pageImage.dataset.highSrc = highUrl;
-    pageImage.classList.remove('fade-in');
-    pageImage.removeAttribute('title');
+    currentImage.dataset.quality = 'low';
+    currentImage.dataset.highSrc = highUrl;
+    currentImage.classList.remove('fade-in');
+    currentImage.removeAttribute('title');
     if (pageErrorEl) {
       pageErrorEl.classList.add('hidden');
       pageErrorEl.textContent = 'ページ画像を読み込めませんでした';
     }
     loadingActive = true;
     beginLoading();
-    pageImage.src = lowUrl;
 
     const maybeShowError = () => {
       if (lowState === 'failed' && highState === 'failed') {
-        pageImage.dataset.quality = 'error';
+        if (active()) currentImage.dataset.quality = 'error';
         finishLoading();
         pageErrorEl?.classList.remove('hidden');
       }
     };
 
-    const showHigh = async () => {
-      if (!active() || highShown || highSwapInFlight) return;
-      highSwapInFlight = true;
-      pageImage.dataset.quality = 'high-loading';
-      const loaded = waitForPageImageLoad(pageImage, highUrl, signal);
-      pageImage.src = highUrl;
-      const ok = await loaded;
-      highSwapInFlight = false;
-      if (!active() || highShown) return;
-      if (!ok || pageImage.naturalWidth < 1) {
-        if (lowState === 'loaded') {
-          highState = 'failed';
-          pageImage.dataset.quality = 'low-fallback';
-          pageImage.title = '高画質画像を読み込めませんでした';
-          pageImage.classList.remove('fade-in');
-          pageImage.src = lowUrl;
+    // Show the low-res image in the current <img>. When the high-res element
+    // is ready it replaces this node, so the high-res URL is fetched once.
+    const lowImage = currentImage;
+    const markLow = (ok) => {
+      if (!active() || lowHandled) return;
+      lowHandled = true;
+      if (ok) {
+        lowState = 'loaded';
+        finishLoading();
+        signalReady();
+        if (highShown || highSwapping) return;
+        if (highState === 'failed') {
+          currentImage.dataset.quality = 'low-fallback';
+          currentImage.title = '高画質画像を読み込めませんでした';
         } else {
-          highState = 'failed';
-          maybeShowError();
+          currentImage.dataset.quality = 'low';
         }
         return;
       }
-      try { await pageImage.decode(); } catch { /* load event already confirmed the image */ }
-      if (!active() || pageImage.naturalWidth < 1) return;
-      highShown = true;
-      highState = 'loaded';
-      pageImage.dataset.quality = 'high';
-      pageImage.removeAttribute('title');
-      pageImage.classList.remove('fade-in');
-      void pageImage.offsetWidth;
-      pageImage.classList.add('fade-in');
-    };
-
-    const lowLoader = new Image();
-    lowLoader.decoding = 'async';
-    lowLoader.onload = () => {
-      if (!active()) return;
-      lowState = 'loaded';
-      finishLoading();
-      signalReady();
-      if (highShown || highSwapInFlight) return;
-      if (highState === 'failed') {
-        pageImage.dataset.quality = 'low-fallback';
-        pageImage.title = '高画質画像を読み込めませんでした';
-      } else {
-        pageImage.dataset.quality = 'low';
-      }
-    };
-    lowLoader.onerror = () => {
-      if (!active()) return;
       lowState = 'failed';
       if (highState === 'pending') return;
-      if (highState === 'loaded') return;
+      if (highState === 'loaded' || highShown) return;
       maybeShowError();
     };
-    lowLoader.src = lowUrl;
+    const onLowLoad = () => {
+      if (lowImage.getAttribute('src') === lowUrl) markLow(true);
+    };
+    const onLowError = () => {
+      if (lowImage.getAttribute('src') === lowUrl) markLow(false);
+    };
+    lowImage.addEventListener('load', onLowLoad, { signal });
+    lowImage.addEventListener('error', onLowError, { signal });
+    if (lowImage.getAttribute('src') !== lowUrl) lowImage.src = lowUrl;
+    if (lowImage.complete && lowImage.getAttribute('src') === lowUrl) {
+      if (lowImage.naturalWidth > 0) markLow(true);
+      else markLow(false);
+    }
 
-    const highLoader = new Image();
-    highLoader.decoding = 'async';
-    highLoader.onload = () => {
-      if (!active()) return;
+    const highImage = new Image();
+    highImage.decoding = 'async';
+    highImage.alt = lowImage.alt || `ページ ${idx + 1}`;
+    highImage.setAttribute('decoding', 'async');
+    highImage.setAttribute('fetchpriority', 'high');
+    let highHandled = false;
+    const handleHighFailure = () => {
+      highState = 'failed';
+      if (!active() || highShown || highSwapping) return;
+      if (lowState === 'loaded') {
+        currentImage.dataset.quality = 'low-fallback';
+        currentImage.title = '高画質画像を読み込めませんでした';
+        finishLoading();
+      } else if (lowState === 'failed') {
+        maybeShowError();
+      }
+    };
+    const onHighError = () => {
+      if (!active() || highHandled) return;
+      highHandled = true;
+      handleHighFailure();
+    };
+    const onHighLoad = async () => {
+      if (!active() || highHandled || highShown) return;
+      highHandled = true;
       highState = 'loaded';
       finishLoading();
       signalReady();
-      void showHigh();
-    };
-    highLoader.onerror = () => {
-      if (!active()) return;
-      highState = 'failed';
-      if (highShown || highSwapInFlight) return;
-      if (lowState === 'loaded') {
-        pageImage.dataset.quality = 'low-fallback';
-        pageImage.title = '高画質画像を読み込めませんでした';
-        finishLoading();
+      highSwapping = true;
+      try { await highImage.decode(); } catch { /* load event already confirmed the image */ }
+      highSwapping = false;
+      if (!active() || highShown) return;
+      if (highImage.naturalWidth < 1) {
+        highState = 'pending';
+        highHandled = false;
+        handleHighFailure();
         return;
       }
-      if (lowState === 'failed') maybeShowError();
+      highImage.id = 'page-image';
+      highImage.dataset.quality = 'high';
+      highImage.dataset.highSrc = highUrl;
+      highImage.classList.remove('fade-in');
+      highImage.removeAttribute('title');
+      if (currentImage.isConnected) {
+        currentImage.replaceWith(highImage);
+      } else {
+        const live = document.getElementById('page-image');
+        if (live) live.replaceWith(highImage);
+        else wrap?.prepend(highImage);
+      }
+      currentImage = highImage;
+      highShown = true;
+      void highImage.offsetWidth;
+      highImage.classList.add('fade-in');
     };
-    highLoader.src = highUrl;
+    highImage.addEventListener('load', onHighLoad, { signal });
+    highImage.addEventListener('error', onHighError, { signal });
+    highImage.src = highUrl;
+
     signal.addEventListener('abort', () => {
       if (loadingActive) finishLoading();
     }, { once: true });

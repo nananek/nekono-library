@@ -237,6 +237,9 @@ test.describe('viewer desktop regressions', () => {
     expect(Math.abs(afterHigh.canvas.top - beforeHigh.canvas.top)).toBeLessThanOrEqual(1);
     expect(Math.abs(afterHigh.canvas.width - beforeHigh.canvas.width)).toBeLessThanOrEqual(1);
     expect(Math.abs(afterHigh.canvas.height - beforeHigh.canvas.height)).toBeLessThanOrEqual(1);
+    // Give any delayed duplicate/prefetch request a chance to surface before
+    // checking that each quality was fetched exactly once.
+    await page.waitForTimeout(150);
     expect(counts.low).toBe(1);
     expect(counts.high).toBe(1);
     await page.unroute(imagePattern, holdImage);
