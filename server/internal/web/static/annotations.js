@@ -14,6 +14,8 @@ const ERASER_HIT_PADDING_PT = 5;
 const HISTORY_LIMIT = 200;
 const ANNOT_SETTINGS_KEY = 'nekono-annotation-settings';
 const TEXT_FONT_KEY = 'nekono-default-text-font';
+const STYLUS_PRIORITY_KEY = 'nekono-stylus-priority';
+const STYLUS_DETECTED_KEY = 'nekono-stylus-detected';
 const TEXT_FONT_SANS = '"Noto Sans JP", -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Yu Gothic", sans-serif';
 const TEXT_FONT_SERIF = '"Noto Serif JP", "Hiragino Mincho ProN", "Yu Mincho", serif';
 const MARKER_DEFAULT_COLOR = '#ffff00';
@@ -123,6 +125,18 @@ function loadDefaultTextFont() {
   try { return localStorage.getItem(TEXT_FONT_KEY) === 'serif' ? 'serif' : 'sans'; } catch { return 'sans'; }
 }
 
+function isStylusPriorityEnabled() {
+  try { return localStorage.getItem(STYLUS_PRIORITY_KEY) !== '0'; } catch { return true; }
+}
+
+function wasStylusDetectedInSession() {
+  try { return sessionStorage.getItem(STYLUS_DETECTED_KEY) === '1'; } catch { return false; }
+}
+
+function persistStylusDetected() {
+  try { sessionStorage.setItem(STYLUS_DETECTED_KEY, '1'); } catch { /* storage can be unavailable */ }
+}
+
 export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements, onDataChanged, initialTool, onToolChange, onSwipePage }) {
   const $ = (id) => document.getElementById(id);
   const notifyDataChanged = () => {
@@ -215,6 +229,7 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
     resizeObserver: null,
     lastSize: { w: 0, h: 0 },
     pointer: { clientX: 0, clientY: 0, pointerType: 'mouse', inside: false },
+    stylusDetected: wasStylusDetectedInSession(),
     counter: Date.now() * 1000,
     destroyed: false,
   };
@@ -573,7 +588,19 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
     brushCursor.style.height = `${diameter}px`;
   }
 
+  function detectStylus(ev) {
+    if (ev?.pointerType !== 'pen' || editor.stylusDetected) return;
+    editor.stylusDetected = true;
+    persistStylusDetected();
+    document.documentElement.dataset.stylusDetected = 'true';
+  }
+
+  function suppressTouchDrawing(ev) {
+    return ev?.pointerType === 'touch' && editor.stylusDetected && isStylusPriorityEnabled();
+  }
+
   function trackCursor(ev) {
+    detectStylus(ev);
     editor.pointer.clientX = ev.clientX;
     editor.pointer.clientY = ev.clientY;
     editor.pointer.pointerType = ev.pointerType || 'mouse';
@@ -1664,6 +1691,7 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
 
     const rect = drawingCanvas.getBoundingClientRect();
     const pt = pointFromEvent(ev, rect);
+    const suppressTouch = suppressTouchDrawing(ev);
 
     if (editor.tool === 'hand') {
       ev.preventDefault();
@@ -1718,10 +1746,12 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
         return;
       }
       selectText(null);
+      if (suppressTouch) return;
       openInlineEditor(null, pt);
       return;
     }
 
+    if (suppressTouch) return;
     ev.preventDefault();
     if (isPen) editor.penDown = true;
     try { drawingCanvas.setPointerCapture(ev.pointerId); } catch { /* ignore */ }
@@ -2067,6 +2097,8 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
     finishInlineEditing();
   }, { signal });
 
+  document.addEventListener('pointerdown', detectStylus, { capture: true, passive: true, signal });
+  document.addEventListener('pointermove', detectStylus, { capture: true, passive: true, signal });
   drawingCanvas.addEventListener('pointerdown', onPointerDown, { signal });
   drawingCanvas.addEventListener('pointermove', onPointerMove, { signal });
   drawingCanvas.addEventListener('pointerup', onPointerUp, { signal });
@@ -2145,6 +2177,7 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
     }
   });
 
+  if (editor.stylusDetected) document.documentElement.dataset.stylusDetected = 'true';
   updateUI();
   setStatus('準備完了');
   setupCanvas();

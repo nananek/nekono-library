@@ -496,6 +496,11 @@ async function renderSettings() {
               <option value="sans">Noto Sans</option>
               <option value="serif">Noto Serif</option>
             </select>
+            <label class="checkbox-row" for="settings-stylus-priority">
+              <input id="settings-stylus-priority" type="checkbox" ${loadStylusPriority() ? 'checked' : ''}>
+              <span>ペン使用時は指で描かない（スタイラス優先）</span>
+            </label>
+            <p class="muted settings-hint">Apple Pencil / S Pen は pointerType=pen で区別し、最初のペン入力後に指での描画・消去を止めます。汎用静電容量式ペンは指と区別できません。</p>
           </section>
         </section>
         <section class="settings-panel" id="settings-panel-passkeys" role="tabpanel" aria-labelledby="settings-tab-passkeys" tabindex="0" hidden>
@@ -628,6 +633,10 @@ async function renderSettings() {
   if (defaultFontSelect) {
     defaultFontSelect.value = loadDefaultTextFont();
     defaultFontSelect.addEventListener('change', () => saveDefaultTextFont(defaultFontSelect.value));
+  }
+  const stylusPriorityInput = document.getElementById('settings-stylus-priority');
+  if (stylusPriorityInput) {
+    stylusPriorityInput.addEventListener('change', () => saveStylusPriority(stylusPriorityInput.checked));
   }
   const licensePanel = document.getElementById('settings-panel-license');
   let licenseLoadStarted = false;
@@ -1772,6 +1781,7 @@ function removeOpenBook(id) {
 }
 
 const TEXT_FONT_KEY = 'nekono-default-text-font';
+const STYLUS_PRIORITY_KEY = 'nekono-stylus-priority';
 
 function loadDefaultTextFont() {
   try { return localStorage.getItem(TEXT_FONT_KEY) === 'serif' ? 'serif' : 'sans'; } catch { return 'sans'; }
@@ -1779,6 +1789,14 @@ function loadDefaultTextFont() {
 
 function saveDefaultTextFont(font) {
   try { localStorage.setItem(TEXT_FONT_KEY, font === 'serif' ? 'serif' : 'sans'); } catch { /* storage can be unavailable */ }
+}
+
+function loadStylusPriority() {
+  try { return localStorage.getItem(STYLUS_PRIORITY_KEY) !== '0'; } catch { return true; }
+}
+
+function saveStylusPriority(enabled) {
+  try { localStorage.setItem(STYLUS_PRIORITY_KEY, enabled ? '1' : '0'); } catch { /* storage can be unavailable */ }
 }
 
 Object.assign(ICON, (() => {
