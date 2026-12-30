@@ -222,6 +222,7 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
     active: null,
     erasing: null,
     penDown: false,
+    penPointerId: null,
     lastPenAt: 0,
     textEditing: null,
     raf: 0,
@@ -1644,9 +1645,10 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
 
   function abortActivePointer() {
     const active = editor.active;
+    editor.penDown = false;
+    editor.penPointerId = null;
     if (!active) return;
     editor.active = null;
-    editor.penDown = false;
     if (active.mode === 'erasing') editor.erasing = null;
     if (active.mode === 'text-move' && active.original) {
       editor.elements.set(active.id, clone(active.original));
@@ -1685,7 +1687,7 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
       editor.lastPenAt = performance.now();
     } else if (ev.pointerType === 'touch') {
       if (editor.penDown || editor.active?.pointerType === 'pen') return;
-      if (performance.now() - editor.lastPenAt < 300) return;
+      if (editor.tool !== 'hand' && performance.now() - editor.lastPenAt < 300) return;
     }
     if (editor.active && editor.active.pointerId !== ev.pointerId) return;
 
@@ -1753,7 +1755,10 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
 
     if (suppressTouch) return;
     ev.preventDefault();
-    if (isPen) editor.penDown = true;
+    if (isPen) {
+      editor.penDown = true;
+      editor.penPointerId = ev.pointerId;
+    }
     try { drawingCanvas.setPointerCapture(ev.pointerId); } catch { /* ignore */ }
 
     if (editor.tool === 'eraser') {
@@ -1916,6 +1921,9 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
 
   function setTool(tool) {
     if (!TOOL_NAMES.includes(tool)) return;
+    abortActivePointer();
+    editor.penDown = false;
+    editor.penPointerId = null;
     if (tool !== 'text') {
       if (editor.textEditing) finishInlineEditing();
       editor.selectedTextId = null;
@@ -2099,13 +2107,31 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
 
   document.addEventListener('pointerdown', detectStylus, { capture: true, passive: true, signal });
   document.addEventListener('pointermove', detectStylus, { capture: true, passive: true, signal });
+  const onWindowPointerEnd = (ev) => {
+    if (editor.active && editor.active.pointerId === ev.pointerId) {
+      abortActivePointer();
+      return;
+    }
+    if (editor.penPointerId === ev.pointerId || (editor.penDown && ev.pointerType === 'pen')) {
+      editor.penDown = false;
+      editor.penPointerId = null;
+    }
+  };
   drawingCanvas.addEventListener('pointerdown', onPointerDown, { signal });
   drawingCanvas.addEventListener('pointermove', onPointerMove, { signal });
   drawingCanvas.addEventListener('pointerup', onPointerUp, { signal });
   drawingCanvas.addEventListener('pointercancel', onPointerCancel, { signal });
   drawingCanvas.addEventListener('lostpointercapture', (ev) => {
     if (editor.active?.pointerId === ev.pointerId) abortActivePointer();
+    else if (editor.penPointerId === ev.pointerId) {
+      editor.penDown = false;
+      editor.penPointerId = null;
+    }
   }, { signal });
+  window.addEventListener('pointerup', onWindowPointerEnd, { signal });
+  window.addEventListener('pointercancel', onWindowPointerEnd, { signal });
+  window.addEventListener('lostpointercapture', onWindowPointerEnd, { capture: true, signal });
+  window.addEventListener('blur', () => { abortActivePointer(); }, { signal });
   drawingCanvas.addEventListener('contextmenu', (ev) => ev.preventDefault(), { signal });
   drawingCanvas.addEventListener('pointerleave', () => {
     editor.pointer.inside = false;
@@ -2121,6 +2147,7 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
   window.addEventListener('online', () => { syncNow(); }, { signal });
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') syncNow();
+    else abortActivePointer();
   }, { signal });
   window.addEventListener('keydown', (ev) => {
     if (ev.key === 'Escape' && editor.textEditing) {

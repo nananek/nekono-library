@@ -413,7 +413,8 @@ test.describe('M1 browser E2E', () => {
     const layoutBeforeHigh = await fitMetrics(page);
     releaseHighImage();
     await expect(pageImage).toHaveAttribute('data-quality', 'high', { timeout: 15_000 });
-    await expect(pageImage).toHaveAttribute('src', /\/pages\/0\/image\?w=1600$/);
+    await expect(pageImage).toHaveAttribute('data-high-src', /\/pages\/0\/image\?w=1600$/);
+    await expect(pageImage).toHaveAttribute('src', /^blob:/);
     await expect.poll(async () => pageImage.evaluate((el: HTMLImageElement) => el.naturalWidth)).toBeGreaterThanOrEqual(1590);
     const highNaturalWidth = await pageImage.evaluate((el: HTMLImageElement) => el.naturalWidth);
     expect(highNaturalWidth).toBeLessThanOrEqual(1610);
@@ -1049,11 +1050,13 @@ test.describe('M1 browser E2E', () => {
     await waitForPageImage(page, 2);
     await expect.poll(() => slowLowRequests).toBeGreaterThan(0);
     await expect(page.locator('#page-image')).toHaveAttribute('data-quality', 'high');
-    await expect(page.locator('#page-image')).toHaveAttribute('src', /\/pages\/1\/image\?w=1600$/);
+    await expect(page.locator('#page-image')).toHaveAttribute('data-high-src', /\/pages\/1\/image\?w=1600$/);
+    await expect(page.locator('#page-image')).toHaveAttribute('src', /^blob:/);
     releaseSlowLow();
     await page.waitForTimeout(350);
     await expect(page.locator('#page-image')).toHaveAttribute('data-quality', 'high');
-    await expect(page.locator('#page-image')).toHaveAttribute('src', /\/pages\/1\/image\?w=1600$/);
+    await expect(page.locator('#page-image')).toHaveAttribute('data-high-src', /\/pages\/1\/image\?w=1600$/);
+    await expect(page.locator('#page-image')).toHaveAttribute('src', /^blob:/);
     await page.unroute(slowLowPattern, holdSlowLow);
     await page.click('#open-books-btn');
     await expect(page.locator('#open-books-menu')).toBeVisible();

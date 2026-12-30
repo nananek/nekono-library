@@ -558,7 +558,7 @@ async function renderSettings() {
           </section>
           <section class="settings-section" aria-labelledby="benchmark-heading">
             <h3 id="benchmark-heading">サーバーとの疎通速度</h3>
-            <p class="muted">API の応答時間とページ画像の取得速度を計測します。</p>
+            <p class="muted">API の応答時間と 1MiB の連続転送を計測します。ページ画像の取得は参考値です。</p>
             <button id="benchmark-run" type="button" class="primary">計測する</button>
             <div class="muted" id="benchmark-status" role="status"></div>
             <div class="error" id="benchmark-error" role="alert"></div>
@@ -574,7 +574,24 @@ async function renderSettings() {
                 </dl>
               </div>
               <div class="benchmark-card">
-                <h4>ページ画像（w=400）</h4>
+                <h4>1MiB ペイロード（3回取得・初回ウォームアップ除外）</h4>
+                <dl class="info-list">
+                  <div><dt>状態</dt><dd id="bench-payload-status">—</dd></div>
+                  <div><dt>TTFB 中央値</dt><dd id="bench-payload-ttfb-median">—</dd></div>
+                  <div><dt>TTFB 最小</dt><dd id="bench-payload-ttfb-min">—</dd></div>
+                  <div><dt>TTFB 最大</dt><dd id="bench-payload-ttfb-max">—</dd></div>
+                  <div><dt>本文転送 中央値</dt><dd id="bench-payload-transfer-median">—</dd></div>
+                  <div><dt>本文転送 最小</dt><dd id="bench-payload-transfer-min">—</dd></div>
+                  <div><dt>本文転送 最大</dt><dd id="bench-payload-transfer-max">—</dd></div>
+                  <div><dt>合計 中央値</dt><dd id="bench-payload-total-median">—</dd></div>
+                  <div><dt>合計 最小</dt><dd id="bench-payload-total-min">—</dd></div>
+                  <div><dt>合計 最大</dt><dd id="bench-payload-total-max">—</dd></div>
+                  <div><dt>転送速度（本文転送の中央値）</dt><dd id="bench-payload-speed">—</dd></div>
+                </dl>
+              </div>
+              <div class="benchmark-card">
+                <h4>参考: ページ画像（レンダー込み）</h4>
+                <p class="muted">サーバーで画像を縮小・エンコードする時間を含むため、回線速度の目安には使えません。</p>
                 <dl class="info-list">
                   <div><dt>状態</dt><dd id="bench-image-status">—</dd></div>
                   <div><dt>初回応答 (TTFB)</dt><dd id="bench-image-ttfb">—</dd></div>
@@ -661,6 +678,38 @@ async function renderSettings() {
   const benchmarkStatus = document.getElementById('benchmark-status');
   const benchmarkError = document.getElementById('benchmark-error');
   const benchmarkResults = document.getElementById('benchmark-results');
+  const summarizeDurations = (values) => {
+    const sorted = [...values].sort((a, b) => a - b);
+    const min = sorted[0];
+    const max = sorted[sorted.length - 1];
+    const avg = sorted.reduce((sum, value) => sum + value, 0) / sorted.length;
+    const median = sorted.length % 2
+      ? sorted[(sorted.length - 1) / 2]
+      : (sorted[sorted.length / 2 - 1] + sorted[sorted.length / 2]) / 2;
+    return { min, median, max, avg };
+  };
+  const measurePayload = async (url, expectedBytes) => {
+    const start = performance.now();
+    const res = await fetch(url, { credentials: 'same-origin', cache: 'no-store' });
+    observeVersionResponse(res);
+    const ttfb = Math.max(0.1, performance.now() - start);
+    if (!res.ok) throw new Error(`ペイロード取得 HTTP ${res.status}`);
+    let size = 0;
+    if (res.body?.getReader) {
+      const reader = res.body.getReader();
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value?.byteLength) size += value.byteLength;
+      }
+    } else {
+      const buffer = await res.arrayBuffer();
+      size = buffer.byteLength;
+    }
+    const total = Math.max(0.1, performance.now() - start);
+    if (size !== expectedBytes) throw new Error(`ペイロードサイズが不一致です: ${size} / ${expectedBytes}`);
+    return { ttfb, transfer: Math.max(0.1, total - ttfb), total };
+  };
   const runBenchmark = async () => {
     if (!benchmarkBtn) return;
     benchmarkBtn.disabled = true;
@@ -678,22 +727,39 @@ async function renderSettings() {
         if (!res.ok) throw new Error(`API RTT HTTP ${res.status}`);
         apiTimes.push(performance.now() - start);
       }
-      const sorted = [...apiTimes].sort((a, b) => a - b);
-      const min = sorted[0];
-      const max = sorted[sorted.length - 1];
-      const avg = sorted.reduce((sum, value) => sum + value, 0) / sorted.length;
-      const median = sorted.length % 2
-        ? sorted[(sorted.length - 1) / 2]
-        : (sorted[sorted.length / 2 - 1] + sorted[sorted.length / 2]) / 2;
+      const api = summarizeDurations(apiTimes);
       const setText = (id, text) => {
         const el = document.getElementById(id);
         if (el) el.textContent = text;
       };
-      setText('bench-api-min', `${min.toFixed(1)} ms`);
-      setText('bench-api-median', `${median.toFixed(1)} ms`);
-      setText('bench-api-avg', `${avg.toFixed(1)} ms`);
-      setText('bench-api-max', `${max.toFixed(1)} ms`);
-      setText('bench-api-jitter', `${(max - min).toFixed(1)} ms`);
+      setText('bench-api-min', `${api.min.toFixed(1)} ms`);
+      setText('bench-api-median', `${api.median.toFixed(1)} ms`);
+      setText('bench-api-avg', `${api.avg.toFixed(1)} ms`);
+      setText('bench-api-max', `${api.max.toFixed(1)} ms`);
+      setText('bench-api-jitter', `${(api.max - api.min).toFixed(1)} ms`);
+
+      const payloadBytes = 1048576;
+      const payloadSamples = [];
+      for (let i = 0; i < 3; i++) {
+        const url = `/api/v1/bench/payload?bytes=${payloadBytes}&_=${Date.now()}-${i}-${Math.random().toString(36).slice(2)}`;
+        const sample = await measurePayload(url, payloadBytes);
+        if (i > 0) payloadSamples.push(sample);
+      }
+      const ttfb = summarizeDurations(payloadSamples.map((sample) => sample.ttfb));
+      const transfer = summarizeDurations(payloadSamples.map((sample) => sample.transfer));
+      const total = summarizeDurations(payloadSamples.map((sample) => sample.total));
+      const payloadSpeedKb = (payloadBytes / 1024) / (transfer.median / 1000);
+      setText('bench-payload-status', '取得成功（3回中2回を集計）');
+      setText('bench-payload-ttfb-median', `${ttfb.median.toFixed(1)} ms`);
+      setText('bench-payload-ttfb-min', `${ttfb.min.toFixed(1)} ms`);
+      setText('bench-payload-ttfb-max', `${ttfb.max.toFixed(1)} ms`);
+      setText('bench-payload-transfer-median', `${transfer.median.toFixed(1)} ms`);
+      setText('bench-payload-transfer-min', `${transfer.min.toFixed(1)} ms`);
+      setText('bench-payload-transfer-max', `${transfer.max.toFixed(1)} ms`);
+      setText('bench-payload-total-median', `${total.median.toFixed(1)} ms`);
+      setText('bench-payload-total-min', `${total.min.toFixed(1)} ms`);
+      setText('bench-payload-total-max', `${total.max.toFixed(1)} ms`);
+      setText('bench-payload-speed', `${payloadSpeedKb.toFixed(1)} KB/s`);
 
       let books = state.books || [];
       if (!books.length) {
@@ -709,14 +775,14 @@ async function renderSettings() {
         const res = await fetch(imageUrl, { credentials: 'same-origin', cache: 'no-store' });
         observeVersionResponse(res);
         if (!res.ok) throw new Error(`画像取得 HTTP ${res.status}`);
-        const ttfb = performance.now() - start;
+        const imageTtfb = Math.max(0.1, performance.now() - start);
         const blob = await res.blob();
         const elapsed = Math.max(0.1, performance.now() - start);
-        const transfer = Math.max(0.1, elapsed - ttfb);
+        const transfer = Math.max(0.1, elapsed - imageTtfb);
         const sizeKb = blob.size / 1024;
         const speedKb = sizeKb / (transfer / 1000);
         setText('bench-image-status', '取得成功');
-        setText('bench-image-ttfb', `${ttfb.toFixed(1)} ms`);
+        setText('bench-image-ttfb', `${imageTtfb.toFixed(1)} ms`);
         setText('bench-image-transfer', `${transfer.toFixed(1)} ms`);
         setText('bench-image-time', `${elapsed.toFixed(1)} ms`);
         setText('bench-image-size', `${sizeKb.toFixed(1)} KB`);
@@ -3006,8 +3072,20 @@ function ensureBookLowResCached(bookId, title = '', totalPages = 0) {
   return ensureBookPageCache(bookId, title, totalPages, 'low');
 }
 
-function startHighResPreload(bookId, page, signal) {
+const HIGH_RES_PRELOAD_DELAY_MS = 180;
+let highResPreloadSeq = 0;
+
+function cancelReader(reader) {
+  if (!reader) return;
+  try {
+    const pending = reader.cancel();
+    if (pending && typeof pending.catch === 'function') pending.catch(() => {});
+  } catch { /* ignore */ }
+}
+
+function startHighResPreload(bookId, page, signal, { delayMs = HIGH_RES_PRELOAD_DELAY_MS } = {}) {
   const highUrl = `/api/v1/books/${encodeURIComponent(bookId)}/pages/${page}/image?w=1600`;
+  const seq = ++highResPreloadSeq;
   const img = new Image();
   img.decoding = 'async';
   img.alt = `ページ ${page + 1}`;
@@ -3015,43 +3093,156 @@ function startHighResPreload(bookId, page, signal) {
   img.setAttribute('fetchpriority', 'high');
   let state = 'pending';
   let objectUrl = null;
+  let timer = 0;
+  let fetchController = null;
+  let reader = null;
   let resolveReady;
+  let onAbort = null;
   const ready = new Promise((resolve) => { resolveReady = resolve; });
+  const isStale = () => seq !== highResPreloadSeq || !!signal?.aborted;
+  const cancelInFlight = () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = 0;
+    }
+    if (fetchController) {
+      fetchController.abort();
+      fetchController = null;
+    }
+    if (reader) {
+      cancelReader(reader);
+      reader = null;
+    }
+  };
   const settle = (next) => {
     if (state !== 'pending') return;
     state = next;
+    if (timer) {
+      clearTimeout(timer);
+      timer = 0;
+    }
+    if (signal && onAbort) signal.removeEventListener('abort', onAbort);
     resolveReady(next);
   };
-  img.addEventListener('load', () => settle('loaded'), { once: true });
-  img.addEventListener('error', () => settle('failed'), { once: true });
-  signal?.addEventListener('abort', () => settle('aborted'), { once: true });
-  void (async () => {
+  onAbort = () => {
+    cancelInFlight();
+    if (state === 'pending') {
+      if (objectUrl) {
+        releaseLowResObjectUrl(objectUrl);
+        objectUrl = null;
+      }
+      settle('aborted');
+    }
+  };
+  img.addEventListener('load', () => {
+    if (isStale()) {
+      if (state === 'pending') {
+        if (objectUrl) {
+          releaseLowResObjectUrl(objectUrl);
+          objectUrl = null;
+        }
+        settle('aborted');
+      }
+      return;
+    }
+    settle('loaded');
+  }, { once: true });
+  img.addEventListener('error', () => {
+    if (state === 'pending' && objectUrl) {
+      releaseLowResObjectUrl(objectUrl);
+      objectUrl = null;
+    }
+    settle(isStale() ? 'aborted' : 'failed');
+  }, { once: true });
+  const run = async () => {
+    timer = 0;
+    if (isStale()) {
+      settle('aborted');
+      return;
+    }
     let blob = null;
     try { blob = await readLowResBlobFromCache(bookId, 'high', page); } catch { blob = null; }
-    if (signal?.aborted) {
+    if (isStale()) {
       settle('aborted');
       return;
     }
     if (blob) {
       await recordCacheUsage(bookId, '', 0, 'high');
-      objectUrl = createLowResObjectUrl(blob);
-      if (signal?.aborted) {
-        releaseLowResObjectUrl(objectUrl);
-        objectUrl = null;
+      if (isStale()) {
         settle('aborted');
         return;
       }
-      img.src = objectUrl;
+      objectUrl = createLowResObjectUrl(blob);
     } else {
-      img.src = highUrl;
+      fetchController = new AbortController();
+      try {
+        const res = await fetch(highUrl, {
+          credentials: 'same-origin',
+          signal: fetchController.signal,
+          priority: 'high',
+        });
+        observeVersionResponse(res);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const chunks = [];
+        let total = 0;
+        if (res.body?.getReader) {
+          reader = res.body.getReader();
+          while (true) {
+            if (isStale()) throw new DOMException('Aborted', 'AbortError');
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value?.byteLength) {
+              chunks.push(value);
+              total += value.byteLength;
+            }
+          }
+          reader = null;
+        } else {
+          const buffer = await res.arrayBuffer();
+          if (isStale()) throw new DOMException('Aborted', 'AbortError');
+          chunks.push(new Uint8Array(buffer));
+          total = buffer.byteLength;
+        }
+        if (isStale()) throw new DOMException('Aborted', 'AbortError');
+        if (!total) throw new Error('empty page image');
+        const contentType = res.headers.get('content-type') || 'image/jpeg';
+        blob = new Blob(chunks, { type: contentType });
+        objectUrl = createLowResObjectUrl(blob);
+      } catch (e) {
+        if (reader) {
+          cancelReader(reader);
+          reader = null;
+        }
+        fetchController = null;
+        if (objectUrl) {
+          releaseLowResObjectUrl(objectUrl);
+          objectUrl = null;
+        }
+        if (e?.name === 'AbortError' || isStale()) {
+          settle('aborted');
+          return;
+        }
+        settle('failed');
+        return;
+      }
     }
-  })();
-  return {
+    if (isStale()) {
+      if (objectUrl) {
+        releaseLowResObjectUrl(objectUrl);
+        objectUrl = null;
+      }
+      settle('aborted');
+      return;
+    }
+    img.src = objectUrl;
+  };
+  const handle = {
     img,
     ready,
     state: () => state,
     url: highUrl,
     getObjectUrl: () => objectUrl,
+    abort: () => onAbort(),
     releaseObjectUrl: () => {
       if (objectUrl) {
         releaseLowResObjectUrl(objectUrl);
@@ -3059,6 +3250,14 @@ function startHighResPreload(bookId, page, signal) {
       }
     },
   };
+  if (isStale()) {
+    settle('aborted');
+    return handle;
+  }
+  signal?.addEventListener('abort', onAbort, { once: true });
+  if (delayMs > 0) timer = window.setTimeout(() => { void run(); }, delayMs);
+  else void run();
+  return handle;
 }
 
 function waitForFirstPageImage(lowPromise, highPreload, signal) {
@@ -3076,7 +3275,7 @@ function waitForFirstPageImage(lowPromise, highPreload, signal) {
       if (settled) return;
       if (highState === 'loaded') { finish({ kind: 'high' }); return; }
       if (lowResource) { finish({ kind: 'low', resource: lowResource }); return; }
-      if (lowFailed && highState === 'failed') finish({ kind: 'error' });
+      if (lowFailed && (highState === 'failed' || highState === 'aborted')) finish({ kind: 'error' });
     };
     highPreload.ready.then((state) => { highState = state; check(); });
     lowPromise.then((resource) => {
@@ -3157,6 +3356,14 @@ function prefetchPageData(bookId, page, total) {
   }).catch(() => { /* prefetch failures are harmless */ });
 }
 
+function canPrefetchHighRes() {
+  const connection = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+  if (!connection || connection.saveData) return false;
+  if (connection.effectiveType !== '4g') return false;
+  const downlink = Number(connection.downlink);
+  return Number.isFinite(downlink) && downlink >= 5;
+}
+
 function prefetchImage(url, meta) {
   const existing = pagePrefetchCache.get(url);
   if (existing) return existing;
@@ -3182,11 +3389,9 @@ function prefetchAdjacentPages(bookId, page, total, direction, signal, bookTitle
   const nearDirs = [page + dir, page - dir].filter((idx, i, arr) => idx >= 0 && idx < total && arr.indexOf(idx) === i);
   const farDirs = [page + 2 * dir, page - 2 * dir].filter((idx, i, arr) => idx >= 0 && idx < total && arr.indexOf(idx) === i && !nearDirs.includes(idx));
   const lowOrder = [...nearDirs, ...farDirs];
-  const highOrder = nearDirs;
+  const highOrder = canPrefetchHighRes() ? nearDirs : [];
   const base = `/api/v1/books/${encodeURIComponent(bookId)}/pages`;
   if (signal?.aborted) return;
-  // Issue low-res cache fills in priority order without waiting for earlier
-  // fetches; page data and high-res preloads run concurrently too.
   for (const idx of lowOrder) {
     if (signal?.aborted) return;
     void ensureLowResPageCached(bookId, idx, { title: bookTitle, totalPages: total, signal }).catch(() => {});

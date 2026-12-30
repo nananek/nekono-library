@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"image"
 	"image/jpeg"
@@ -11,9 +12,12 @@ import (
 	xdraw "golang.org/x/image/draw"
 )
 
-func renderImageJPEG(data []byte, width int) ([]byte, error) {
+func renderImageJPEG(ctx context.Context, data []byte, width int) ([]byte, error) {
 	if width <= 0 {
 		width = 1200
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	src, _, err := image.Decode(bytes.NewReader(data))
 	if err != nil {
@@ -28,8 +32,14 @@ func renderImageJPEG(data []byte, width int) ([]byte, error) {
 	if th < 1 {
 		th = 1
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	dst := image.NewRGBA(image.Rect(0, 0, width, th))
 	xdraw.CatmullRom.Scale(dst, dst.Bounds(), src, b, xdraw.Over, nil)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var buf bytes.Buffer
 	if err := jpeg.Encode(&buf, dst, &jpeg.Options{Quality: 85}); err != nil {
 		return nil, err

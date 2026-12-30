@@ -271,7 +271,8 @@ test.describe('viewer desktop regressions', () => {
 
     releaseHigh();
     await expect(image).toHaveAttribute('data-quality', 'high', { timeout: 15_000 });
-    await expect(image).toHaveAttribute('src', /\/pages\/0\/image\?w=1600$/);
+    await expect(image).toHaveAttribute('data-high-src', /\/pages\/0\/image\?w=1600$/);
+    await expect(image).toHaveAttribute('src', /^blob:/);
     await expect.poll(() => image.evaluate((el: HTMLImageElement) => el.naturalWidth)).toBeGreaterThanOrEqual(1590);
     const highNaturalWidth = await image.evaluate((el: HTMLImageElement) => el.naturalWidth);
     expect(highNaturalWidth).toBeLessThanOrEqual(1610);
