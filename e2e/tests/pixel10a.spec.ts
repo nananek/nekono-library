@@ -78,6 +78,24 @@ async function assertViewerFits(page: Page, label: string) {
   expect(wrap.bottom).toBeLessThanOrEqual(stage.bottom + 1);
 }
 
+async function waitSettingsTabSettled(page: Page, tabName: string) {
+  await page.waitForFunction((name) => new Promise<boolean>((resolve) => {
+    const sample = () => {
+      const list = document.querySelector('.settings-tabs') as HTMLElement | null;
+      const tab = document.getElementById(`settings-tab-${name}`);
+      if (!list || !tab) return { ok: false, scrollLeft: -1 };
+      const lr = list.getBoundingClientRect();
+      const tr = tab.getBoundingClientRect();
+      return { ok: tr.left >= lr.left + 4 && tr.right <= lr.right - 4 && tr.right <= window.innerWidth && tr.left >= 0, scrollLeft: list.scrollLeft };
+    };
+    const first = sample();
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      const second = sample();
+      resolve(first.ok && second.ok && first.scrollLeft === second.scrollLeft);
+    }));
+  }), tabName, { timeout: 5_000 });
+}
+
 async function touchSwipe(context: BrowserContext, page: Page, dx: number) {
   const box = (await page.locator('#annot-drawing').boundingBox())!;
   const cx = box.x + box.width / 2;
@@ -162,13 +180,14 @@ test('Pixel 10a portrait: viewer, touch gestures, settings tabs, notifications, 
     await page.locator(`#settings-tab-${tab}`).tap();
     await expect(page.locator(`#settings-panel-${tab}`)).toBeVisible();
     if (tab === 'license') await expect(page.locator('#license-agpl')).toContainText('GNU AFFERO GENERAL PUBLIC LICENSE', { timeout: 15_000 });
+    await waitSettingsTabSettled(page, tab);
     await assertNoHorizontalOverflow(page, `settings/${tab}`);
     const tabVisible = await page.evaluate((name) => {
       const list = document.querySelector('.settings-tabs') as HTMLElement;
       const tab = document.getElementById(`settings-tab-${name}`)!;
       const lr = list.getBoundingClientRect();
       const tr = tab.getBoundingClientRect();
-      return tr.left >= lr.left - 1 && tr.right <= lr.right + 1;
+      return tr.left >= lr.left + 4 && tr.right <= lr.right - 4;
     }, tab);
     expect(tabVisible, `selected settings tab ${tab}`).toBe(true);
   }

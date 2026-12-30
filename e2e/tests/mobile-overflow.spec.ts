@@ -82,6 +82,27 @@ async function expectRectsInsideViewport(page: Page, selectors: string[], label:
   expect(bad, `${label}: controls outside viewport`).toEqual([]);
 }
 
+
+async function waitSettingsTabSettled(page: Page, tabName: string) {
+  await page.waitForFunction((name) => new Promise<boolean>((resolve) => {
+    const sample = () => {
+      const list = document.querySelector('.settings-tabs') as HTMLElement | null;
+      const tab = document.getElementById(`settings-tab-${name}`);
+      if (!list || !tab) return { ok: false, scrollLeft: -1 };
+      const lr = list.getBoundingClientRect();
+      const tr = tab.getBoundingClientRect();
+      const margin = 4;
+      const ok = tr.left >= lr.left + margin && tr.right <= lr.right - margin && tr.right <= window.innerWidth && tr.left >= 0;
+      return { ok, scrollLeft: list.scrollLeft };
+    };
+    const first = sample();
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      const second = sample();
+      resolve(first.ok && second.ok && first.scrollLeft === second.scrollLeft);
+    }));
+  }), tabName, { timeout: 5_000 });
+}
+
 test('library, settings tabs, modals, viewer, and notifications fit at 320/360/390px', async ({ page }) => {
   test.setTimeout(180_000);
   await login(page);
@@ -121,6 +142,7 @@ test('library, settings tabs, modals, viewer, and notifications fit at 320/360/3
       await page.click(`#settings-tab-${tab}`);
       await expect(page.locator(`#settings-panel-${tab}`)).toBeVisible();
       if (tab === 'license') await expect(page.locator('#license-agpl')).toContainText('GNU AFFERO GENERAL PUBLIC LICENSE', { timeout: 15_000 });
+      await waitSettingsTabSettled(page, tab);
       await checkNoHorizontalOverflow(page, `settings/${tab} ${tag}`);
       const tabVisible = await page.evaluate((name) => {
         const list = document.querySelector('.settings-tabs') as HTMLElement;
@@ -129,8 +151,8 @@ test('library, settings tabs, modals, viewer, and notifications fit at 320/360/3
         const tr = tab.getBoundingClientRect();
         return { left: tr.left, right: tr.right, listLeft: lr.left, listRight: lr.right };
       }, tab);
-      expect(tabVisible.left).toBeGreaterThanOrEqual(tabVisible.listLeft - 1);
-      expect(tabVisible.right).toBeLessThanOrEqual(tabVisible.listRight + 1);
+      expect(tabVisible.left).toBeGreaterThanOrEqual(tabVisible.listLeft + 4);
+      expect(tabVisible.right).toBeLessThanOrEqual(tabVisible.listRight - 4);
       const selectors: Record<string, string[]> = {
         general: ['#settings-back', '#settings-default-text-font', '#settings-tab-general'],
         passkeys: ['#passkey-label', '#register-passkey'],

@@ -911,6 +911,32 @@ async function renderSettings() {
   window.addEventListener('nekono-lowres-cache-changed', onLowResCacheChanged);
 
   const settingsTabs = Array.from(document.querySelectorAll('[role="tab"][data-settings-tab]'));
+  const scrollSettingsTabIntoView = (tab) => {
+    const list = tab.closest('.settings-tabs');
+    if (!list) return;
+    const listRect = list.getBoundingClientRect();
+    const tabRect = tab.getBoundingClientRect();
+    const scrollLeft = list.scrollLeft;
+    const contentLeft = tabRect.left - listRect.left + scrollLeft;
+    const contentRight = tabRect.right - listRect.left + scrollLeft;
+    const viewWidth = list.clientWidth;
+    const margin = 6;
+    const tabWidth = contentRight - contentLeft;
+    let next = scrollLeft;
+    if (tabWidth >= viewWidth - margin * 2) {
+      next = contentLeft - margin;
+    } else if (contentLeft < scrollLeft + margin) {
+      next = contentLeft - margin;
+    } else if (contentRight > scrollLeft + viewWidth - margin) {
+      next = contentRight - viewWidth + margin;
+    }
+    const maxScroll = Math.max(0, list.scrollWidth - viewWidth);
+    next = Math.max(0, Math.min(maxScroll, Math.round(next)));
+    const previousBehavior = list.style.scrollBehavior;
+    list.style.scrollBehavior = 'auto';
+    list.scrollLeft = next;
+    list.style.scrollBehavior = previousBehavior;
+  };
   const selectSettingsTab = (name, { focus = false } = {}) => {
     const selectedTab = settingsTabs.find((tab) => tab.dataset.settingsTab === name) || settingsTabs[0];
     if (!selectedTab) return;
@@ -921,8 +947,8 @@ async function renderSettings() {
       const panel = document.getElementById(tab.getAttribute('aria-controls') || '');
       if (panel) panel.hidden = !selected;
     }
-    if (focus) selectedTab.focus();
-    selectedTab.scrollIntoView?.({ block: 'nearest', inline: 'nearest', container: 'nearest' });
+    if (focus) selectedTab.focus({ preventScroll: true });
+    scrollSettingsTabIntoView(selectedTab);
     if (selectedTab.dataset.settingsTab === 'license' && !licenseLoaded) void loadLicenseTexts();
     if (selectedTab.dataset.settingsTab === 'cache') {
       refreshCachePanel();
