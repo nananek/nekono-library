@@ -868,6 +868,9 @@ func parseGNNotes(data []byte, pageIdx int, resolveAttachment func(string) (stri
 				blob = bf.Bytes
 			}
 			gnPts, penWidth := parseBV41(blob)
+			if len(gnPts) < 2 {
+				continue
+			}
 			pts := make([][]float64, 0, len(gnPts))
 			for _, pt := range gnPts {
 				pts = append(pts, []float64{pt[0] * gnCoordScale, pt[1] * gnCoordScale, 1.0})
@@ -1040,154 +1043,145 @@ func parseGNFrame(sub []pbField) ([]float64, bool) {
 	return []float64{x * gnCoordScale, y * gnCoordScale, w * gnCoordScale, h * gnCoordScale}, true
 }
 
-// parseBV41 decodes GoodNotes bv41 stroke blobs. Raw float32 runs are recovered
-// exactly; packed strokes fall back to a straight line between start and end.
+const (
+	bv41MaxStep   = 50.0
+	bv41MarkerWin = 80
+)
+
+// parseBV41 decodes GoodNotes bv41 stroke blobs. It follows the reference
+// decoder: raw strokes are one continuous float32 (x,y) segment after vA(f),
+// tightly synchronized by coordinate range and neighbor distance; packed
+// strokes use only their readable endpoints; blobs without two points return
+// no points so the caller skips them.
 func parseBV41(blob []byte) ([][2]float64, float64) {
-	if len(blob) == 0 {
+	if len(blob) == 0 || !bytes.HasPrefix(blob, []byte("bv41")) {
+		return nil, 0
+	}
+	va := bytes.Index(blob, []byte("vA(f)"))
+	if va < 0 {
 		return nil, 0
 	}
 	var penWidth float64
-	dataStart := 0
-	if idx := bytes.Index(blob, []byte("vA(f)")); idx >= 0 {
-		pos := idx + len("vA(f)")
-		if pos+3 <= len(blob) && blob[pos] == 0 && blob[pos+1] == 2 && blob[pos+2] == 0 {
-			pos += 3
-		}
-		if pos+4 <= len(blob) {
-			penWidth = float64(math.Float32frombits(binary.LittleEndian.Uint32(blob[pos : pos+4])))
-			if math.IsNaN(penWidth) || math.IsInf(penWidth, 0) || penWidth < 0 || penWidth > 10000 {
-				penWidth = 0
-			}
-			dataStart = pos + 4
+	if va+12 <= len(blob) && blob[va+5] == 0 && blob[va+6] == 2 && blob[va+7] == 0 {
+		penWidth = float64(math.Float32frombits(binary.LittleEndian.Uint32(blob[va+8 : va+12])))
+		if math.IsNaN(penWidth) || math.IsInf(penWidth, 0) || penWidth < 0 || penWidth > 10000 {
+			penWidth = 0
 		}
 	}
-	body := blob[dataStart:]
-	runs := coordRuns(body)
-	best := longestCoordRunFromRuns(runs)
-	marker := bytes.Contains(body, []byte{0x08, 0x00, 0x31})
-	var pts [][2]float64
-	if !marker || len(best) >= 8 {
-		if len(best) >= 4 {
-			for i := 0; i+1 < len(best); i += 2 {
-				pts = append(pts, [2]float64{best[i], best[i+1]})
+	if segs := extractBV41Segments(blob, 2); len(segs) > 0 {
+		var pts [][2]float64
+		for _, seg := range segs {
+			pts = append(pts, seg...)
+		}
+		return pts, penWidth
+	}
+	if a, ok := firstBV41CoordPair(blob, va+5, 160); ok {
+		if b, ok := firstBV41CoordPair(blob, len(blob)-18, 30); ok {
+			if a == b {
+				return [][2]float64{a}, penWidth
 			}
-		} else if len(best) >= 2 {
-			pts = append(pts, [2]float64{best[0], best[1]})
+			return [][2]float64{a, b}, penWidth
 		}
 	}
-	if len(pts) < 2 && marker {
-		// Packed stroke: start and end float32 values are readable around the
-		// marker; approximate the intermediate points by a straight line.
-		sort.SliceStable(runs, func(i, j int) bool { return runs[i].start < runs[j].start })
-		var singles [][2]float64
-		addPoint := func(x, y float64) {
-			if math.Abs(x) < 0.001 && math.Abs(y) < 0.001 {
-				return
-			}
-			pt := [2]float64{x, y}
-			if len(singles) == 0 || singles[len(singles)-1] != pt {
-				singles = append(singles, pt)
-			}
-		}
-		for _, r := range runs {
-			vals := r.vals
-			for i := 0; i+1 < len(vals); i++ {
-				if math.Abs(vals[i]) >= 0.001 && math.Abs(vals[i+1]) >= 0.001 {
-					addPoint(vals[i], vals[i+1])
-				}
-			}
-			if len(vals) >= 2 {
-				addPoint(vals[len(vals)-2], vals[len(vals)-1])
-			}
-		}
-		if len(singles) >= 2 {
-			pts = [][2]float64{singles[0], singles[len(singles)-1]}
-		}
-	}
-	return pts, penWidth
+	return nil, penWidth
 }
 
-func validCoordFloat(f float32) bool {
+func bv41IsCoord(f float32) bool {
 	v := float64(f)
-	if math.IsNaN(v) || math.IsInf(v, 0) {
-		return false
-	}
-	a := math.Abs(v)
-	if a > 100000 {
-		return false
-	}
-	if a != 0 && a < 1e-4 {
-		return false
-	}
-	return true
+	return v >= 10.0 && v <= 1300.0
 }
 
-type coordRun struct {
-	start int
-	vals  []float64
+func bv41FloatAt(blob []byte, off int) float32 {
+	return math.Float32frombits(binary.LittleEndian.Uint32(blob[off : off+4]))
 }
 
-func coordRuns(blob []byte) []coordRun {
-	var runs []coordRun
-	for phase := 0; phase < 4; phase++ {
-		var cur []float64
-		curStart := -1
-		flush := func() {
-			if len(cur) >= 2 {
-				nonZero := false
-				for _, v := range cur {
-					if math.Abs(v) > 0.001 {
-						nonZero = true
-						break
-					}
-				}
-				if nonZero {
-					runs = append(runs, coordRun{start: curStart, vals: append([]float64(nil), cur...)})
-				}
+func extractBV41Segments(blob []byte, minLen int) [][][2]float64 {
+	va := bytes.Index(blob, []byte("vA(f)"))
+	if va < 0 {
+		return nil
+	}
+	startAt := va + 5
+	end := len(blob) - 4
+	if end < startAt {
+		return nil
+	}
+	start := -1
+	for k := startAt; k < end-8; k++ {
+		x, y := bv41FloatAt(blob, k), bv41FloatAt(blob, k+4)
+		if bv41IsCoord(x) && bv41IsCoord(y) {
+			start = k
+			break
+		}
+	}
+	if start < 0 {
+		return nil
+	}
+	pts := [][2]float64{{float64(bv41FloatAt(blob, start)), float64(bv41FloatAt(blob, start+4))}}
+	last := pts[0]
+	j := start + 8
+	for j <= end-8 {
+		found := false
+		var nextJ int
+		var nextX, nextY float64
+		for off := 0; off < bv41MarkerWin; off++ {
+			jj := j + off
+			if jj > end-8 {
+				break
 			}
-			cur = nil
-			curStart = -1
-		}
-		for p := phase; p+4 <= len(blob); p += 4 {
-			f := math.Float32frombits(binary.LittleEndian.Uint32(blob[p : p+4]))
-			if validCoordFloat(f) {
-				if len(cur) == 0 {
-					curStart = p
-				}
-				cur = append(cur, float64(f))
-			} else {
-				flush()
-			}
-		}
-		flush()
-	}
-	return runs
-}
-
-func longestCoordRunFromRuns(runs []coordRun) []float64 {
-	var best []float64
-	bestNonZero := false
-	for _, run := range runs {
-		vals := run.vals
-		if len(vals)%2 == 1 {
-			vals = vals[:len(vals)-1]
-		}
-		nonZero := false
-		for _, v := range vals {
-			if math.Abs(v) > 0.1 {
-				nonZero = true
+			xx, yy := bv41FloatAt(blob, jj), bv41FloatAt(blob, jj+4)
+			if bv41IsCoord(xx) && bv41IsCoord(yy) && math.Abs(float64(xx)-last[0])+math.Abs(float64(yy)-last[1]) <= bv41MaxStep {
+				nextJ = jj
+				nextX = float64(xx)
+				nextY = float64(yy)
+				found = true
 				break
 			}
 		}
-		if len(vals) > len(best) || (len(vals) == len(best) && nonZero && !bestNonZero) {
-			best = append([]float64(nil), vals...)
-			bestNonZero = nonZero
+		if !found {
+			break
 		}
+		pts = append(pts, [2]float64{nextX, nextY})
+		last = [2]float64{nextX, nextY}
+		j = nextJ + 8
 	}
-	if len(best) >= 4 && !bestNonZero {
+	if len(pts) < minLen {
 		return nil
 	}
-	return best
+	return [][][2]float64{pts}
+}
+
+func firstBV41CoordPair(blob []byte, start, span int) ([2]float64, bool) {
+	for off := 0; off < span; off++ {
+		k := start + off
+		if k < 0 || k+8 > len(blob) {
+			continue
+		}
+		x, y := bv41FloatAt(blob, k), bv41FloatAt(blob, k+4)
+		if bv41IsCoord(x) && bv41IsCoord(y) {
+			return [2]float64{float64(x), float64(y)}, true
+		}
+	}
+	return [2]float64{}, false
+}
+
+func bv41IsSmooth(pts [][2]float64, thresh float64) bool {
+	if len(pts) < 2 {
+		return false
+	}
+	d := make([]float64, 0, len(pts)-1)
+	for i := 0; i+1 < len(pts); i++ {
+		dx := pts[i][0] - pts[i+1][0]
+		dy := pts[i][1] - pts[i+1][1]
+		d = append(d, math.Sqrt(dx*dx+dy*dy))
+	}
+	sort.Float64s(d)
+	var median float64
+	if len(d)%2 == 1 {
+		median = d[len(d)/2]
+	} else {
+		median = (d[len(d)/2-1] + d[len(d)/2]) / 2.0
+	}
+	return median < thresh
 }
 
 func safeZipEntries(files []*zip.File) (map[string]*zip.File, error) {
