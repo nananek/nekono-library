@@ -142,8 +142,11 @@ func ValidateElement(raw json.RawMessage, elemID string) (string, json.RawMessag
 			if err != nil {
 				return "", nil, fmt.Errorf("font: %w", err)
 			}
-			if font != "sans" && font != "serif" {
-				return "", nil, errors.New("font must be sans or serif")
+			if font == "" {
+				font = "sans"
+			}
+			if font != "sans" && font != "serif" && font != "rounded" {
+				return "", nil, errors.New("font must be sans, serif, or rounded")
 			}
 		}
 		fontSize, err := parseNumber(fields["font_size"])

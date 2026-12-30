@@ -18,6 +18,7 @@ const STYLUS_PRIORITY_KEY = 'nekono-stylus-priority';
 const STYLUS_DETECTED_KEY = 'nekono-stylus-detected';
 const TEXT_FONT_SANS = '"Noto Sans JP", -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Yu Gothic", sans-serif';
 const TEXT_FONT_SERIF = '"Noto Serif JP", "Hiragino Mincho ProN", "Yu Mincho", serif';
+const TEXT_FONT_ROUNDED = '"M PLUS Rounded 1c", "Hiragino Maru Gothic ProN", "Yu Gothic", "Meiryo", sans-serif';
 const MARKER_DEFAULT_COLOR = '#ffff00';
 const MARKER_ALPHA = 0.5;
 const PEN_ALPHA = 1;
@@ -114,15 +115,18 @@ function saveAnnotationSettings(settings) {
 }
 
 function normalizeTextFont(font) {
-  return font === 'serif' ? 'serif' : 'sans';
+  return font === 'serif' || font === 'rounded' ? font : 'sans';
 }
 
 function textFontStack(font) {
-  return normalizeTextFont(font) === 'serif' ? TEXT_FONT_SERIF : TEXT_FONT_SANS;
+  const normalized = normalizeTextFont(font);
+  if (normalized === 'serif') return TEXT_FONT_SERIF;
+  if (normalized === 'rounded') return TEXT_FONT_ROUNDED;
+  return TEXT_FONT_SANS;
 }
 
 function loadDefaultTextFont() {
-  try { return localStorage.getItem(TEXT_FONT_KEY) === 'serif' ? 'serif' : 'sans'; } catch { return 'sans'; }
+  try { return normalizeTextFont(localStorage.getItem(TEXT_FONT_KEY)); } catch { return 'sans'; }
 }
 
 function isStylusPriorityEnabled() {
@@ -2195,6 +2199,7 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
     Promise.allSettled([
       document.fonts.load('16px "Noto Sans JP"'),
       document.fonts.load('16px "Noto Serif JP"'),
+      document.fonts.load('16px "M PLUS Rounded 1c"'),
     ]).then(() => {
       if (editor.destroyed) return;
       redrawCommitted();

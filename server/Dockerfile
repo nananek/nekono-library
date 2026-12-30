@@ -9,6 +9,7 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 ARG GOOGLE_FONTS_COMMIT=d50d12f162efc7bde4ce60f64b03949c56c9f317
+ARG MPLUS_FONTS_COMMIT=eb604901d6f04b6f7f2a84b0378c58df84a9dba6
 RUN set -eux; \
     if ! command -v curl >/dev/null 2>&1; then \
       apt-get update; \
@@ -17,14 +18,21 @@ RUN set -eux; \
     fi; \
     mkdir -p /out/fonts; \
     base="https://raw.githubusercontent.com/google/fonts/${GOOGLE_FONTS_COMMIT}"; \
+    mplus_base="https://raw.githubusercontent.com/coz-m/MPLUS_FONTS/${MPLUS_FONTS_COMMIT}"; \
     curl -fsSL --retry 3 --retry-delay 2 "${base}/ofl/notosansjp/NotoSansJP%5Bwght%5D.ttf" -o /out/fonts/NotoSansJP.ttf; \
     curl -fsSL --retry 3 --retry-delay 2 "${base}/ofl/notoserifjp/NotoSerifJP%5Bwght%5D.ttf" -o /out/fonts/NotoSerifJP.ttf; \
     curl -fsSL --retry 3 --retry-delay 2 "${base}/ofl/notosansjp/OFL.txt" -o /out/fonts/OFL-NotoSansJP.txt; \
     curl -fsSL --retry 3 --retry-delay 2 "${base}/ofl/notoserifjp/OFL.txt" -o /out/fonts/OFL-NotoSerifJP.txt; \
+    curl -fsSL --retry 3 --retry-delay 2 "${base}/ofl/mplusrounded1c/MPLUSRounded1c-Regular.ttf" -o /out/fonts/MPLUSRounded1c-Regular.ttf; \
+    curl -fsSL --retry 3 --retry-delay 2 "${base}/ofl/mplusrounded1c/MPLUSRounded1c-Bold.ttf" -o /out/fonts/MPLUSRounded1c-Bold.ttf; \
+    curl -fsSL --retry 3 --retry-delay 2 "${mplus_base}/OFL.txt" -o /out/fonts/OFL-MPLUSRounded1c.txt; \
     test -s /out/fonts/NotoSansJP.ttf; \
     test -s /out/fonts/NotoSerifJP.ttf; \
     test -s /out/fonts/OFL-NotoSansJP.txt; \
-    test -s /out/fonts/OFL-NotoSerifJP.txt
+    test -s /out/fonts/OFL-NotoSerifJP.txt; \
+    test -s /out/fonts/MPLUSRounded1c-Regular.ttf; \
+    test -s /out/fonts/MPLUSRounded1c-Bold.ttf; \
+    test -s /out/fonts/OFL-MPLUSRounded1c.txt
 COPY . .
 RUN mkdir -p internal/web/static/fonts \
  && cp /out/fonts/* internal/web/static/fonts/

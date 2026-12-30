@@ -938,7 +938,7 @@ func parseGNNotes(data []byte, pageIdx int, resolveAttachment func(string) (stri
 				align = "left"
 			}
 			fontFamily := rtfStyle.FontFamily
-			if fontFamily != "serif" {
+			if fontFamily != "serif" && fontFamily != "rounded" {
 				fontFamily = "sans"
 			}
 			color := rtfStyle.Color
@@ -1621,6 +1621,15 @@ func rtfFontFamily(name string) string {
 	lower := strings.ToLower(strings.TrimSpace(name))
 	if lower == "" {
 		return "sans"
+	}
+	roundedMarkers := []string{
+		"hiramaru", "hiragino maru", "maru gothic", "ヒラギノ丸", "丸ゴ",
+		"rounded", "m plus rounded",
+	}
+	for _, marker := range roundedMarkers {
+		if strings.Contains(lower, marker) {
+			return "rounded"
+		}
 	}
 	serifMarkers := []string{
 		"mincho", "hiramin", "hiragino min", "yu min", "yumin", "ms mincho",
