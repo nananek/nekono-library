@@ -226,7 +226,7 @@ MCP の読み取りツールは既存クライアント互換の名前と項目�
 - 統合テストは環境変数 `LIBRARY_TEST_DATABASE_DSN` と S3 ソケット設定がある場合に実行し、PostgreSQL + PGroonga + VersityGW を UDS で使って取り込み・検索・書き出し・再起動を確認します。
 - Playwright E2E は Chromium で認証、設定タブ、ライセンス、アップロード、ビューア、注釈、書き出し、キャッシュ（LRU・2タブ整合性・通知進捗・Blob URL 解放）、更新バナー、モバイルレイアウトを確認します。スタイラス優先は、ペン入力後の指描画・消去の抑止、手のひらツールとスワイプの維持、マウス描画、設定 OFF での指描画、パレットの間隔と画面内への収まりを確認します。
 - モバイルは 320px・360px・390px と Pixel 10a 相当（412×915 CSS px、DPR 2.625、`isMobile`/`hasTouch`、Android 16 Chrome の UA、縦横）で、一覧・各設定タブ・ビューア・通知パネル・モーダル・コンテクストメニューの横はみ出しと操作可能領域を検査します。タッチのパン・ピンチ・スワイプと長押しコンテクストメニューも確認します。
-- GitHub Actions は Go テスト、PGroonga + VersityGW 統合テスト、Playwright E2E、サーバーイメージのビルドを実行します。
+- GitHub Actions は Go テスト、PGroonga + VersityGW 統合テスト、Playwright E2E、サーバーイメージのビルドを実行します。サーバーイメージは GHCR の `buildcache` タグにレイヤーキャッシュを保存し、同一リポジトリの Pull Request と `main` のビルド間で共有します。フォークからの Pull Request はキャッシュを使いません。E2E は `~/.cache/ms-playwright` を `e2e/package-lock.json` のハッシュでキャッシュします。
 
 ## 14. マイルストーン
 
