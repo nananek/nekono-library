@@ -205,17 +205,17 @@ a { color: var(--accent); }
   box-shadow: var(--shadow); text-decoration: none; color: inherit;
 }
 .book-card-link { display: flex; flex-direction: column; flex: 1; min-width: 0; color: inherit; text-decoration: none; }
-.book-card img { width: 100%; aspect-ratio: 3 / 4; object-fit: cover; background: var(--accent-soft); display: block; }
+.book-card img { width: 100%; aspect-ratio: 1 / 1.41421356237; object-fit: contain; background: var(--accent-soft); display: block; }
 .book-card .meta { padding: 10px 12px 12px; }
 .book-card .title { font-weight: 600; line-height: 1.4; overflow-wrap: anywhere; }
 .book-card .sub { color: var(--muted); font-size: 13px; margin-top: 4px; }
 .book-tags { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
 .book-thumb-legacy {
   display: flex; align-items: center; justify-content: center; text-align: center;
-  width: 100%; aspect-ratio: 3 / 4; padding: 8px; box-sizing: border-box;
+  width: 100%; aspect-ratio: 1 / 1.41421356237; padding: 8px; box-sizing: border-box;
   background: var(--accent-soft); color: var(--muted); font-size: 12px; font-weight: 600;
 }
-.book-row .book-thumb-legacy { width: 52px; min-width: 52px; height: 70px; aspect-ratio: auto; border-radius: 6px; padding: 2px; font-size: 10px; }
+.book-row .book-thumb-legacy { width: 52px; min-width: 52px; height: auto; aspect-ratio: 1 / 1.41421356237; border-radius: 6px; padding: 2px; font-size: 10px; }
 .legacy-notice {
   margin-top: 6px; padding: 6px 8px; border: 1px solid #d8b4a8; border-radius: 6px;
   background: rgba(163, 58, 44, 0.08); color: var(--danger); font-size: 12px; line-height: 1.45;
@@ -237,8 +237,8 @@ a { color: var(--accent); }
 .book-row { flex-direction: row; align-items: stretch; }
 .book-row .book-card-link { flex-direction: row; align-items: center; gap: 14px; padding: 10px 48px 10px 10px; }
 .book-row .book-thumb {
-  width: 52px; min-width: 52px; height: 70px; aspect-ratio: auto;
-  object-fit: cover; border-radius: 6px; background: var(--accent-soft);
+  width: 52px; min-width: 52px; height: auto; aspect-ratio: 1 / 1.41421356237;
+  object-fit: contain; border-radius: 6px; background: var(--accent-soft);
 }
 .book-row .row-main { min-width: 0; flex: 1; }
 .book-row .row-meta { display: flex; flex-wrap: wrap; gap: 2px 16px; color: var(--muted); font-size: 14px; margin-top: 2px; }
