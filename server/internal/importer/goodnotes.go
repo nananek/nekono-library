@@ -6,15 +6,24 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"log"
 	"math"
 	"os"
 	"path"
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"golang.org/x/text/encoding"
+	"golang.org/x/text/encoding/charmap"
+	"golang.org/x/text/encoding/japanese"
+	"golang.org/x/text/encoding/korean"
+	"golang.org/x/text/encoding/simplifiedchinese"
+	"golang.org/x/text/encoding/traditionalchinese"
+	xunicode "golang.org/x/text/encoding/unicode"
 
 	pdfpkg "github.com/nananek/nekono-library/server/internal/pdf"
 	"github.com/nananek/nekono-library/server/internal/textsanitize"
@@ -456,7 +465,7 @@ func ParseGoodNotes(ctx context.Context, zipPath string, sink AssetSink) (*Parse
 		if !found || len(data) == 0 {
 			continue
 		}
-		elems, texts := parseGNNotes(data, bp.idx, bp.heightPt, func(attachmentUUID string) (string, bool) {
+		elems, texts := parseGNNotes(data, bp.idx, func(attachmentUUID string) (string, bool) {
 			imgPath := attachmentPath(attachmentUUID)
 			key, _, _, err := processAttachedImage(imgPath)
 			if err != nil {
@@ -808,7 +817,7 @@ func inverseDeriveUUID(name string) string {
 	return strings.ToLower(name[:len(name)-2] + fmt.Sprintf(format, nv))
 }
 
-func parseGNNotes(data []byte, pageIdx int, pageHeightPt float64, resolveAttachment func(string) (string, bool)) ([]ParsedElement, []string) {
+func parseGNNotes(data []byte, pageIdx int, resolveAttachment func(string) (string, bool)) ([]ParsedElement, []string) {
 	records := parseDelimitedFields(data)
 	var elems []ParsedElement
 	var texts []string
@@ -861,7 +870,7 @@ func parseGNNotes(data []byte, pageIdx int, pageHeightPt float64, resolveAttachm
 			gnPts, penWidth := parseBV41(blob)
 			pts := make([][]float64, 0, len(gnPts))
 			for _, pt := range gnPts {
-				pts = append(pts, []float64{pt[0] * gnCoordScale, pageHeightPt - pt[1]*gnCoordScale, 1.0})
+				pts = append(pts, []float64{pt[0] * gnCoordScale, pt[1] * gnCoordScale, 1.0})
 			}
 			tool := "pen"
 			if color[3] < 0.999 {
@@ -881,7 +890,7 @@ func parseGNNotes(data []byte, pageIdx int, pageHeightPt float64, resolveAttachm
 				LWWCounter: counter, LWWHash: lwwHash,
 			})
 		case 1: // image
-			frame, ok := parseGNFrame(sub, pageHeightPt)
+			frame, ok := parseGNFrame(sub)
 			if !ok {
 				continue
 			}
@@ -904,7 +913,7 @@ func parseGNNotes(data []byte, pageIdx int, pageHeightPt float64, resolveAttachm
 				LWWCounter: counter, LWWHash: lwwHash,
 			})
 		case 8: // text box
-			frame, ok := parseGNFrame(sub, pageHeightPt)
+			frame, ok := parseGNFrame(sub)
 			if !ok {
 				continue
 			}
@@ -974,10 +983,14 @@ func colorFromFields(fs []pbField, num int) [4]float64 {
 	return c
 }
 
-func parseGNFrame(sub []pbField, pageHeightPt float64) ([]float64, bool) {
-	frameField := firstField(sub, 3)
+func parseGNFrame(sub []pbField) ([]float64, bool) {
+	// Field 2 is the absolute top-left frame; field 3 is a center-based frame
+	// kept by older GoodNotes clients. Prefer field 2 when both are present.
+	frameField := firstField(sub, 2)
+	centerBased := false
 	if frameField == nil || frameField.Wire != 2 {
-		frameField = firstField(sub, 2)
+		frameField = firstField(sub, 3)
+		centerBased = true
 	}
 	if frameField == nil || frameField.Wire != 2 {
 		return nil, false
@@ -1006,11 +1019,11 @@ func parseGNFrame(sub []pbField, pageHeightPt float64) ([]float64, bool) {
 	if !okx || !oky || !okw || !okh {
 		return nil, false
 	}
-	X := x * gnCoordScale
-	W := w * gnCoordScale
-	H := h * gnCoordScale
-	Y := pageHeightPt - (y+h)*gnCoordScale
-	return []float64{X, Y, W, H}, true
+	if centerBased {
+		x -= w / 2
+		y -= h / 2
+	}
+	return []float64{x * gnCoordScale, y * gnCoordScale, w * gnCoordScale, h * gnCoordScale}, true
 }
 
 // parseBV41 decodes GoodNotes bv41 stroke blobs. Raw float32 runs are recovered
@@ -1272,50 +1285,315 @@ func extractBalancedRTF(b []byte) string {
 	return ""
 }
 
-func rtfToText(rtf string) string {
-	if !strings.Contains(rtf, `\rtf`) {
-		if idx := strings.Index(rtf, "{\\rtf"); idx >= 0 {
-			rtf = rtf[idx:]
-		} else {
-			return strings.TrimSpace(textsanitize.String(rtf))
+type rtfTextPiece struct {
+	font int
+	raw  []byte
+	text string
+}
+
+type rtfParseState struct {
+	font int
+	uc   int
+}
+
+type rtfFallbackCandidate struct {
+	name string
+	enc  encoding.Encoding
+}
+
+var rtfFallbackCandidates = []rtfFallbackCandidate{
+	{"utf-8", xunicode.UTF8},
+	{"shift_jis", japanese.ShiftJIS},
+	{"euc-jp", japanese.EUCJP},
+	{"windows-1252", charmap.Windows1252},
+	{"gbk", simplifiedchinese.GBK},
+	{"big5", traditionalchinese.Big5},
+	{"euc-kr", korean.EUCKR},
+}
+
+func rtfCharsetEncoding(charset int) (encoding.Encoding, bool) {
+	switch charset {
+	case 0, 1:
+		return charmap.Windows1252, true
+	case 77:
+		return charmap.Macintosh, true
+	case 128:
+		return japanese.ShiftJIS, true
+	case 129:
+		return korean.EUCKR, true
+	case 134:
+		return simplifiedchinese.GBK, true
+	case 136:
+		return traditionalchinese.Big5, true
+	case 161:
+		return charmap.Windows1253, true
+	case 162:
+		return charmap.Windows1254, true
+	case 163:
+		return charmap.Windows1258, true
+	case 177:
+		return charmap.Windows1255, true
+	case 178:
+		return charmap.Windows1256, true
+	case 186:
+		return charmap.Windows1257, true
+	case 204:
+		return charmap.Windows1251, true
+	case 222:
+		return charmap.Windows874, true
+	case 238:
+		return charmap.Windows1250, true
+	default:
+		return nil, false
+	}
+}
+
+func isRTFAlpha(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func findMatchingRTFBrace(s string, start int) int {
+	depth := 0
+	for i := start; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			if i+1 < len(s) {
+				i++
+			}
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return i
+			}
 		}
 	}
-	var b strings.Builder
+	return -1
+}
+
+func parseRTFFontCharsets(rtf string) map[int]int {
+	out := make(map[int]int)
+	search := 0
+	for {
+		idx := strings.Index(rtf[search:], `\fonttbl`)
+		if idx < 0 {
+			break
+		}
+		idx += search
+		open := strings.LastIndex(rtf[:idx], "{")
+		if open < 0 {
+			search = idx + len(`\fonttbl`)
+			continue
+		}
+		close := findMatchingRTFBrace(rtf, open)
+		if close < 0 {
+			close = len(rtf)
+		}
+		scanRTFFontTable(rtf[idx+len(`\fonttbl`):close], out)
+		search = close + 1
+		if search >= len(rtf) {
+			break
+		}
+	}
+	return out
+}
+
+func scanRTFFontTable(s string, out map[int]int) {
+	current := -1
+	for i := 0; i < len(s); {
+		if s[i] != '\\' {
+			i++
+			continue
+		}
+		i++
+		if i >= len(s) {
+			break
+		}
+		if !isRTFAlpha(s[i]) {
+			i++
+			continue
+		}
+		start := i
+		for i < len(s) && isRTFAlpha(s[i]) {
+			i++
+		}
+		word := s[start:i]
+		sign := 1
+		if i < len(s) && s[i] == '-' {
+			sign = -1
+			i++
+		}
+		digitStart := i
+		value := 0
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			value = value*10 + int(s[i]-'0')
+			i++
+		}
+		hasValue := i > digitStart
+		if hasValue {
+			value *= sign
+		}
+		if i < len(s) && s[i] == ' ' {
+			i++
+		}
+		switch {
+		case word == "f" && hasValue:
+			current = value
+		case word == "fcharset" && hasValue && current >= 0:
+			out[current] = value
+		}
+	}
+}
+
+func parseRTFPieces(rtf string) []rtfTextPiece {
+	var pieces []rtfTextPiece
+	state := rtfParseState{font: 0, uc: 1}
+	var stack []rtfParseState
 	depth := 0
 	skipDepth := -1
-	for i := 0; i < len(rtf); i++ {
+	var raw []byte
+	rawFont := 0
+	var pendingHigh uint16
+	hasPendingHigh := false
+
+	flushRaw := func() {
+		if len(raw) == 0 {
+			return
+		}
+		pieces = append(pieces, rtfTextPiece{font: rawFont, raw: append([]byte(nil), raw...)})
+		raw = nil
+	}
+	flushPendingHigh := func() {
+		if !hasPendingHigh {
+			return
+		}
+		hasPendingHigh = false
+		flushRaw()
+		pieces = append(pieces, rtfTextPiece{text: "\uFFFD"})
+	}
+	appendText := func(text string) {
+		flushRaw()
+		pieces = append(pieces, rtfTextPiece{text: text})
+	}
+	appendRaw := func(b byte) {
+		flushPendingHigh()
+		if len(raw) == 0 {
+			rawFont = state.font
+		}
+		raw = append(raw, b)
+	}
+	appendUTF16Unit := func(unit uint16) {
+		if unit >= 0xD800 && unit <= 0xDBFF {
+			flushRaw()
+			if hasPendingHigh {
+				flushPendingHigh()
+			}
+			flushRaw()
+			pendingHigh = unit
+			hasPendingHigh = true
+			return
+		}
+		if unit >= 0xDC00 && unit <= 0xDFFF {
+			flushRaw()
+			if hasPendingHigh {
+				high := pendingHigh
+				hasPendingHigh = false
+				r := rune(0x10000 + (int32(high)-0xD800)<<10 + (int32(unit) - 0xDC00))
+				pieces = append(pieces, rtfTextPiece{text: string(r)})
+			} else {
+				pieces = append(pieces, rtfTextPiece{text: "\uFFFD"})
+			}
+			return
+		}
+		flushPendingHigh()
+		flushRaw()
+		pieces = append(pieces, rtfTextPiece{text: string(rune(unit))})
+	}
+
+	for i := 0; i < len(rtf); {
 		c := rtf[i]
+		if skipDepth >= 0 {
+			switch c {
+			case '{':
+				depth++
+				i++
+			case '}':
+				if depth == skipDepth {
+					skipDepth = -1
+					flushPendingHigh()
+					flushRaw()
+					if len(stack) > 0 {
+						state = stack[len(stack)-1]
+						stack = stack[:len(stack)-1]
+					}
+				}
+				depth--
+				i++
+			case '\\':
+				if i+1 < len(rtf) {
+					if rtf[i+1] == '\'' && i+3 < len(rtf) {
+						i += 4
+					} else {
+						i += 2
+					}
+				} else {
+					i++
+				}
+			default:
+				i++
+			}
+			continue
+		}
 		switch c {
 		case '{':
 			depth++
-			continue
+			stack = append(stack, state)
+			i++
 		case '}':
-			if skipDepth == depth {
-				skipDepth = -1
+			flushPendingHigh()
+			flushRaw()
+			if len(stack) > 0 {
+				state = stack[len(stack)-1]
+				stack = stack[:len(stack)-1]
 			}
 			depth--
-			continue
+			i++
+		case '\r', '\n':
+			i++
 		case '\\':
 			if i+1 >= len(rtf) {
+				i++
 				continue
 			}
 			next := rtf[i+1]
 			switch next {
 			case '\\', '{', '}':
-				if skipDepth < 0 {
-					b.WriteByte(next)
-				}
-				i++
+				appendRaw(next)
+				i += 2
 				continue
 			case '\'':
 				if i+3 < len(rtf) {
-					if v, err := strconv.ParseInt(rtf[i+2:i+4], 16, 16); err == nil {
-						if skipDepth < 0 {
-							b.WriteByte(byte(v))
-						}
+					if v, err := strconv.ParseUint(rtf[i+2:i+4], 16, 8); err == nil {
+						appendRaw(byte(v))
+						i += 4
+						continue
 					}
-					i += 3
 				}
+				i += 2
+				continue
+			case '*':
+				if depth > 0 {
+					skipDepth = depth
+				}
+				i += 2
+				continue
+			case '~':
+				appendRaw(' ')
+				i += 2
+				continue
+			case '-', '_':
+				i += 2
 				continue
 			case 'u':
 				j := i + 2
@@ -1325,60 +1603,270 @@ func rtfToText(rtf string) string {
 					j++
 				}
 				k := j
+				value := 0
 				for k < len(rtf) && rtf[k] >= '0' && rtf[k] <= '9' {
+					value = value*10 + int(rtf[k]-'0')
 					k++
 				}
-				if k > j {
-					if n, err := strconv.Atoi(rtf[j:k]); err == nil {
-						if skipDepth < 0 {
-							b.WriteRune(rune(sign * n))
-						}
-					}
+				if k == j {
+					i += 2
+					continue
 				}
+				appendUTF16Unit(uint16((sign * value) & 0xFFFF))
 				i = k
-				if i < len(rtf) && rtf[i] == '?' {
-					i++
-				}
 				if i < len(rtf) && rtf[i] == ' ' {
 					i++
 				}
+				remaining := state.uc
+				if remaining < 0 {
+					remaining = 1
+				}
+				for remaining > 0 && i < len(rtf) {
+					if rtf[i] == '\\' {
+						if i+3 < len(rtf) && rtf[i+1] == '\'' {
+							i += 4
+							remaining--
+							continue
+						}
+						break
+					}
+					if rtf[i] == '{' || rtf[i] == '}' {
+						break
+					}
+					i++
+					remaining--
+				}
+				continue
+			}
+			if !isRTFAlpha(next) {
+				i += 2
 				continue
 			}
 			j := i + 1
-			for j < len(rtf) && ((rtf[j] >= 'a' && rtf[j] <= 'z') || (rtf[j] >= 'A' && rtf[j] <= 'Z')) {
+			for j < len(rtf) && isRTFAlpha(rtf[j]) {
 				j++
 			}
 			word := rtf[i+1 : j]
-			switch word {
-			case "fonttbl", "colortbl", "stylesheet", "info", "pict", "object", "header", "footer":
-				skipDepth = depth
-			case "par", "line":
-				if skipDepth < 0 {
-					b.WriteByte('\n')
-				}
-			case "tab":
-				if skipDepth < 0 {
-					b.WriteByte('\t')
-				}
-			}
 			k := j
-			if k < len(rtf) && (rtf[k] == '-' || (rtf[k] >= '0' && rtf[k] <= '9')) {
-				for k < len(rtf) && ((rtf[k] >= '0' && rtf[k] <= '9') || rtf[k] == '-') {
-					k++
-				}
+			sign := 1
+			if k < len(rtf) && rtf[k] == '-' {
+				sign = -1
+				k++
+			}
+			digitStart := k
+			param := 0
+			for k < len(rtf) && rtf[k] >= '0' && rtf[k] <= '9' {
+				param = param*10 + int(rtf[k]-'0')
+				k++
+			}
+			hasParam := k > digitStart
+			if hasParam {
+				param *= sign
 			}
 			if k < len(rtf) && rtf[k] == ' ' {
 				k++
 			}
-			i = k - 1
+			i = k
+			switch word {
+			case "fonttbl", "colortbl", "expandedcolortbl", "stylesheet", "info", "pict", "object", "header", "footer", "footnote", "fldinst", "listtable", "listoverridetable", "revtbl", "rsidtbl", "generator", "latentstyles", "datastore", "themedata", "colorschememapping":
+				if depth > 0 {
+					skipDepth = depth
+				}
+			case "par", "line":
+				flushPendingHigh()
+				appendText("\n")
+			case "tab":
+				flushPendingHigh()
+				appendText("\t")
+			case "f":
+				if hasParam && param != state.font {
+					flushPendingHigh()
+					flushRaw()
+					state.font = param
+				}
+			case "uc":
+				if hasParam && param >= 0 {
+					state.uc = param
+				}
+			}
+		default:
+			appendRaw(c)
+			i++
+		}
+	}
+	flushPendingHigh()
+	flushRaw()
+	return pieces
+}
+
+func latin1RTFString(b []byte) string {
+	runes := make([]rune, len(b))
+	for i, c := range b {
+		runes[i] = rune(c)
+	}
+	return string(runes)
+}
+
+func decodeRTFEncoding(enc encoding.Encoding, raw []byte) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	if enc == nil {
+		return latin1RTFString(raw)
+	}
+	if enc == xunicode.UTF8 {
+		raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
+	}
+	out, err := enc.NewDecoder().Bytes(raw)
+	if err != nil {
+		return latin1RTFString(raw)
+	}
+	return string(out)
+}
+
+func scoreRTFText(s string) (score float64, replacements, controls int) {
+	runes := []rune(s)
+	if len(runes) == 0 {
+		return 0, 0, 0
+	}
+	total := 0.0
+	for _, r := range runes {
+		switch {
+		case r == utf8.RuneError:
+			replacements++
+			total -= 12
+		case r == '\n' || r == '\r' || r == '\t':
+			total += 0.5
+		case r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f):
+			controls++
+			total -= 8
+		case unicode.Is(unicode.Hiragana, r):
+			total += 6
+		case unicode.Is(unicode.Katakana, r):
+			total += 4
+		case unicode.Is(unicode.Han, r):
+			total += 2
+		case r >= 0x3000 && r <= 0x303f:
+			total += 3
+		case r >= 0xff01 && r <= 0xff5e:
+			total += 2
+		case unicode.IsLetter(r) && (unicode.Is(unicode.Latin, r) || unicode.Is(unicode.Greek, r) || unicode.Is(unicode.Cyrillic, r)):
+			total += 2
+		case r >= 0x20 && r <= 0x7e:
+			total += 1
+		case unicode.IsSpace(r):
+			total += 1
+		}
+	}
+	return total / float64(len(runes)), replacements, controls
+}
+
+func detectRTFEncoding(raw []byte) (encoding.Encoding, bool) {
+	if len(raw) == 0 {
+		return xunicode.UTF8, true
+	}
+	if bytes.HasPrefix(raw, []byte{0xEF, 0xBB, 0xBF}) {
+		return xunicode.UTF8, true
+	}
+	asciiOnly := true
+	for _, b := range raw {
+		if b >= 0x80 {
+			asciiOnly = false
+			break
+		}
+	}
+	if asciiOnly {
+		return xunicode.UTF8, true
+	}
+	if utf8.Valid(raw) {
+		return xunicode.UTF8, true
+	}
+
+	type scoredCandidate struct {
+		candidate rtfFallbackCandidate
+		score     float64
+		repl      int
+		controls  int
+		valid     bool
+	}
+	var best, second scoredCandidate
+	for idx, candidate := range rtfFallbackCandidates[1:] {
+		out, err := candidate.enc.NewDecoder().Bytes(raw)
+		score, repl, controls := scoreRTFText(string(out))
+		valid := err == nil
+		if !valid {
+			score -= 5
+		}
+		current := scoredCandidate{candidate: candidate, score: score, repl: repl, controls: controls, valid: valid}
+		if idx == 0 || current.score > best.score {
+			second = best
+			best = current
+		} else if idx == 1 || current.score > second.score {
+			second = current
+		}
+	}
+	if !best.valid || best.repl > 0 || best.controls > 0 || best.score < 0.5 {
+		return nil, false
+	}
+	if second.candidate.enc != nil && best.score-second.score < 0.35 {
+		return nil, false
+	}
+	return best.candidate.enc, true
+}
+
+func rtfToText(rtf string) string {
+	if !strings.Contains(rtf, `\rtf`) {
+		if idx := strings.Index(rtf, "{\\rtf"); idx >= 0 {
+			rtf = rtf[idx:]
+		} else {
+			return strings.TrimSpace(textsanitize.String(rtf))
+		}
+	}
+	fontCharsets := parseRTFFontCharsets(rtf)
+	pieces := parseRTFPieces(rtf)
+	merged := make([]rtfTextPiece, 0, len(pieces))
+	for _, piece := range pieces {
+		if len(piece.raw) > 0 && len(merged) > 0 && len(merged[len(merged)-1].raw) > 0 && merged[len(merged)-1].font == piece.font {
+			merged[len(merged)-1].raw = append(merged[len(merged)-1].raw, piece.raw...)
 			continue
 		}
-		if c == '\r' || c == '\n' {
+		merged = append(merged, piece)
+	}
+	pieces = merged
+	rawByFont := make(map[int][]byte)
+	for _, piece := range pieces {
+		if len(piece.raw) > 0 {
+			rawByFont[piece.font] = append(rawByFont[piece.font], piece.raw...)
+		}
+	}
+	encByFont := make(map[int]encoding.Encoding)
+	preserveBytes := make(map[int]bool)
+	for font, raw := range rawByFont {
+		if charset, ok := fontCharsets[font]; ok {
+			if enc, ok := rtfCharsetEncoding(charset); ok {
+				encByFont[font] = enc
+				continue
+			}
+		}
+		enc, confident := detectRTFEncoding(raw)
+		if !confident {
+			log.Printf("importer: low-confidence RTF charset for font %d (%d bytes); preserving raw bytes", font, len(raw))
+			preserveBytes[font] = true
 			continue
 		}
-		if skipDepth < 0 {
-			b.WriteByte(c)
+		encByFont[font] = enc
+	}
+	var b strings.Builder
+	for _, piece := range pieces {
+		if len(piece.raw) == 0 {
+			b.WriteString(piece.text)
+			continue
 		}
+		enc := encByFont[piece.font]
+		if preserveBytes[piece.font] {
+			enc = nil
+		}
+		b.WriteString(decodeRTFEncoding(enc, piece.raw))
 	}
 	txt := strings.TrimSpace(b.String())
 	return textsanitize.String(txt)
