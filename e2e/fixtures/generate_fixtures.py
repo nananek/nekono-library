@@ -100,6 +100,9 @@ def main() -> None:
     ])
     (HERE / "sample.pdf").write_bytes(pdf)
 
+    many = build_pdf([f"Rapid page {i + 1}" for i in range(8)])
+    (HERE / "many-pages.pdf").write_bytes(many)
+
 
 if __name__ == "__main__":
     main()

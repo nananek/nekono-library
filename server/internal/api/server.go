@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"io/fs"
 	"log"
@@ -97,6 +98,9 @@ func New(opts Options) *Server {
 	if s.cfg.DevStaticDir != "" {
 		s.static = os.DirFS(s.cfg.DevStaticDir)
 	}
+	if s.cfg.AppVersion == "" {
+		s.cfg.AppVersion = "dev"
+	}
 	if s.hub == nil {
 		s.hub = events.NewHub()
 	}
@@ -107,6 +111,8 @@ func New(opts Options) *Server {
 func (s *Server) Handler() http.Handler { return s }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("X-App-Version", s.cfg.AppVersion)
+	w.Header().Set("Access-Control-Expose-Headers", "X-App-Version")
 	if methodStateChanging(r.Method) {
 		if origin := r.Header.Get("Origin"); origin != "" && origin != s.cfg.Origin {
 			writeError(w, http.StatusForbidden, "origin_mismatch", "cross-origin request rejected")
@@ -130,6 +136,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/auth/passkeys/login/options", s.handlePasskeyLoginOptions)
 	s.mux.HandleFunc("POST /api/v1/auth/passkeys/login/verify", s.handlePasskeyLoginVerify)
 	s.mux.HandleFunc("GET /api/v1/auth/me", s.handleMe)
+	s.mux.HandleFunc("GET /api/v1/version", s.handleVersion)
 	s.mux.HandleFunc("POST /api/v1/auth/logout", s.handleLogout)
 	s.mux.HandleFunc("POST /api/v1/auth/passkeys/register/options", s.authed(s.handlePasskeyRegisterOptions))
 	s.mux.HandleFunc("POST /api/v1/auth/passkeys/register/verify", s.authed(s.handlePasskeyRegisterVerify))
@@ -276,6 +283,11 @@ func (s *Server) handlePasswordLogin(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"authenticated": true, "user_id": s.auth.UserID(), "username": s.auth.Username(), "has_passkeys": has,
 	})
+}
+
+func (s *Server) handleVersion(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]string{"version": s.cfg.AppVersion})
 }
 
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
@@ -1491,13 +1503,16 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 	if ct != "" {
 		w.Header().Set("Content-Type", ct)
 	}
-	if name == "index.html" || name == "sw.js" {
+	if ext == ".html" || ext == ".js" || ext == ".css" || name == "sw.js" {
 		w.Header().Set("Cache-Control", "no-cache")
 	}
 	data, err := io.ReadAll(f)
 	if err != nil {
 		http.Error(w, "read error", http.StatusInternalServerError)
 		return
+	}
+	if name == "index.html" {
+		data = bytes.ReplaceAll(data, []byte("__APP_VERSION__"), []byte(html.EscapeString(s.cfg.AppVersion)))
 	}
 	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 	if r.Method == http.MethodHead {

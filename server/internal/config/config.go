@@ -27,6 +27,7 @@ type Config struct {
 	Username       string
 	PasswordHash   string
 	DevStaticDir   string
+	AppVersion     string
 	WorkerEnabled  bool
 	WorkerCount    int
 }
@@ -49,6 +50,7 @@ func Load() (Config, error) {
 		Username:       os.Getenv("LIBRARY_USERNAME"),
 		PasswordHash:   os.Getenv("LIBRARY_PASSWORD_HASH"),
 		DevStaticDir:   os.Getenv("LIBRARY_STATIC_DIR"),
+		AppVersion:     getenv("APP_VERSION", "dev"),
 		WorkerEnabled:  getenv("LIBRARY_WORKERS", "true") != "false",
 	}
 	c.WorkerCount = 1

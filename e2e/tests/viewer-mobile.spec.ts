@@ -88,11 +88,22 @@ async function pageRects(page: Page) {
       return { left: r.left, top: r.top, width: r.width, height: r.height };
     };
     return {
+      toolbar: rect('#annot-toolbar'),
+      pagebar: rect('.viewer-pagebar'),
       wrap: rect('#page-canvas-wrap'),
       canvas: rect('#annot-drawing'),
       stage: rect('#page-stage'),
     };
   });
+}
+
+function expectPageRectsClose(a: Awaited<ReturnType<typeof pageRects>>, b: Awaited<ReturnType<typeof pageRects>>) {
+  for (const key of ['toolbar', 'pagebar', 'wrap', 'canvas', 'stage'] as const) {
+    expect(Math.abs(a[key].left - b[key].left), `${key}.left`).toBeLessThanOrEqual(1);
+    expect(Math.abs(a[key].top - b[key].top), `${key}.top`).toBeLessThanOrEqual(1);
+    expect(Math.abs(a[key].width - b[key].width), `${key}.width`).toBeLessThanOrEqual(1);
+    expect(Math.abs(a[key].height - b[key].height), `${key}.height`).toBeLessThanOrEqual(1);
+  }
 }
 
 async function touchDrag(context: BrowserContext, page: Page, dx: number, dy: number, { steps = 6, points = 1 } = {}) {
@@ -222,12 +233,14 @@ test.describe('viewer desktop regressions', () => {
     expect(loadingStyle.dx).toBeLessThanOrEqual(2);
     expect(loadingStyle.dy).toBeLessThanOrEqual(2);
     const rectsDuringLoading = await buttonRects(page);
+    const layoutDuringLoading = await pageRects(page);
     releaseLow();
     const image = page.locator('#page-image');
     await expect(image).toHaveAttribute('data-quality', 'low');
     await expect.poll(() => image.evaluate((el: HTMLImageElement) => el.naturalWidth)).toBe(450);
     await expect(loading).toBeHidden();
     expectRectsClose(rectsDuringLoading, await buttonRects(page));
+    expectPageRectsClose(layoutDuringLoading, await pageRects(page));
     await expect.poll(() => counts.high).toBe(1);
     const beforeHigh = await pageRects(page);
 
@@ -251,6 +264,29 @@ test.describe('viewer desktop regressions', () => {
     expect(counts.low).toBe(1);
     expect(counts.high).toBe(1);
     await page.unroute(imagePattern, holdImage);
+
+    // Toolbar layout must also stay put when annotation status/dot visibility changes.
+    const layoutBeforeStatus = await pageRects(page);
+    const buttonsBeforeStatus = await buttonRects(page);
+    await page.evaluate(() => {
+      document.getElementById('annot-sync-dot')?.classList.remove('hidden');
+      const status = document.getElementById('annot-status');
+      if (status) {
+        status.dataset.pending = '3';
+        status.textContent = '保存中…（失敗 3 件）';
+      }
+    });
+    expectPageRectsClose(layoutBeforeStatus, await pageRects(page));
+    expectRectsClose(buttonsBeforeStatus, await buttonRects(page));
+    await page.evaluate(() => {
+      document.getElementById('annot-sync-dot')?.classList.add('hidden');
+      const status = document.getElementById('annot-status');
+      if (status) {
+        status.dataset.pending = '0';
+        status.textContent = '準備完了';
+      }
+    });
+    expectPageRectsClose(layoutBeforeStatus, await pageRects(page));
 
     // Page navigation buttons expose disabled state visually as well as in DOM.
     const prevButton = page.locator('#prev-btn');
@@ -428,10 +464,34 @@ test.describe('viewer desktop regressions', () => {
 test.describe('viewer mobile layout and touch', () => {
   test.use({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2 });
 
-  test('mobile fit, no overflow, hover reset, inline text, touch pan and swipe', async ({ page, context }) => {
+  test('mobile fit, no overflow, loading stability, hover reset, inline text, touch pan and swipe', async ({ page, context }) => {
     await login(page, true);
     await uploadScan(page, 'Viewer Mobile E2E', 'viewer-mobile', true);
-    await openBookFromUpload(page, true);
+    let releaseLow!: () => void;
+    let releaseHigh!: () => void;
+    const lowGate = new Promise<void>((resolve) => { releaseLow = resolve; });
+    const highGate = new Promise<void>((resolve) => { releaseHigh = resolve; });
+    const imagePattern = /\/api\/v1\/books\/[^/]+\/pages\/0\/image\?w=(450|1600)$/;
+    const holdImages = async (route: Route) => {
+      if (route.request().url().endsWith('w=450')) await lowGate;
+      else await highGate;
+      await route.continue();
+    };
+    await page.route(imagePattern, holdImages);
+    await page.locator('#up-open').tap();
+    await page.waitForURL(/#\/doc\/.+\/0$/);
+    await expect(page.locator('#annot-toolbar')).toBeVisible();
+    await expect(page.locator('#page-loading')).toBeVisible({ timeout: 5_000 });
+    const mobileButtonsDuringLoading = await buttonRects(page);
+    const mobileLayoutDuringLoading = await pageRects(page);
+    releaseLow();
+    releaseHigh();
+    await expect(page.locator('#page-image')).toHaveAttribute('data-quality', 'high', { timeout: 15_000 });
+    await expect(page.locator('#page-loading')).toBeHidden();
+    await page.waitForFunction(() => document.getElementById('annot-drawing')?.getAttribute('data-ready') === '1');
+    expectRectsClose(mobileButtonsDuringLoading, await buttonRects(page));
+    expectPageRectsClose(mobileLayoutDuringLoading, await pageRects(page));
+    await page.unroute(imagePattern, holdImages);
     const bookId = decodeURIComponent(page.url().match(/#\/doc\/([^/]+)/)![1]);
 
     const toolbar = page.locator('#annot-toolbar');

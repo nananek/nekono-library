@@ -206,6 +206,8 @@ jobs:
         with:
           context: server
           file: server/Dockerfile
+          build-args: |
+            APP_VERSION=${{ github.sha }}
           push: ${{ github.event_name == 'push' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

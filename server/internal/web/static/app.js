@@ -38,6 +38,103 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
 }[c]));
 
+const CLIENT_APP_VERSION = (document.querySelector('meta[name="app-version"]')?.getAttribute('content') || '').trim();
+const VERSION_POLL_MS = 60_000;
+let versionCheckInFlight = false;
+let versionPollTimer = 0;
+
+function normalizeAppVersion(value) {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function shouldShowUpdateBanner(clientVersion, serverVersion) {
+  if (!clientVersion || !serverVersion) return false;
+  if (clientVersion === serverVersion) return false;
+  if (clientVersion === 'dev' || serverVersion === 'dev') return false;
+  return true;
+}
+
+function updateBannerHtml(serverVersion) {
+  const existing = document.querySelector('[data-update-banner]');
+  if (!shouldShowUpdateBanner(CLIENT_APP_VERSION, serverVersion)) {
+    existing?.remove();
+    return;
+  }
+  if (!existing) {
+    const banner = document.createElement('div');
+    banner.className = 'update-banner';
+    banner.setAttribute('data-update-banner', '');
+    banner.setAttribute('role', 'status');
+    banner.setAttribute('aria-live', 'polite');
+    const message = document.createElement('span');
+    message.className = 'update-banner-message';
+    message.textContent = '新しいバージョンが利用可能です';
+    const versions = document.createElement('span');
+    versions.className = 'update-banner-versions';
+    const reload = document.createElement('button');
+    reload.type = 'button';
+    reload.className = 'update-banner-reload';
+    reload.textContent = 'リロード';
+    reload.addEventListener('click', reloadWithUpdatedShell);
+    banner.append(message, versions, reload);
+    document.body.prepend(banner);
+  }
+  const versions = document.querySelector('[data-update-banner] .update-banner-versions');
+  if (versions) versions.textContent = `${CLIENT_APP_VERSION} → ${serverVersion}`;
+}
+
+function observeServerVersion(value) {
+  const version = normalizeAppVersion(value);
+  if (!version) return;
+  updateBannerHtml(version);
+}
+
+function observeVersionResponse(res) {
+  if (!res?.headers) return;
+  observeServerVersion(res.headers.get('X-App-Version'));
+}
+
+async function reloadWithUpdatedShell() {
+  const btn = document.querySelector('[data-update-banner] .update-banner-reload');
+  if (btn) btn.disabled = true;
+  try {
+    if ('serviceWorker' in navigator) {
+      try {
+        const reg = await navigator.serviceWorker.getRegistration();
+        if (reg) {
+          try { await reg.update(); } catch { /* ignore */ }
+          try { await reg.unregister(); } catch { /* ignore */ }
+        }
+      } catch { /* ignore */ }
+    }
+  } finally {
+    location.reload();
+  }
+}
+
+async function checkAppVersion() {
+  if (versionCheckInFlight) return;
+  versionCheckInFlight = true;
+  try {
+    const res = await fetch('/api/v1/version', { credentials: 'same-origin', cache: 'no-store' });
+    observeVersionResponse(res);
+  } catch {
+    // Offline or transient failure: retry on the next interval/event.
+  } finally {
+    versionCheckInFlight = false;
+  }
+}
+
+function startVersionWatcher() {
+  if (!versionPollTimer) versionPollTimer = window.setInterval(checkAppVersion, VERSION_POLL_MS);
+  window.addEventListener('focus', checkAppVersion);
+  window.addEventListener('online', checkAppVersion);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') checkAppVersion();
+  });
+  void checkAppVersion();
+}
+
 function formatDate(value) {
   if (!value) return '—';
   const d = new Date(value);
@@ -67,6 +164,7 @@ async function api(path, opts = {}) {
     credentials: 'same-origin',
     headers: { ...(opts.headers || {}) },
   };
+  if (opts.signal) init.signal = opts.signal;
   if (opts.body !== undefined) {
     if (opts.body instanceof Blob || typeof opts.body === 'string' && opts.raw) {
       init.body = opts.body;
@@ -76,6 +174,7 @@ async function api(path, opts = {}) {
     }
   }
   const res = await fetch(path, init);
+  observeVersionResponse(res);
   if (res.status === 204) return null;
   const text = await res.text();
   let data = null;
@@ -356,78 +455,84 @@ async function renderSettings() {
         <div class="settings-head">
           <div>
             <h2>設定</h2>
-            <p class="muted">アカウントとパスキーを管理します。</p>
+            <p class="muted">アプリの設定を管理します。</p>
           </div>
           <a href="#/" class="back-link" id="settings-back">← 蔵書一覧へ戻る</a>
         </div>
-        <section class="settings-section" aria-labelledby="account-heading">
-          <h3 id="account-heading">アカウント</h3>
-          <dl class="info-list">
-            <div><dt>ユーザー名</dt><dd id="settings-username">${esc(state.me.username || '')}</dd></div>
-          </dl>
+        <div class="settings-tabs" role="tablist" aria-label="設定">
+          <button type="button" class="settings-tab" id="settings-tab-general" role="tab" aria-selected="true" aria-controls="settings-panel-general" data-settings-tab="general" tabindex="0">一般</button>
+          <button type="button" class="settings-tab" id="settings-tab-passkeys" role="tab" aria-selected="false" aria-controls="settings-panel-passkeys" data-settings-tab="passkeys" tabindex="-1">パスキー</button>
+          <button type="button" class="settings-tab" id="settings-tab-license" role="tab" aria-selected="false" aria-controls="settings-panel-license" data-settings-tab="license" tabindex="-1">ライセンス表記</button>
+        </div>
+        <section class="settings-panel" id="settings-panel-general" role="tabpanel" aria-labelledby="settings-tab-general" tabindex="0">
+          <section class="settings-section" aria-labelledby="editor-heading">
+            <h3 id="editor-heading">エディタ</h3>
+            <label for="settings-default-text-font">テキストの既定フォント</label>
+            <select id="settings-default-text-font" style="max-width:260px">
+              <option value="sans">Noto Sans</option>
+              <option value="serif">Noto Serif</option>
+            </select>
+          </section>
         </section>
-        <section class="settings-section" aria-labelledby="editor-heading">
-          <h3 id="editor-heading">エディタ</h3>
-          <label for="settings-default-text-font">テキストの既定フォント</label>
-          <select id="settings-default-text-font" style="max-width:260px">
-            <option value="sans">Noto Sans</option>
-            <option value="serif">Noto Serif</option>
-          </select>
+        <section class="settings-panel" id="settings-panel-passkeys" role="tabpanel" aria-labelledby="settings-tab-passkeys" tabindex="0" hidden>
+          <section class="settings-section" aria-labelledby="account-heading">
+            <h3 id="account-heading">アカウント</h3>
+            <dl class="info-list">
+              <div><dt>ユーザー名</dt><dd id="settings-username">${esc(state.me.username || '')}</dd></div>
+            </dl>
+          </section>
+          <section class="settings-section" aria-labelledby="passkeys-heading">
+            <h3 id="passkeys-heading">パスキー</h3>
+            <div id="passkey-list">${passkeyListHtml(passkeys)}</div>
+            <form id="passkey-form" class="passkey-add">
+              <label for="passkey-label">新しいパスキーの名前</label>
+              <div class="row">
+                <input id="passkey-label" type="text" placeholder="例: この端末" maxlength="100">
+                <button id="register-passkey" type="submit" class="primary">パスキーを追加</button>
+              </div>
+            </form>
+            <div class="error" id="passkey-error" role="alert"></div>
+            <div class="muted" id="passkey-status" role="status"></div>
+          </section>
         </section>
-        <section class="settings-section" aria-labelledby="license-heading">
-          <details class="license-details" id="license-details">
-            <summary id="license-heading">ライセンス表記</summary>
-            <div class="license-sections">
-              <section class="license-section" aria-labelledby="license-noto-sans-heading">
-                <h4 id="license-noto-sans-heading">Noto Sans JP</h4>
-                <div class="license-meta">
-                  <div class="license-meta-info">Copyright 2014-2021 Adobe (http://www.adobe.com/), with Reserved Font Name 'Source' · SIL Open Font License 1.1</div>
-                  <div class="license-meta-links">
-                    <a href="https://github.com/google/fonts/blob/d50d12f162efc7bde4ce60f64b03949c56c9f317/ofl/notosansjp/OFL.txt" target="_blank" rel="noopener noreferrer">元ファイル</a>
-                    <a href="/licenses/OFL-NotoSansJP.txt" target="_blank" rel="noopener">OFL-NotoSansJP.txt</a>
-                    <a href="/fonts/OFL-NotoSansJP.txt" target="_blank" rel="noopener">イメージ同梱</a>
-                  </div>
+        <section class="settings-panel" id="settings-panel-license" role="tabpanel" aria-labelledby="settings-tab-license" tabindex="0" hidden>
+          <div class="license-sections">
+            <section class="license-section" aria-labelledby="license-noto-sans-heading">
+              <h4 id="license-noto-sans-heading">Noto Sans JP</h4>
+              <div class="license-meta">
+                <div class="license-meta-info">Copyright 2014-2021 Adobe (http://www.adobe.com/), with Reserved Font Name 'Source' · SIL Open Font License 1.1</div>
+                <div class="license-meta-links">
+                  <a href="https://github.com/google/fonts/blob/d50d12f162efc7bde4ce60f64b03949c56c9f317/ofl/notosansjp/OFL.txt" target="_blank" rel="noopener noreferrer">元ファイル</a>
+                  <a href="/licenses/OFL-NotoSansJP.txt" target="_blank" rel="noopener">OFL-NotoSansJP.txt</a>
+                  <a href="/fonts/OFL-NotoSansJP.txt" target="_blank" rel="noopener">イメージ同梱</a>
                 </div>
-                <pre class="license-text" id="license-noto-sans" data-license-url="/licenses/OFL-NotoSansJP.txt" tabindex="0" aria-label="Noto Sans JP の SIL Open Font License 1.1 全文">読み込み中…</pre>
-              </section>
-              <section class="license-section" aria-labelledby="license-noto-serif-heading">
-                <h4 id="license-noto-serif-heading">Noto Serif JP</h4>
-                <div class="license-meta">
-                  <div class="license-meta-info">Copyright 2012 Google Inc. All Rights Reserved. · SIL Open Font License 1.1</div>
-                  <div class="license-meta-links">
-                    <a href="https://github.com/google/fonts/blob/d50d12f162efc7bde4ce60f64b03949c56c9f317/ofl/notoserifjp/OFL.txt" target="_blank" rel="noopener noreferrer">元ファイル</a>
-                    <a href="/licenses/OFL-NotoSerifJP.txt" target="_blank" rel="noopener">OFL-NotoSerifJP.txt</a>
-                    <a href="/fonts/OFL-NotoSerifJP.txt" target="_blank" rel="noopener">イメージ同梱</a>
-                  </div>
+              </div>
+              <pre class="license-text" id="license-noto-sans" data-license-url="/licenses/OFL-NotoSansJP.txt" tabindex="0" aria-label="Noto Sans JP の SIL Open Font License 1.1 全文">読み込み中…</pre>
+            </section>
+            <section class="license-section" aria-labelledby="license-noto-serif-heading">
+              <h4 id="license-noto-serif-heading">Noto Serif JP</h4>
+              <div class="license-meta">
+                <div class="license-meta-info">Copyright 2012 Google Inc. All Rights Reserved. · SIL Open Font License 1.1</div>
+                <div class="license-meta-links">
+                  <a href="https://github.com/google/fonts/blob/d50d12f162efc7bde4ce60f64b03949c56c9f317/ofl/notoserifjp/OFL.txt" target="_blank" rel="noopener noreferrer">元ファイル</a>
+                  <a href="/licenses/OFL-NotoSerifJP.txt" target="_blank" rel="noopener">OFL-NotoSerifJP.txt</a>
+                  <a href="/fonts/OFL-NotoSerifJP.txt" target="_blank" rel="noopener">イメージ同梱</a>
                 </div>
-                <pre class="license-text" id="license-noto-serif" data-license-url="/licenses/OFL-NotoSerifJP.txt" tabindex="0" aria-label="Noto Serif JP の SIL Open Font License 1.1 全文">読み込み中…</pre>
-              </section>
-              <section class="license-section" aria-labelledby="license-agpl-heading">
-                <h4 id="license-agpl-heading">nekono-library</h4>
-                <div class="license-meta">
-                  <div class="license-meta-info">GNU Affero General Public License v3.0（AGPL-3.0）</div>
-                  <div class="license-meta-links">
-                    <a href="https://github.com/nananek/nekono-library" target="_blank" rel="noopener noreferrer">リポジトリ</a>
-                    <a href="/licenses/AGPL-3.0.txt" target="_blank" rel="noopener">AGPL-3.0.txt</a>
-                  </div>
+              </div>
+              <pre class="license-text" id="license-noto-serif" data-license-url="/licenses/OFL-NotoSerifJP.txt" tabindex="0" aria-label="Noto Serif JP の SIL Open Font License 1.1 全文">読み込み中…</pre>
+            </section>
+            <section class="license-section" aria-labelledby="license-agpl-heading">
+              <h4 id="license-agpl-heading">nekono-library</h4>
+              <div class="license-meta">
+                <div class="license-meta-info">GNU Affero General Public License v3.0（AGPL-3.0）</div>
+                <div class="license-meta-links">
+                  <a href="https://github.com/nananek/nekono-library" target="_blank" rel="noopener noreferrer">リポジトリ</a>
+                  <a href="/licenses/AGPL-3.0.txt" target="_blank" rel="noopener">AGPL-3.0.txt</a>
                 </div>
-                <pre class="license-text" id="license-agpl" data-license-url="/licenses/AGPL-3.0.txt" tabindex="0" aria-label="GNU Affero General Public License v3.0 全文">読み込み中…</pre>
-              </section>
-            </div>
-          </details>
-        </section>
-        <section class="settings-section" aria-labelledby="passkeys-heading">
-          <h3 id="passkeys-heading">パスキー</h3>
-          <div id="passkey-list">${passkeyListHtml(passkeys)}</div>
-          <form id="passkey-form" class="passkey-add">
-            <label for="passkey-label">新しいパスキーの名前</label>
-            <div class="row">
-              <input id="passkey-label" type="text" placeholder="例: この端末" maxlength="100">
-              <button id="register-passkey" type="submit" class="primary">パスキーを追加</button>
-            </div>
-          </form>
-          <div class="error" id="passkey-error" role="alert"></div>
-          <div class="muted" id="passkey-status" role="status"></div>
+              </div>
+              <pre class="license-text" id="license-agpl" data-license-url="/licenses/AGPL-3.0.txt" tabindex="0" aria-label="GNU Affero General Public License v3.0 全文">読み込み中…</pre>
+            </section>
+          </div>
         </section>
       </div>
     </main>`;
@@ -437,29 +542,53 @@ async function renderSettings() {
     defaultFontSelect.value = loadDefaultTextFont();
     defaultFontSelect.addEventListener('change', () => saveDefaultTextFont(defaultFontSelect.value));
   }
-  const licenseDetails = document.getElementById('license-details');
-  if (licenseDetails) {
-    const loadLicenseTexts = async () => {
-      if (licenseDetails.dataset.loaded === '1' || licenseDetails.dataset.loading === '1') return;
-      licenseDetails.dataset.loading = '1';
-      const blocks = Array.from(licenseDetails.querySelectorAll('.license-text[data-license-url]'));
-      await Promise.all(blocks.map(async (pre) => {
-        try {
-          const res = await fetch(pre.dataset.licenseUrl, { credentials: 'same-origin' });
-          if (!res.ok) throw new Error(`HTTP ${res.status}`);
-          pre.textContent = await res.text();
-        } catch (e) {
-          pre.textContent = `ライセンス文を読み込めませんでした: ${e.message || e}`;
-        }
-      }));
-      licenseDetails.dataset.loading = '';
-      licenseDetails.dataset.loaded = '1';
-    };
-    licenseDetails.addEventListener('toggle', () => {
-      if (licenseDetails.open) loadLicenseTexts();
+  const licensePanel = document.getElementById('settings-panel-license');
+  let licenseLoadStarted = false;
+  let licenseLoaded = false;
+  const loadLicenseTexts = async () => {
+    if (!licensePanel || licenseLoadStarted) return;
+    licenseLoadStarted = true;
+    const blocks = Array.from(licensePanel.querySelectorAll('.license-text[data-license-url]'));
+    await Promise.all(blocks.map(async (pre) => {
+      try {
+        const res = await fetch(pre.dataset.licenseUrl, { credentials: 'same-origin' });
+        observeVersionResponse(res);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        pre.textContent = await res.text();
+      } catch (e) {
+        pre.textContent = `ライセンス文を読み込めませんでした: ${e.message || e}`;
+      }
+    }));
+    licenseLoaded = true;
+  };
+  const settingsTabs = Array.from(document.querySelectorAll('[role="tab"][data-settings-tab]'));
+  const selectSettingsTab = (name, { focus = false } = {}) => {
+    const selectedTab = settingsTabs.find((tab) => tab.dataset.settingsTab === name) || settingsTabs[0];
+    if (!selectedTab) return;
+    for (const tab of settingsTabs) {
+      const selected = tab === selectedTab;
+      tab.setAttribute('aria-selected', String(selected));
+      tab.tabIndex = selected ? 0 : -1;
+      const panel = document.getElementById(tab.getAttribute('aria-controls') || '');
+      if (panel) panel.hidden = !selected;
+    }
+    if (focus) selectedTab.focus();
+    if (selectedTab.dataset.settingsTab === 'license' && !licenseLoaded) void loadLicenseTexts();
+  };
+  settingsTabs.forEach((tab, index) => {
+    tab.addEventListener('click', () => selectSettingsTab(tab.dataset.settingsTab));
+    tab.addEventListener('keydown', (ev) => {
+      let nextIndex = -1;
+      if (ev.key === 'ArrowRight') nextIndex = (index + 1) % settingsTabs.length;
+      else if (ev.key === 'ArrowLeft') nextIndex = (index - 1 + settingsTabs.length) % settingsTabs.length;
+      else if (ev.key === 'Home') nextIndex = 0;
+      else if (ev.key === 'End') nextIndex = settingsTabs.length - 1;
+      if (nextIndex < 0) return;
+      ev.preventDefault();
+      selectSettingsTab(settingsTabs[nextIndex].dataset.settingsTab, { focus: true });
     });
-    if (licenseDetails.open) loadLicenseTexts();
-  }
+  });
+  selectSettingsTab('general');
   const errorEl = document.getElementById('passkey-error');
   const statusEl = document.getElementById('passkey-status');
   const renderList = () => {
@@ -1102,6 +1231,7 @@ function openUploadModal(file) {
         const res = await fetch(`/api/v1/uploads/${encodeURIComponent(uploadId)}?offset=${offset}`, {
           method: 'PUT', credentials: 'same-origin', body: chunk,
         });
+        observeVersionResponse(res);
         if (!res.ok) {
           const err = await res.json().catch(() => ({}));
           throw new Error(err?.error?.message || `アップロード失敗 (${res.status})`);
@@ -1245,14 +1375,14 @@ function cachePageData(bookId, page, data) {
   }
 }
 
-async function takePageData(bookId, page) {
+async function takePageData(bookId, page, signal) {
   const key = pageDataKey(bookId, page);
   if (pageDataCache.has(key)) {
     const data = pageDataCache.get(key);
     pageDataCache.delete(key);
     return { data, cached: true };
   }
-  const data = await api(`/api/v1/books/${encodeURIComponent(bookId)}/pages/${page}`);
+  const data = await api(`/api/v1/books/${encodeURIComponent(bookId)}/pages/${page}`, { signal });
   return { data, cached: false };
 }
 
@@ -1272,6 +1402,7 @@ function prefetchImage(url, meta) {
   if (existing) return existing;
   const img = new Image();
   img.decoding = 'async';
+  img.fetchPriority = meta.fetchPriority || 'low';
   img.src = url;
   const entry = { ...meta, img };
   pagePrefetchCache.set(url, entry);
@@ -1282,53 +1413,31 @@ function prefetchImage(url, meta) {
   return entry;
 }
 
-function waitForPrefetchImage(entry, signal) {
-  return new Promise((resolve) => {
-    const img = entry.img;
-    if (img.complete) {
-      resolve();
-      return;
-    }
-    let done = false;
-    const finish = () => {
-      if (done) return;
-      done = true;
-      img.removeEventListener('load', finish);
-      img.removeEventListener('error', finish);
-      signal?.removeEventListener('abort', finish);
-      resolve();
-    };
-    img.addEventListener('load', finish, { once: true });
-    img.addEventListener('error', finish, { once: true });
-    signal?.addEventListener('abort', finish, { once: true });
-    if (img.complete) finish();
-  });
-}
-
-async function prefetchAdjacentPages(bookId, page, total, direction, signal) {
+function prefetchAdjacentPages(bookId, page, total, direction, signal) {
   if (!bookId || !(total > 1)) return;
   for (const [url, entry] of pagePrefetchCache) {
     if (entry.bookId !== bookId || Math.abs(entry.page - page) > 2) pagePrefetchCache.delete(url);
   }
   const dir = direction < 0 ? -1 : 1;
-  const primary = [page + dir, page + 2 * dir].filter((idx) => idx >= 0 && idx < total);
-  const opposite = [page - dir, page - 2 * dir].filter((idx) => idx >= 0 && idx < total);
-  const lowOrder = [...primary, ...opposite];
+  const nearDirs = [page + dir, page - dir].filter((idx, i, arr) => idx >= 0 && idx < total && arr.indexOf(idx) === i);
+  const farDirs = [page + 2 * dir, page - 2 * dir].filter((idx, i, arr) => idx >= 0 && idx < total && arr.indexOf(idx) === i && !nearDirs.includes(idx));
+  const lowOrder = [...nearDirs, ...farDirs];
+  const highOrder = nearDirs;
   const base = `/api/v1/books/${encodeURIComponent(bookId)}/pages`;
+  if (signal?.aborted) return;
+  // Issue low-res prefetches in priority order without waiting for earlier
+  // image loads; page data and high-res preloads run concurrently too.
   for (const idx of lowOrder) {
     if (signal?.aborted) return;
-    const url = `${base}/${idx}/image?w=450`;
-    const entry = prefetchImage(url, { bookId, page: idx, quality: 'low' });
-    await waitForPrefetchImage(entry, signal);
+    prefetchImage(`${base}/${idx}/image?w=450`, { bookId, page: idx, quality: 'low', fetchPriority: 'low' });
   }
-  if (signal?.aborted) return;
-  for (const idx of lowOrder) prefetchPageData(bookId, idx, total);
-  const highOrder = [page + dir, page - dir].filter((idx, i, arr) => idx >= 0 && idx < total && arr.indexOf(idx) === i);
+  for (const idx of lowOrder) {
+    if (signal?.aborted) return;
+    prefetchPageData(bookId, idx, total);
+  }
   for (const idx of highOrder) {
     if (signal?.aborted) return;
-    const url = `${base}/${idx}/image?w=1600`;
-    const entry = prefetchImage(url, { bookId, page: idx, quality: 'high' });
-    await waitForPrefetchImage(entry, signal);
+    prefetchImage(`${base}/${idx}/image?w=1600`, { bookId, page: idx, quality: 'high', fetchPriority: 'low' });
   }
 }
 
@@ -1381,6 +1490,7 @@ async function renderViewer(bookId, page) {
   currentViewerUiAbort = viewerUiAc;
   const viewerUiSignal = viewerUiAc.signal;
   let currentPage = page;
+  let targetPage = page;
   let readDirection = 1;
   root.innerHTML = `
     ${viewerTopbarHtml(book.id || bookId, book, openBooks)}
@@ -1537,8 +1647,10 @@ async function renderViewer(bookId, page) {
   }, { signal: viewerUiSignal });
   const go = (n) => {
     if (n < 0 || n >= total) return;
-    if (n !== currentPage) readDirection = n > currentPage ? 1 : -1;
-    location.hash = `#/doc/${encodeURIComponent(bookId)}/${n}`;
+    if (n === targetPage && (n === currentPage || loadingTargetPage === n)) return;
+    const hash = `#/doc/${encodeURIComponent(bookId)}/${n}`;
+    if (location.hash !== hash) location.hash = hash;
+    void loadViewerPage(n);
   };
   let outlineCollapsedState = outlineCollapsed;
   const viewerEl = root.querySelector('.viewer');
@@ -1559,8 +1671,8 @@ async function renderViewer(bookId, page) {
     window.dispatchEvent(new Event('resize'));
   });
   updateOutlineToggle();
-  document.getElementById('prev-btn')?.addEventListener('click', () => go(currentPage - 1));
-  document.getElementById('next-btn')?.addEventListener('click', () => go(currentPage + 1));
+  document.getElementById('prev-btn')?.addEventListener('click', () => go(targetPage - 1));
+  document.getElementById('next-btn')?.addEventListener('click', () => go(targetPage + 1));
   document.getElementById('page-input')?.addEventListener('change', (ev) => {
     const n = parseInt(ev.target.value, 10) - 1;
     if (!Number.isNaN(n)) go(Math.max(0, Math.min(total - 1, n)));
@@ -1697,6 +1809,7 @@ async function renderViewer(bookId, page) {
   let pageAbort = new AbortController();
   let pagePrefetchAbort = new AbortController();
   let pageLoadSeq = 0;
+  let loadingTargetPage = null;
   let currentPageData = pageData;
   let loadingCount = 0;
   let loadingTimer = 0;
@@ -1875,16 +1988,20 @@ async function renderViewer(bookId, page) {
       if (loadingActive) finishLoading();
     }, { once: true });
   };
-  const mountPage = (idx, data, usedCache) => {
-    currentPage = idx;
-    currentPageData = data;
-    if (viewerShell) viewerShell.page = idx;
-    const elements = data.elements || [];
+  function updatePageTargetUI(idx) {
     if (pageIndicatorEl) pageIndicatorEl.textContent = `${idx + 1} / ${total}`;
     if (pageInputEl) pageInputEl.value = String(idx + 1);
     if (prevBtnEl) prevBtnEl.disabled = idx <= 0;
     if (nextBtnEl) nextBtnEl.disabled = idx >= total - 1;
     outlinePageButtons.forEach((btn) => btn.classList.toggle('active', Number(btn.getAttribute('data-page')) === idx));
+  }
+  const mountPage = (idx, data, usedCache) => {
+    currentPage = idx;
+    targetPage = idx;
+    currentPageData = data;
+    if (viewerShell) viewerShell.page = idx;
+    const elements = data.elements || [];
+    updatePageTargetUI(idx);
     pageWidthPt = Number(data?.width_pt) > 0 ? Number(data.width_pt) : 595;
     pageHeightPt = Number(data?.height_pt) > 0 ? Number(data.height_pt) : 842;
     applyLayout();
@@ -1906,7 +2023,7 @@ async function renderViewer(bookId, page) {
         if (viewerShell?.bookId === bookId) viewerShell.tool = tool;
       },
       onSwipePage: (direction) => {
-        const target = currentPage + direction;
+        const target = targetPage + direction;
         if (target >= 0 && target < total) go(target);
       },
     });
@@ -1919,10 +2036,14 @@ async function renderViewer(bookId, page) {
       prefetchAdjacentPages(bookId, idx, total, readDirection, pagePrefetchAbort.signal);
     });
   };
-  const updateViewerPage = async (nextPage) => {
-    if (nextPage < 0 || nextPage >= total || nextPage === currentPage) return;
+  async function loadViewerPage(nextPage) {
+    if (nextPage < 0 || nextPage >= total) return;
+    const prevTarget = targetPage;
+    if (nextPage !== prevTarget) readDirection = nextPage > prevTarget ? 1 : -1;
+    targetPage = nextPage;
+    loadingTargetPage = nextPage;
+    updatePageTargetUI(nextPage);
     const seq = ++pageLoadSeq;
-    readDirection = nextPage > currentPage ? 1 : -1;
     pageAbort.abort();
     pagePrefetchAbort.abort();
     pageAbort = new AbortController();
@@ -1930,9 +2051,10 @@ async function renderViewer(bookId, page) {
     beginLoading();
     let result;
     try {
-      result = await takePageData(bookId, nextPage);
+      result = await takePageData(bookId, nextPage, pageAbort.signal);
     } catch (e) {
       endLoading();
+      if (seq === pageLoadSeq) loadingTargetPage = null;
       if (seq === pageLoadSeq && !viewerUiSignal.aborted && pageErrorEl) {
         pageErrorEl.textContent = 'ページを読み込めませんでした';
         pageErrorEl.classList.remove('hidden');
@@ -1941,7 +2063,13 @@ async function renderViewer(bookId, page) {
     }
     endLoading();
     if (seq !== pageLoadSeq || viewerUiSignal.aborted) return;
+    loadingTargetPage = null;
     mountPage(nextPage, result.data, result.cached);
+  }
+  const updateViewerPage = async (nextPage) => {
+    if (nextPage < 0 || nextPage >= total) return;
+    if (nextPage === targetPage && (nextPage === currentPage || loadingTargetPage === nextPage)) return;
+    await loadViewerPage(nextPage);
   };
   viewerShell = { bookId, page, updatePage: updateViewerPage, tool: 'hand' };
   mountPage(page, currentPageData, false);
@@ -1954,9 +2082,8 @@ async function renderViewer(bookId, page) {
     if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
     const menu = document.getElementById('open-books-menu');
     if (menu && !menu.classList.contains('hidden')) return;
-    const cur = parseHash();
-    if (ev.key === 'ArrowRight' || ev.key === 'PageDown') go(cur.page + 1);
-    if (ev.key === 'ArrowLeft' || ev.key === 'PageUp') go(cur.page - 1);
+    if (ev.key === 'ArrowRight' || ev.key === 'PageDown') go(targetPage + 1);
+    if (ev.key === 'ArrowLeft' || ev.key === 'PageUp') go(targetPage - 1);
   }, { signal: viewerUiSignal });
 }
 
@@ -1968,3 +2095,4 @@ if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => navigator.serviceWorker.register('/sw.js').catch(() => {}));
 }
 boot();
+startVersionWatcher();

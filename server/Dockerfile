@@ -1,6 +1,7 @@
 # syntax=docker/dockerfile:1
 
 FROM golang:1.26-bookworm AS build
+ARG APP_VERSION=dev
 ARG GOPROXY=https://proxy.golang.org,direct
 ARG GOSUMDB=sum.golang.org
 ENV GOPROXY=${GOPROXY} GOSUMDB=${GOSUMDB}
@@ -31,6 +32,8 @@ RUN CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /out/library-server ./c
  && chmod 0775 /out/rootfs/run/library /out/rootfs/var/cache/library
 
 FROM gcr.io/distroless/cc-debian12:latest
+ARG APP_VERSION=dev
+ENV APP_VERSION=${APP_VERSION}
 COPY --from=build --chown=10001:10001 /out/library-server /usr/local/bin/library-server
 COPY --from=build --chown=10001:10001 /out/rootfs/run/ /run/
 COPY --from=build --chown=10001:10001 /out/rootfs/var/ /var/
