@@ -777,8 +777,8 @@ func TestStaticServesPWA(t *testing.T) {
 		t.Fatalf("sw.js status=%d", rr.Code)
 	}
 	sw := rr.Body.String()
-	if !strings.Contains(sw, "nekono-shell-v9") {
-		t.Errorf("sw.js should bump shell cache to v9")
+	if !strings.Contains(sw, "nekono-shell-v10") {
+		t.Errorf("sw.js should bump shell cache to v10")
 	}
 	if !strings.Contains(sw, "networkFirst") || !strings.Contains(sw, "isShellRequest") {
 		t.Errorf("sw.js should serve the app shell network-first")
@@ -786,7 +786,7 @@ func TestStaticServesPWA(t *testing.T) {
 	if strings.Contains(sw, "/pages/") || strings.Contains(sw, "PAGE_IMAGE") {
 		t.Errorf("sw.js must not cache authenticated page images")
 	}
-	for _, want := range []string{"updateViaCache: 'none'", "SHELL_CACHE_PREFIX", "deleteShellCaches"} {
+	for _, want := range []string{"updateViaCache: 'none'", "SHELL_CACHE_PREFIX", "deleteShellCaches", "searchParams.set('_v'", "init.cache = 'no-store'"} {
 		if !strings.Contains(js, want) {
 			t.Errorf("app.js missing service worker update marker %q", want)
 		}

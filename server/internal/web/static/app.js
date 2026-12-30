@@ -125,7 +125,9 @@ async function reloadWithUpdatedShell() {
     }
     await deleteShellCaches();
   } finally {
-    location.reload();
+    const nextUrl = new URL(location.href);
+    nextUrl.searchParams.set('_v', String(Date.now()));
+    location.replace(nextUrl.toString());
   }
 }
 
@@ -202,6 +204,7 @@ async function api(path, opts = {}) {
     headers: { ...(opts.headers || {}) },
   };
   if (opts.signal) init.signal = opts.signal;
+  if ((init.method || 'GET') === 'GET') init.cache = 'no-store';
   if (opts.body !== undefined) {
     if (opts.body instanceof Blob || typeof opts.body === 'string' && opts.raw) {
       init.body = opts.body;
@@ -2929,7 +2932,6 @@ function fetchPageImageBlob(bookId, quality, page) {
   if (quality === 'low') options.priority = 'low';
   const promise = (async () => {
     const res = await fetch(url, options);
-    observeVersionResponse(res);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const blob = await res.blob();
     if (!blob.size) throw new Error('empty page image');
@@ -3233,7 +3235,6 @@ function startHighResPreload(bookId, page, signal, { delayMs = HIGH_RES_PRELOAD_
           signal: fetchController.signal,
           priority: 'high',
         });
-        observeVersionResponse(res);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const chunks = [];
         let total = 0;

@@ -93,11 +93,18 @@ test('reload button clears shell caches, unregisters service worker, and keeps p
 
   await page.evaluate(() => sessionStorage.setItem('e2e-sw-banner-done', '1'));
   await page.unroute('**/*', handler);
+  const reloadRequests: string[] = [];
+  const onReloadRequest = (req: import('@playwright/test').Request) => {
+    if (req.isNavigationRequest()) reloadRequests.push(req.url());
+  };
+  page.on('request', onReloadRequest);
   const reloadButton = page.locator('[data-update-banner] .update-banner-reload');
   await Promise.all([
     page.waitForNavigation({ waitUntil: 'load' }),
     reloadButton.click(),
   ]);
+  page.off('request', onReloadRequest);
+  expect(reloadRequests.some((url) => new URL(url).searchParams.has('_v'))).toBe(true);
 
   await expect(page.locator('meta[name="app-version"]')).toHaveAttribute('content', 'dev');
   await expect(page.locator('#login-form')).toBeVisible();
@@ -124,7 +131,7 @@ test('reload button clears shell caches, unregisters service worker, and keeps p
     };
   });
   expect(after.keys).not.toContain('nekono-shell-v8');
-  expect(after.keys).toContain('nekono-shell-v9');
+  expect(after.keys).toContain('nekono-shell-v10');
   expect(after.keys).toContain('nekono-lowres-pages-v1');
   expect(after.kept).toBe('keep');
   expect(after.oldShellStillCached).toBe(false);
@@ -149,7 +156,7 @@ test('service worker serves shell network-first online and falls back to shell c
   await waitForServiceWorkerControl(page);
 
   await page.evaluate(async () => {
-    const shell = await caches.open('nekono-shell-v9');
+    const shell = await caches.open('nekono-shell-v10');
     await shell.put('/app.js', new Response('window.__STALE_SHELL__ = true;', {
       headers: { 'Content-Type': 'text/javascript' },
     }));
@@ -157,7 +164,7 @@ test('service worker serves shell network-first online and falls back to shell c
   const onlineApp = await page.evaluate(async () => {
     const res = await fetch('/app.js');
     const text = await res.text();
-    const shell = await caches.open('nekono-shell-v9');
+    const shell = await caches.open('nekono-shell-v10');
     const cached = await shell.match('/app.js');
     return {
       stale: text.includes('__STALE_SHELL__'),
