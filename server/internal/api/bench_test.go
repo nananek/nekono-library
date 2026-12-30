@@ -10,7 +10,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -110,5 +112,89 @@ func TestPageImageCanceledRequestDoesNotWriteCache(t *testing.T) {
 	cachePath := filepath.Join(e.srv.cfg.CacheDir, "pages", "cancel_img_w1600.jpg")
 	if _, err := os.Stat(cachePath); !os.IsNotExist(err) {
 		t.Fatalf("canceled request wrote cache file: err=%v", err)
+	}
+}
+
+func TestPageImageCanceledWaiterSkipsQueuedRender(t *testing.T) {
+	e := newTestEnv(t)
+	cookie := e.login(t)
+	bookID := uuid.NewString()
+	e.store.bookByID[bookID] = model.Book{ID: bookID, Title: "Queue", SourceKind: "images", PageCount: 1}
+	e.store.pages[bookID] = map[int]model.Page{
+		0: {BookID: bookID, Idx: 0, WidthPt: 300, HeightPt: 200, BgRef: json.RawMessage(`{"kind":"image","object_key":"assets/queue"}`)},
+	}
+	imgData := testJPEG(t, 1600, 1200)
+	if err := e.blobs.Put(context.Background(), "assets/queue", bytes.NewReader(imgData), int64(len(imgData)), "image/jpeg"); err != nil {
+		t.Fatal(err)
+	}
+	e.srv.pageRenderSem = make(chan struct{}, 1)
+	firstStarted := make(chan struct{})
+	unblockFirst := make(chan struct{})
+	var renderCalls atomic.Int32
+	e.srv.renderPageData = func(ctx context.Context, data []byte, width int) ([]byte, error) {
+		if renderCalls.Add(1) == 1 {
+			close(firstStarted)
+			select {
+			case <-unblockFirst:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		return renderImageJPEG(ctx, data, width)
+	}
+
+	firstDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		req := httptest.NewRequest("GET", "/api/v1/books/"+bookID+"/pages/0/image?w=1600", nil)
+		req.Header.Set("Cookie", cookie)
+		rr := httptest.NewRecorder()
+		e.srv.ServeHTTP(rr, req)
+		firstDone <- rr
+	}()
+	select {
+	case <-firstStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first render did not start")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	secondDone := make(chan struct{}, 1)
+	go func() {
+		req := httptest.NewRequest("GET", "/api/v1/books/"+bookID+"/pages/0/image?w=450", nil).WithContext(ctx)
+		req.Header.Set("Cookie", cookie)
+		rr := httptest.NewRecorder()
+		e.srv.ServeHTTP(rr, req)
+		secondDone <- struct{}{}
+	}()
+	time.Sleep(100 * time.Millisecond)
+	select {
+	case <-secondDone:
+		t.Fatal("queued request returned before its slot was available")
+	default:
+	}
+	cancel()
+	select {
+	case <-secondDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("canceled queued request did not return")
+	}
+	if got := renderCalls.Load(); got != 1 {
+		t.Fatalf("canceled queued request called render: calls=%d", got)
+	}
+	if _, err := os.Stat(filepath.Join(e.srv.cfg.CacheDir, "pages", "queue_img_w450.jpg")); !os.IsNotExist(err) {
+		t.Fatalf("canceled queued request wrote cache file: err=%v", err)
+	}
+
+	close(unblockFirst)
+	select {
+	case rr := <-firstDone:
+		if rr.Code != http.StatusOK {
+			t.Fatalf("first render status=%d body=%s", rr.Code, rr.Body.String())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("first render did not finish")
+	}
+	if got := renderCalls.Load(); got != 1 {
+		t.Fatalf("unexpected render calls=%d", got)
 	}
 }

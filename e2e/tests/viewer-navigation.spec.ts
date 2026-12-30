@@ -59,7 +59,7 @@ test('parallel prefetch, hand tool lifecycle, rapid next/prev navigation with an
   await page.addInitScript(() => {
     Object.defineProperty(navigator, 'connection', {
       configurable: true,
-      value: { saveData: true, effectiveType: '2g', downlink: 0.2 },
+      value: { saveData: false, effectiveType: '4g', downlink: 10 },
     });
   });
   await login(page);
@@ -77,7 +77,7 @@ test('parallel prefetch, hand tool lifecycle, rapid next/prev navigation with an
   });
 
   // Hold adjacent page images and verify low-res (±1/±2) prefetches start
-  // concurrently, while slow connections do not prefetch adjacent high-res images.
+  // concurrently, while adjacent high-res prefetching stays disabled even on a fast connection.
   let releasePrefetch!: () => void;
   const prefetchGate = new Promise<void>((resolve) => { releasePrefetch = resolve; });
   const seenPrefetchImages = new Set<string>();

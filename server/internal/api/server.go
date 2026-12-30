@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -70,14 +71,16 @@ type Store interface {
 }
 
 type Server struct {
-	cfg      config.Config
-	store    Store
-	auth     *auth.Service
-	blobs    storage.BlobStore
-	searcher search.Searcher
-	hub      *events.Hub
-	mux      *http.ServeMux
-	static   fs.FS
+	cfg            config.Config
+	store          Store
+	auth           *auth.Service
+	blobs          storage.BlobStore
+	searcher       search.Searcher
+	hub            *events.Hub
+	mux            *http.ServeMux
+	static         fs.FS
+	pageRenderSem  chan struct{}
+	renderPageData func(context.Context, []byte, int) ([]byte, error)
 }
 
 type Options struct {
@@ -90,9 +93,15 @@ type Options struct {
 }
 
 func New(opts Options) *Server {
+	renderSlots := runtime.GOMAXPROCS(0) / 2
+	if renderSlots < 1 {
+		renderSlots = 1
+	}
 	s := &Server{
 		cfg: opts.Config, store: opts.Store, auth: opts.Auth, blobs: opts.Blobs,
 		searcher: opts.Searcher, hub: opts.Hub, mux: http.NewServeMux(),
+		pageRenderSem:  make(chan struct{}, renderSlots),
+		renderPageData: renderImageJPEG,
 	}
 	s.static = web.FS()
 	if s.cfg.DevStaticDir != "" {
@@ -1432,7 +1441,7 @@ func (s *Server) handlePageImage(w http.ResponseWriter, r *http.Request, _ model
 	cachePath := filepath.Join(cacheDir, cacheKey)
 	data, err := os.ReadFile(cachePath)
 	cacheDur := time.Since(cacheStart)
-	var readDur, renderDur time.Duration
+	var readDur, queueDur, renderDur time.Duration
 	if err != nil || len(data) == 0 {
 		switch ref.Kind {
 		case "image":
@@ -1456,9 +1465,16 @@ func (s *Server) handlePageImage(w http.ResponseWriter, r *http.Request, _ model
 			if r.Context().Err() != nil {
 				return
 			}
+			queueStart := time.Now()
+			releaseRender, err := s.acquirePageRenderSlot(r.Context())
+			queueDur = time.Since(queueStart)
+			if err != nil {
+				return
+			}
 			renderStart := time.Now()
-			data, err = renderImageJPEG(r.Context(), src, wPx)
+			data, err = s.renderPageData(r.Context(), src, wPx)
 			renderDur = time.Since(renderStart)
+			releaseRender()
 			if err != nil {
 				if r.Context().Err() != nil {
 					return
@@ -1485,17 +1501,37 @@ func (s *Server) handlePageImage(w http.ResponseWriter, r *http.Request, _ model
 	w.Header().Set("Content-Type", "image/jpeg")
 	w.Header().Set("ETag", etag)
 	w.Header().Set("Cache-Control", cacheControl)
-	w.Header().Set("Server-Timing", fmt.Sprintf("total;dur=%.2f, db;dur=%.2f, cache;dur=%.2f, read;dur=%.2f, render;dur=%.2f",
+	w.Header().Set("Server-Timing", fmt.Sprintf("total;dur=%.2f, db;dur=%.2f, cache;dur=%.2f, read;dur=%.2f, queue;dur=%.2f, render;dur=%.2f",
 		float64(time.Since(started).Microseconds())/1000,
 		float64(dbDur.Microseconds())/1000,
 		float64(cacheDur.Microseconds())/1000,
 		float64(readDur.Microseconds())/1000,
+		float64(queueDur.Microseconds())/1000,
 		float64(renderDur.Microseconds())/1000))
 	if r.Header.Get("If-None-Match") == etag {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
 	_, _ = w.Write(data)
+}
+
+func (s *Server) acquirePageRenderSlot(ctx context.Context) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if s.pageRenderSem == nil {
+		return func() {}, nil
+	}
+	select {
+	case s.pageRenderSem <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-s.pageRenderSem
+			return nil, err
+		}
+		return func() { <-s.pageRenderSem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 func (s *Server) readBlob(ctx context.Context, key string) ([]byte, error) {

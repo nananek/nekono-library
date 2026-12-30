@@ -103,6 +103,9 @@ def main() -> None:
     many = build_pdf([f"Rapid page {i + 1}" for i in range(8)])
     (HERE / "many-pages.pdf").write_bytes(many)
 
+    twenty = build_pdf([f"Rapid page {i + 1}" for i in range(20)])
+    (HERE / "twenty-pages.pdf").write_bytes(twenty)
+
     evict_b = build_pdf([f"Eviction book B page {i + 1}" for i in range(2)])
     (HERE / "evict-b.pdf").write_bytes(evict_b)
 

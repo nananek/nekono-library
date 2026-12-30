@@ -34,9 +34,33 @@ async function uploadBook(page: Page, title: string) {
   return decodeURIComponent(page.url().match(/#\/doc\/([^/]+)/)![1]);
 }
 
-async function dispatchPointer(page: Page, type: string, opts: { pointerType: string; pointerId: number; x: number; y: number; pressure?: number }) {
-  await page.locator('#annot-drawing').evaluate((el, ev) => {
+async function dispatchPointerOn(page: Page, selector: string, type: string, opts: { pointerType: string; pointerId: number; x: number; y: number; pressure?: number }) {
+  await page.locator(selector).evaluate((el, ev) => {
     el.dispatchEvent(new PointerEvent(ev.type, {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      pointerId: ev.pointerId,
+      pointerType: ev.pointerType,
+      isPrimary: true,
+      button: 0,
+      buttons: ev.type === 'pointerup' ? 0 : 1,
+      clientX: ev.x,
+      clientY: ev.y,
+      pressure: ev.pressure ?? 0.5,
+      tiltX: 0,
+      tiltY: 0,
+    }));
+  }, { type, ...opts });
+}
+
+async function dispatchPointer(page: Page, type: string, opts: { pointerType: string; pointerId: number; x: number; y: number; pressure?: number }) {
+  await dispatchPointerOn(page, '#annot-drawing', type, opts);
+}
+
+async function dispatchWindowPointer(page: Page, type: string, opts: { pointerType: string; pointerId: number; x: number; y: number; pressure?: number }) {
+  await page.evaluate((ev) => {
+    window.dispatchEvent(new PointerEvent(ev.type, {
       bubbles: true,
       cancelable: true,
       composed: true,
@@ -221,6 +245,113 @@ test('stylus priority blocks touch drawing after pen input while keeping hand ge
   const box2 = (await canvas.boundingBox())!;
   await drawGesture(page, 'touch', 401, { x: box2.x + box2.width * 0.2, y: box2.y + box2.height * 0.88 }, { x: box2.x + box2.width * 0.4, y: box2.y + box2.height * 0.9 });
   await expect(count).toHaveAttribute('data-count', '4');
+
+  await page.request.delete(`${BASE_URL}/api/v1/books/${encodeURIComponent(bookId)}`);
+});
+
+test('stale palm touches do not block single-finger hand gestures and two-finger pinch still works', async ({ page }) => {
+  test.setTimeout(120_000);
+  await login(page);
+  const bookId = await uploadBook(page, 'Palm Touch Recovery Book');
+  const canvas = page.locator('#annot-drawing');
+  const stage = page.locator('#page-stage');
+  const zoom = page.locator('#zoom-indicator');
+  const toolbar = page.locator('#annot-toolbar');
+  const box = (await canvas.boundingBox())!;
+  const p = (fx: number, fy: number) => ({ x: box.x + box.width * fx, y: box.y + box.height * fy });
+
+  const panWithSingleTouch = async (pointerId: number) => {
+    await page.click('#zoom-fit-btn');
+    await page.click('#zoom-in-btn');
+    await page.click('#zoom-in-btn');
+    await page.waitForTimeout(150);
+    const before = await stage.evaluate((el) => ({ left: el.scrollLeft, top: el.scrollTop }));
+    const zoomBefore = await zoom.textContent();
+    const start = p(0.6, 0.7);
+    await dispatchPointerOn(page, '#annot-drawing', 'pointerdown', { pointerType: 'touch', pointerId, ...start });
+    for (let i = 1; i <= 5; i++) {
+      await dispatchPointerOn(page, '#annot-drawing', 'pointermove', {
+        pointerType: 'touch',
+        pointerId,
+        x: start.x - i * 18,
+        y: start.y - i * 12,
+      });
+      await page.waitForTimeout(12);
+    }
+    await dispatchPointerOn(page, '#annot-drawing', 'pointerup', { pointerType: 'touch', pointerId, x: start.x - 90, y: start.y - 60 });
+    const after = await stage.evaluate((el) => ({ left: el.scrollLeft, top: el.scrollTop }));
+    expect(after.left).toBeGreaterThan(before.left);
+    expect(after.top).toBeGreaterThan(before.top);
+    expect(await zoom.textContent()).toBe(zoomBefore);
+  };
+
+  // Pen down without pointerup, palm touches on the stage (including one with
+  // omitted pointerup), then tool switch to hand: one-finger pan must work.
+  await page.click('button[data-tool="pen"]');
+  await dispatchPointer(page, 'pointerdown', { pointerType: 'pen', pointerId: 901, ...p(0.3, 0.4) });
+  await dispatchPointer(page, 'pointermove', { pointerType: 'pen', pointerId: 901, ...p(0.4, 0.42) });
+  const stageBox = (await stage.boundingBox())!;
+  const palm = { x: stageBox.x + stageBox.width * 0.5, y: stageBox.y + stageBox.height * 0.5 };
+  await dispatchPointerOn(page, '#page-stage', 'pointerdown', { pointerType: 'touch', pointerId: 902, ...palm });
+  await dispatchWindowPointer(page, 'pointerup', { pointerType: 'touch', pointerId: 902, ...palm });
+  await dispatchPointerOn(page, '#page-stage', 'pointerdown', { pointerType: 'touch', pointerId: 903, ...palm });
+  await page.click('button[data-tool="hand"]');
+  await expect(toolbar).toHaveAttribute('data-active-tool', 'hand');
+  await panWithSingleTouch(601);
+
+  // A palm touch added to stage tracking is removed when pointerup is received
+  // on window instead of the stage; the next single touch must pan, not pinch.
+  await page.waitForTimeout(350);
+  await dispatchPointerOn(page, '#page-stage', 'pointerdown', { pointerType: 'touch', pointerId: 904, ...palm });
+  await dispatchWindowPointer(page, 'pointerup', { pointerType: 'touch', pointerId: 904, ...palm });
+  await panWithSingleTouch(905);
+
+  // Losing pointerup is recovered by blur and by tool switches.
+  await page.waitForTimeout(350);
+  await dispatchPointerOn(page, '#page-stage', 'pointerdown', { pointerType: 'touch', pointerId: 906, ...palm });
+  await page.evaluate(() => window.dispatchEvent(new Event('blur')));
+  await panWithSingleTouch(907);
+
+  await page.waitForTimeout(350);
+  await dispatchPointerOn(page, '#page-stage', 'pointerdown', { pointerType: 'touch', pointerId: 908, ...palm });
+  await page.click('button[data-tool="pen"]');
+  await page.click('button[data-tool="hand"]');
+  await expect(toolbar).toHaveAttribute('data-active-tool', 'hand');
+  await panWithSingleTouch(909);
+
+  // Single-finger touch in hand mode does not enter pinch state and can swipe pages.
+  await page.click('#zoom-fit-btn');
+  const swipeY = p(0.5, 0.5).y;
+  await dispatchPointer(page, 'pointerdown', { pointerType: 'touch', pointerId: 910, ...p(0.75, 0.5) });
+  for (let i = 1; i <= 6; i++) {
+    await dispatchPointer(page, 'pointermove', {
+      pointerType: 'touch',
+      pointerId: 910,
+      x: p(0.75 - i * 0.08, 0.5).x,
+      y: swipeY,
+    });
+    await page.waitForTimeout(12);
+  }
+  await dispatchPointer(page, 'pointerup', { pointerType: 'touch', pointerId: 910, ...p(0.25, 0.5) });
+  await expect(page.locator('#page-input')).toHaveValue('2', { timeout: 10_000 });
+  await expect(page.locator('#page-image')).toHaveAttribute('data-high-src', /\/pages\/1\/image\?w=1600$/, { timeout: 15_000 });
+
+  // Two-finger pinch still zooms.
+  await page.click('#zoom-fit-btn');
+  const zoomBefore = Number((await zoom.textContent())?.replace('%', '') || 0);
+  const canvasBox = (await page.locator('#annot-drawing').boundingBox())!;
+  const center = { x: canvasBox.x + canvasBox.width / 2, y: canvasBox.y + canvasBox.height / 2 };
+  await dispatchPointerOn(page, '#page-stage', 'pointerdown', { pointerType: 'touch', pointerId: 1001, x: center.x - 35, y: center.y });
+  await dispatchPointerOn(page, '#page-stage', 'pointerdown', { pointerType: 'touch', pointerId: 1002, x: center.x + 35, y: center.y });
+  for (let i = 1; i <= 5; i++) {
+    await dispatchPointerOn(page, '#page-stage', 'pointermove', { pointerType: 'touch', pointerId: 1001, x: center.x - 35 - i * 12, y: center.y });
+    await dispatchPointerOn(page, '#page-stage', 'pointermove', { pointerType: 'touch', pointerId: 1002, x: center.x + 35 + i * 12, y: center.y });
+    await page.waitForTimeout(16);
+  }
+  await dispatchWindowPointer(page, 'pointerup', { pointerType: 'touch', pointerId: 1001, x: center.x - 95, y: center.y });
+  await dispatchWindowPointer(page, 'pointerup', { pointerType: 'touch', pointerId: 1002, x: center.x + 95, y: center.y });
+  await expect.poll(async () => Number((await zoom.textContent())?.replace('%', '') || 0)).toBeGreaterThan(zoomBefore);
+  await page.click('#zoom-fit-btn');
 
   await page.request.delete(`${BASE_URL}/api/v1/books/${encodeURIComponent(bookId)}`);
 });
