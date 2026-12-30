@@ -86,12 +86,14 @@ test('rapid page clicks only request the final high-res image and show cached lo
   const highPattern = new RegExp(`/books/${encodeURIComponent(bookId)}/pages/\\d+/image\\?w=1600$`);
   const image = page.locator('#page-image');
 
+  const decodedFinals = new Set<number>();
   for (const clicks of [5, 10, 20]) {
     await jumpToFirstPage(page);
     await page.waitForTimeout(250);
     highRequests.length = 0;
     lowRequests.length = 0;
     const finalPage = Math.min(clicks, 7);
+    const alreadyDecoded = decodedFinals.has(finalPage);
     let releaseHigh!: () => void;
     const highGate = new Promise<void>((resolve) => { releaseHigh = resolve; });
     const holdHigh = async (route: Route) => {
@@ -107,14 +109,21 @@ test('rapid page clicks only request the final high-res image and show cached lo
       await expect(page.locator('#page-indicator')).toHaveText(`${finalPage + 1} / 8`);
       await expect(page.locator('#page-input')).toHaveValue(String(finalPage + 1));
       await expect.poll(() => new URL(page.url()).hash).toBe(`#/doc/${bookId}/${finalPage}`);
-      await expect(image).toHaveAttribute('data-quality', 'low');
-      await expect.poll(() => image.evaluate((el: HTMLImageElement) => el.naturalWidth)).toBe(450);
-      await expect.poll(() => highRequests.length).toBe(1);
-      await page.waitForTimeout(120);
-      expect(highRequests).toHaveLength(1);
-      expect(highRequests[0]).toContain(`/pages/${finalPage}/image?w=1600`);
-      expect(lowRequests).toEqual([]);
-      releaseHigh();
+      if (alreadyDecoded) {
+        await expect(image).toHaveAttribute('data-quality', 'high');
+        await expect.poll(() => highRequests.length).toBe(0);
+        expect(lowRequests).toEqual([]);
+      } else {
+        await expect(image).toHaveAttribute('data-quality', 'low');
+        await expect.poll(() => image.evaluate((el: HTMLImageElement) => el.naturalWidth)).toBe(450);
+        await expect.poll(() => highRequests.length).toBe(1);
+        await page.waitForTimeout(120);
+        expect(highRequests).toHaveLength(1);
+        expect(highRequests[0]).toContain(`/pages/${finalPage}/image?w=1600`);
+        expect(lowRequests).toEqual([]);
+        decodedFinals.add(finalPage);
+        releaseHigh();
+      }
     } finally {
       releaseHigh();
       await page.unroute(highPattern, holdHigh);
