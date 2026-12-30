@@ -1380,78 +1380,82 @@ async function renderViewer(bookId, page) {
         </div>
       </aside>
       <main class="viewer-main">
-        <div class="annot-toolbar" id="annot-toolbar" role="toolbar" aria-label="注釈ツール">
-          <div class="annot-tool-group annot-tools" role="group" aria-label="ツール">
-            <button type="button" class="annot-tool active" data-tool="pen" aria-label="ペン" title="ペン" aria-pressed="true">${ICON.pen}</button>
-            <button type="button" class="annot-tool" data-tool="marker" aria-label="マーカー" title="マーカー" aria-pressed="false">${ICON.marker}</button>
-            <button type="button" class="annot-tool" data-tool="text" aria-label="テキスト" title="テキスト" aria-pressed="false">${ICON.text}</button>
-            <button type="button" class="annot-tool" data-tool="eraser" aria-label="消しゴム" title="消しゴム" aria-pressed="false">${ICON.eraser}</button>
-            <button type="button" class="annot-tool" data-tool="hand" aria-label="手のひらモード" title="手のひらモード" aria-pressed="false">${ICON.hand}</button>
+        <div class="viewer-toolrow" id="viewer-toolrow">
+          <div class="annot-toolbar" id="annot-toolbar" role="toolbar" aria-label="注釈ツール">
+            <div class="annot-tool-group annot-tools" role="group" aria-label="ツール">
+              <button type="button" class="annot-tool" data-tool="pen" aria-label="ペン" title="ペン" aria-pressed="false">${ICON.pen}</button>
+              <button type="button" class="annot-tool" data-tool="marker" aria-label="マーカー" title="マーカー" aria-pressed="false">${ICON.marker}</button>
+              <button type="button" class="annot-tool" data-tool="text" aria-label="テキスト" title="テキスト" aria-pressed="false">${ICON.text}</button>
+              <button type="button" class="annot-tool" data-tool="eraser" aria-label="消しゴム" title="消しゴム" aria-pressed="false">${ICON.eraser}</button>
+              <button type="button" class="annot-tool active" data-tool="hand" aria-label="手のひらモード" title="手のひらモード" aria-pressed="true">${ICON.hand}</button>
+            </div>
+            <span class="annot-divider annot-options-divider hidden" aria-hidden="true"></span>
+            <div class="annot-tool-group annot-palette-group hidden" id="annot-palette-group">
+              <div class="annot-palette" id="annot-palette" role="group" aria-label="色"></div>
+            </div>
+            <span class="annot-divider annot-options-divider hidden" aria-hidden="true"></span>
+            <div class="annot-tool-group annot-width-presets hidden" id="annot-width-presets" role="group" aria-label="太さ"></div>
+            <div class="annot-tool-group annot-text-options hidden" id="annot-text-size-control" role="group" aria-label="テキスト設定">
+              <select id="annot-font-family" aria-label="フォント" title="フォント">
+                <option value="sans">Noto Sans</option>
+                <option value="serif">Noto Serif</option>
+              </select>
+              <input id="annot-font-size" type="number" min="4" max="200" step="0.5" value="16" aria-label="文字サイズ" title="文字サイズ">
+              <span class="annot-unit" aria-hidden="true">pt</span>
+              <input id="annot-text-toolbar-color" type="color" value="#24221f" aria-label="文字色" title="文字色">
+              <select id="annot-font-align" aria-label="文字配置" title="文字配置">
+                <option value="left">左</option>
+                <option value="center">中央</option>
+                <option value="right">右</option>
+              </select>
+            </div>
+            <div class="annot-tool-group annot-history" role="group" aria-label="履歴">
+              <button type="button" class="annot-icon-btn" id="annot-undo" aria-label="取り消し" title="取り消し" disabled>${ICON.undo}</button>
+              <button type="button" class="annot-icon-btn" id="annot-redo" aria-label="やり直し" title="やり直し" disabled>${ICON.redo}</button>
+            </div>
+            <span class="annot-meta">
+              <span class="sr-only annot-count" id="annot-count" data-count="0">0 件</span>
+              <span class="sr-only annot-status" id="annot-status" data-pending="0" role="status" aria-live="polite">準備中…</span>
+              <span class="annot-sync-dot hidden" id="annot-sync-dot" aria-hidden="true"></span>
+            </span>
           </div>
-          <span class="annot-divider" aria-hidden="true"></span>
-          <div class="annot-tool-group">
-            <div class="annot-palette" id="annot-palette" role="group" aria-label="色"></div>
+          <div class="viewer-pagebar" aria-label="ページ移動">
+            <button type="button" id="outline-toggle" class="icon-button${outlineCollapsed ? '' : ' active'}" aria-label="${outlineToggleLabel}" title="${outlineToggleLabel}" aria-expanded="${!outlineCollapsed}" aria-controls="viewer-side">${ICON.panelLeft}</button>
+            <span class="pagebar-sep" aria-hidden="true"></span>
+            <button type="button" id="prev-btn" class="icon-button page-nav-btn" aria-label="前のページ" title="前のページ" ${page <= 0 ? 'disabled' : ''}>${ICON.chevronLeft}</button>
+            <span class="page-indicator" id="page-indicator" aria-live="polite">${page + 1} / ${total}</span>
+            <button type="button" id="next-btn" class="icon-button page-nav-btn" aria-label="次のページ" title="次のページ" ${page >= total - 1 ? 'disabled' : ''}>${ICON.chevronRight}</button>
+            <input id="page-input" type="number" min="1" max="${total}" value="${page + 1}" aria-label="ページ番号">
+            <span class="pagebar-sep" aria-hidden="true"></span>
+            <div class="zoom-controls" role="group" aria-label="ズーム">
+              <button type="button" id="zoom-out-btn" class="icon-button" aria-label="縮小" title="縮小">${ICON.minus}</button>
+              <span class="zoom-indicator" id="zoom-indicator" aria-live="polite">100%</span>
+              <button type="button" id="zoom-in-btn" class="icon-button" aria-label="拡大" title="拡大">${ICON.plus}</button>
+              <button type="button" id="zoom-fit-btn" class="icon-button" aria-label="フィットに戻す" title="フィットに戻す">${ICON.fit}</button>
+            </div>
           </div>
-          <span class="annot-divider" aria-hidden="true"></span>
-          <div class="annot-tool-group annot-width-presets" id="annot-width-presets" role="group" aria-label="太さ"></div>
-          <div class="annot-tool-group annot-text-options hidden" id="annot-text-size-control" role="group" aria-label="テキスト設定">
-            <select id="annot-font-family" aria-label="フォント" title="フォント">
-              <option value="sans">Noto Sans</option>
-              <option value="serif">Noto Serif</option>
-            </select>
-            <input id="annot-font-size" type="number" min="4" max="200" step="0.5" value="16" aria-label="文字サイズ" title="文字サイズ">
-            <span class="annot-unit" aria-hidden="true">pt</span>
-            <input id="annot-text-toolbar-color" type="color" value="#24221f" aria-label="文字色" title="文字色">
-            <select id="annot-font-align" aria-label="文字配置" title="文字配置">
-              <option value="left">左</option>
-              <option value="center">中央</option>
-              <option value="right">右</option>
-            </select>
-          </div>
-          <div class="annot-tool-group annot-history" role="group" aria-label="履歴">
-            <button type="button" class="annot-icon-btn" id="annot-undo" aria-label="取り消し" title="取り消し" disabled>${ICON.undo}</button>
-            <button type="button" class="annot-icon-btn" id="annot-redo" aria-label="やり直し" title="やり直し" disabled>${ICON.redo}</button>
-          </div>
-          <span class="annot-meta">
-            <span class="sr-only annot-count" id="annot-count" data-count="0">0 件</span>
-            <span class="sr-only annot-status" id="annot-status" data-pending="0" role="status" aria-live="polite">準備中…</span>
-            <span class="annot-sync-dot hidden" id="annot-sync-dot" aria-hidden="true"></span>
-          </span>
         </div>
         <div class="annot-slot-popover hidden" id="annot-slot-popover" role="dialog" aria-label="スロット調整"></div>
-        <div class="viewer-pagebar" aria-label="ページ移動">
-          <button type="button" id="outline-toggle" class="icon-button${outlineCollapsed ? '' : ' active'}" aria-label="${outlineToggleLabel}" title="${outlineToggleLabel}" aria-expanded="${!outlineCollapsed}" aria-controls="viewer-side">${ICON.panelLeft}</button>
-          <span class="pagebar-sep" aria-hidden="true"></span>
-          <button type="button" id="prev-btn" class="icon-button page-nav-btn" aria-label="前のページ" title="前のページ" ${page <= 0 ? 'disabled' : ''}>${ICON.chevronLeft}</button>
-          <span class="page-indicator" id="page-indicator" aria-live="polite">${page + 1} / ${total}</span>
-          <span class="page-loading hidden" id="page-loading" role="status" aria-label="読み込み中"></span>
-          <button type="button" id="next-btn" class="icon-button page-nav-btn" aria-label="次のページ" title="次のページ" ${page >= total - 1 ? 'disabled' : ''}>${ICON.chevronRight}</button>
-          <input id="page-input" type="number" min="1" max="${total}" value="${page + 1}" aria-label="ページ番号">
-          <span class="pagebar-sep" aria-hidden="true"></span>
-          <div class="zoom-controls" role="group" aria-label="ズーム">
-            <button type="button" id="zoom-out-btn" class="icon-button" aria-label="縮小" title="縮小">${ICON.minus}</button>
-            <span class="zoom-indicator" id="zoom-indicator" aria-live="polite">100%</span>
-            <button type="button" id="zoom-in-btn" class="icon-button" aria-label="拡大" title="拡大">${ICON.plus}</button>
-            <button type="button" id="zoom-fit-btn" class="icon-button" aria-label="フィットに戻す" title="フィットに戻す">${ICON.fit}</button>
-          </div>
-        </div>
-        <div class="page-stage" id="page-stage">
-          <div class="page-stage-inner">
-          <div class="page-canvas-wrap" id="page-canvas-wrap">
-            <img id="page-image" src="${lowResImgUrl}" data-high-src="${highResImgUrl}" alt="ページ ${page + 1}" decoding="async" fetchpriority="high">
-            <canvas id="annot-committed" class="annot-canvas" aria-hidden="true"></canvas>
-            <canvas id="annot-drawing" class="annot-canvas" aria-label="注釈キャンバス"></canvas>
-            <div id="text-selection-box" class="text-selection-box hidden">
-              <div class="text-selection-actions">
-                <button type="button" id="text-edit-btn" class="text-overlay-btn" aria-label="テキストを編集" title="テキストを編集">${ICON.edit}</button>
-                <button type="button" id="text-delete-btn" class="text-overlay-btn danger" aria-label="テキストを削除" title="テキストを削除">${ICON.trash}</button>
+        <div class="page-stage-wrap" id="page-stage-wrap">
+          <div class="page-stage" id="page-stage">
+            <div class="page-stage-inner">
+            <div class="page-canvas-wrap" id="page-canvas-wrap">
+              <img id="page-image" src="${lowResImgUrl}" data-high-src="${highResImgUrl}" alt="ページ ${page + 1}" decoding="async" fetchpriority="high">
+              <canvas id="annot-committed" class="annot-canvas" aria-hidden="true"></canvas>
+              <canvas id="annot-drawing" class="annot-canvas" aria-label="注釈キャンバス"></canvas>
+              <div id="text-selection-box" class="text-selection-box hidden">
+                <div class="text-selection-actions">
+                  <button type="button" id="text-edit-btn" class="text-overlay-btn" aria-label="テキストを編集" title="テキストを編集">${ICON.edit}</button>
+                  <button type="button" id="text-delete-btn" class="text-overlay-btn danger" aria-label="テキストを削除" title="テキストを削除">${ICON.trash}</button>
+                </div>
               </div>
+              <textarea id="text-inline-editor" class="text-inline-editor hidden" aria-label="テキストを入力" spellcheck="false"></textarea>
+              <div id="brush-cursor" class="brush-cursor hidden" aria-hidden="true"></div>
             </div>
-            <textarea id="text-inline-editor" class="text-inline-editor hidden" aria-label="テキストを入力" spellcheck="false"></textarea>
-            <div id="brush-cursor" class="brush-cursor hidden" aria-hidden="true"></div>
+            </div>
+            <div id="page-error" class="page-error hidden" role="alert">ページ画像を読み込めませんでした</div>
           </div>
-          </div>
-          <div id="page-error" class="page-error hidden" role="alert">ページ画像を読み込めませんでした</div>
+          <span class="page-loading hidden" id="page-loading" role="status" aria-label="読み込み中"></span>
         </div>
       </main>
     </div>`;
@@ -1669,7 +1673,6 @@ async function renderViewer(bookId, page) {
   };
   stage?.addEventListener('pointerup', endTouch, { capture: true, signal: viewerUiSignal });
   stage?.addEventListener('pointercancel', endTouch, { capture: true, signal: viewerUiSignal });
-  const pageImage = document.getElementById('page-image');
   const pageLoadingEl = document.getElementById('page-loading');
   const pageErrorEl = document.getElementById('page-error');
   const pageIndicatorEl = document.getElementById('page-indicator');
@@ -1712,7 +1715,8 @@ async function renderViewer(bookId, page) {
     }
   };
   const setupPageImage = (idx, signal, onLowReady) => {
-    if (!pageImage) {
+    let currentImage = document.getElementById('page-image');
+    if (!currentImage) {
       onLowReady?.();
       return;
     }
@@ -1721,9 +1725,12 @@ async function renderViewer(bookId, page) {
     const highUrl = `${base}?w=1600`;
     let lowState = 'pending';
     let highState = 'pending';
-    let highDisplayed = false;
+    let highShown = false;
+    let highSwapping = false;
+    let lowHandled = false;
     let readySignaled = false;
     let loadingActive = true;
+    const active = () => !signal.aborted;
     const finishLoading = () => {
       if (!loadingActive) return;
       loadingActive = false;
@@ -1734,101 +1741,122 @@ async function renderViewer(bookId, page) {
       readySignaled = true;
       onLowReady?.();
     };
-    pageImage.dataset.quality = 'low';
-    pageImage.dataset.highSrc = highUrl;
-    pageImage.classList.remove('fade-in');
-    pageImage.removeAttribute('title');
+    currentImage.dataset.quality = 'low';
+    currentImage.dataset.highSrc = highUrl;
+    currentImage.classList.remove('fade-in');
+    currentImage.removeAttribute('title');
     if (pageErrorEl) {
       pageErrorEl.classList.add('hidden');
       pageErrorEl.textContent = 'ページ画像を読み込めませんでした';
     }
     loadingActive = true;
     beginLoading();
-    pageImage.src = lowUrl;
 
     const maybeShowError = () => {
       if (lowState === 'failed' && highState === 'failed') {
-        pageImage.dataset.quality = 'error';
+        if (active()) currentImage.dataset.quality = 'error';
         finishLoading();
         pageErrorEl?.classList.remove('hidden');
       }
     };
-    const applyHigh = async () => {
-      if (signal.aborted || !pageImage.isConnected || highDisplayed) return;
-      highDisplayed = true;
-      pageImage.dataset.quality = 'high-loading';
-      pageImage.src = highUrl;
-      try {
-        await pageImage.decode();
-      } catch {
-        if (!signal.aborted) {
-          pageImage.dataset.quality = lowState === 'loaded' ? 'low-fallback' : 'error';
-          pageImage.title = '高画質画像を読み込めませんでした';
-          if (lowState === 'loaded') pageImage.src = lowUrl;
-          else pageErrorEl?.classList.remove('hidden');
-        }
-        return;
-      }
-      if (signal.aborted || !pageImage.isConnected) return;
-      pageImage.dataset.quality = 'high';
-      pageImage.removeAttribute('title');
-      pageImage.classList.remove('fade-in');
-      void pageImage.offsetWidth;
-      pageImage.classList.add('fade-in');
-    };
 
-    const lowLoader = new Image();
-    lowLoader.decoding = 'async';
-    lowLoader.onload = () => {
-      if (signal.aborted) return;
-      lowState = 'loaded';
-      finishLoading();
-      signalReady();
-      if (highDisplayed) {
-        if (pageImage.dataset.quality === 'error' || pageImage.dataset.quality === 'low-fallback') {
-          highDisplayed = false;
-          pageImage.dataset.quality = 'low';
-          pageImage.src = lowUrl;
-          pageImage.removeAttribute('title');
-          pageErrorEl?.classList.add('hidden');
+    // Show the low-res image in the current <img>. When the high-res element
+    // is ready it replaces this node, so the high-res URL is fetched once.
+    const lowImage = currentImage;
+    const markLow = (ok) => {
+      if (!active() || lowHandled) return;
+      lowHandled = true;
+      if (ok) {
+        lowState = 'loaded';
+        finishLoading();
+        signalReady();
+        if (highShown || highSwapping) return;
+        if (highState === 'failed') {
+          currentImage.dataset.quality = 'low-fallback';
+          currentImage.title = '高画質画像を読み込めませんでした';
+        } else {
+          currentImage.dataset.quality = 'low';
         }
         return;
       }
-      if (pageImage.dataset.quality !== 'high' && pageImage.dataset.quality !== 'high-loading') {
-        pageImage.dataset.quality = 'low';
-      }
-    };
-    lowLoader.onerror = () => {
-      if (signal.aborted) return;
       lowState = 'failed';
       if (highState === 'pending') return;
-      if (highState === 'loaded') return;
+      if (highState === 'loaded' || highShown) return;
       maybeShowError();
     };
-    lowLoader.src = lowUrl;
+    const onLowLoad = () => {
+      if (lowImage.getAttribute('src') === lowUrl) markLow(true);
+    };
+    const onLowError = () => {
+      if (lowImage.getAttribute('src') === lowUrl) markLow(false);
+    };
+    lowImage.addEventListener('load', onLowLoad, { signal });
+    lowImage.addEventListener('error', onLowError, { signal });
+    if (lowImage.getAttribute('src') !== lowUrl) lowImage.src = lowUrl;
+    if (lowImage.complete && lowImage.getAttribute('src') === lowUrl) {
+      if (lowImage.naturalWidth > 0) markLow(true);
+      else markLow(false);
+    }
 
-    const highLoader = new Image();
-    highLoader.decoding = 'async';
-    highLoader.onload = () => {
-      if (signal.aborted) return;
+    const highImage = new Image();
+    highImage.decoding = 'async';
+    highImage.alt = lowImage.alt || `ページ ${idx + 1}`;
+    highImage.setAttribute('decoding', 'async');
+    highImage.setAttribute('fetchpriority', 'high');
+    let highHandled = false;
+    const handleHighFailure = () => {
+      highState = 'failed';
+      if (!active() || highShown || highSwapping) return;
+      if (lowState === 'loaded') {
+        currentImage.dataset.quality = 'low-fallback';
+        currentImage.title = '高画質画像を読み込めませんでした';
+        finishLoading();
+      } else if (lowState === 'failed') {
+        maybeShowError();
+      }
+    };
+    const onHighError = () => {
+      if (!active() || highHandled) return;
+      highHandled = true;
+      handleHighFailure();
+    };
+    const onHighLoad = async () => {
+      if (!active() || highHandled || highShown) return;
+      highHandled = true;
       highState = 'loaded';
       finishLoading();
       signalReady();
-      void applyHigh();
-    };
-    highLoader.onerror = () => {
-      if (signal.aborted) return;
-      highState = 'failed';
-      if (highDisplayed) return;
-      if (lowState === 'loaded') {
-        pageImage.dataset.quality = 'low-fallback';
-        pageImage.title = '高画質画像を読み込めませんでした';
-        finishLoading();
+      highSwapping = true;
+      try { await highImage.decode(); } catch { /* load event already confirmed the image */ }
+      highSwapping = false;
+      if (!active() || highShown) return;
+      if (highImage.naturalWidth < 1) {
+        highState = 'pending';
+        highHandled = false;
+        handleHighFailure();
         return;
       }
-      if (lowState === 'failed') maybeShowError();
+      highImage.id = 'page-image';
+      highImage.dataset.quality = 'high';
+      highImage.dataset.highSrc = highUrl;
+      highImage.classList.remove('fade-in');
+      highImage.removeAttribute('title');
+      if (currentImage.isConnected) {
+        currentImage.replaceWith(highImage);
+      } else {
+        const live = document.getElementById('page-image');
+        if (live) live.replaceWith(highImage);
+        else wrap?.prepend(highImage);
+      }
+      currentImage = highImage;
+      highShown = true;
+      void highImage.offsetWidth;
+      highImage.classList.add('fade-in');
     };
-    highLoader.src = highUrl;
+    highImage.addEventListener('load', onHighLoad, { signal });
+    highImage.addEventListener('error', onHighError, { signal });
+    highImage.src = highUrl;
+
     signal.addEventListener('abort', () => {
       if (loadingActive) finishLoading();
     }, { once: true });
@@ -1851,13 +1879,22 @@ async function renderViewer(bookId, page) {
       stage.scrollTop = 0;
     }
     destroyAnnotationEditor();
+    const initialTool = viewerShell?.bookId === bookId ? (viewerShell.tool || 'hand') : 'hand';
     currentAnnotationEditor = initAnnotationEditor({
       api,
       bookId,
       pageIdx: idx,
       pageData: data,
       elements,
+      initialTool,
       onDataChanged: () => invalidatePageData(bookId, idx),
+      onToolChange: (tool) => {
+        if (viewerShell?.bookId === bookId) viewerShell.tool = tool;
+      },
+      onSwipePage: (direction) => {
+        const target = currentPage + direction;
+        if (target >= 0 && target < total) go(target);
+      },
     });
     if (usedCache) currentAnnotationEditor?.refresh?.();
     const signal = pageAbort.signal;
@@ -1892,23 +1929,12 @@ async function renderViewer(bookId, page) {
     if (seq !== pageLoadSeq || viewerUiSignal.aborted) return;
     mountPage(nextPage, result.data, result.cached);
   };
-  viewerShell = { bookId, page, updatePage: updateViewerPage };
+  viewerShell = { bookId, page, updatePage: updateViewerPage, tool: 'hand' };
   mountPage(page, currentPageData, false);
   requestAnimationFrame(() => {
     if (!viewerUiSignal.aborted) applyLayout();
   });
 
-  let touchX = null;
-  stage?.addEventListener('touchstart', (e) => {
-    if (e.target?.closest?.('canvas')) { touchX = null; return; }
-    touchX = e.changedTouches[0].clientX;
-  }, { passive: true });
-  stage?.addEventListener('touchend', (e) => {
-    if (touchX === null) return;
-    const dx = e.changedTouches[0].clientX - touchX;
-    touchX = null;
-    if (Math.abs(dx) > 60) go(dx < 0 ? currentPage + 1 : currentPage - 1);
-  }, { passive: true });
   window.addEventListener('keydown', (ev) => {
     if (!location.hash.startsWith('#/doc/')) return;
     if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
