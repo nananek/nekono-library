@@ -205,12 +205,20 @@ test.describe('viewer desktop regressions', () => {
       return {
         position: s.position,
         pointerEvents: s.pointerEvents,
+        width: r.width,
+        height: r.height,
+        backgroundColor: s.backgroundColor,
+        borderTopColor: s.borderTopColor,
         dx: Math.abs(r.left + r.width / 2 - (st.left + st.width / 2)),
         dy: Math.abs(r.top + r.height / 2 - (st.top + st.height / 2)),
       };
     });
     expect(loadingStyle.position).toBe('absolute');
     expect(loadingStyle.pointerEvents).toBe('none');
+    expect(loadingStyle.width).toBeGreaterThanOrEqual(32);
+    expect(loadingStyle.height).toBeGreaterThanOrEqual(32);
+    expect(loadingStyle.backgroundColor).not.toBe('rgba(0, 0, 0, 0)');
+    expect(loadingStyle.borderTopColor).toBe('rgb(122, 92, 62)');
     expect(loadingStyle.dx).toBeLessThanOrEqual(2);
     expect(loadingStyle.dy).toBeLessThanOrEqual(2);
     const rectsDuringLoading = await buttonRects(page);
@@ -243,6 +251,24 @@ test.describe('viewer desktop regressions', () => {
     expect(counts.low).toBe(1);
     expect(counts.high).toBe(1);
     await page.unroute(imagePattern, holdImage);
+
+    // Page navigation buttons expose disabled state visually as well as in DOM.
+    const prevButton = page.locator('#prev-btn');
+    const nextButton = page.locator('#next-btn');
+    await expect(prevButton).toBeDisabled();
+    await expect(nextButton).toBeEnabled();
+    const disabledPrevStyle = await prevButton.evaluate((el) => ({
+      disabled: (el as HTMLButtonElement).disabled,
+      opacity: Number(getComputedStyle(el).opacity),
+    }));
+    const enabledNextStyle = await nextButton.evaluate((el) => ({
+      disabled: (el as HTMLButtonElement).disabled,
+      opacity: Number(getComputedStyle(el).opacity),
+    }));
+    expect(disabledPrevStyle.disabled).toBe(true);
+    expect(disabledPrevStyle.opacity).toBeLessThanOrEqual(0.4);
+    expect(enabledNextStyle.disabled).toBe(false);
+    expect(enabledNextStyle.opacity).toBeGreaterThan(0.8);
 
     // Default tool is hand (pan), with no drawing palette shown.
     const toolbar = page.locator('#annot-toolbar');
@@ -320,6 +346,10 @@ test.describe('viewer desktop regressions', () => {
     await expect(page.locator('button[data-tool="pen"]')).toHaveAttribute('aria-pressed', 'true');
     await expect(page.locator('#annot-palette-group')).toBeVisible();
     await expect(page.locator('#annot-width-presets [data-width-slot="2"]')).toHaveAttribute('aria-pressed', 'true');
+    await expect(prevButton).toBeEnabled();
+    await expect(nextButton).toBeDisabled();
+    const disabledNextOpacity = await nextButton.evaluate((el) => Number(getComputedStyle(el).opacity));
+    expect(disabledNextOpacity).toBeLessThanOrEqual(0.4);
 
     // Desktop: toolbar tools and page operations share one row.
     await page.click('button[data-tool="marker"]');
@@ -343,6 +373,17 @@ test.describe('viewer desktop regressions', () => {
       expect(b.left).toBeGreaterThanOrEqual(-1);
       expect(b.right).toBeLessThanOrEqual(desktopRow.vw + 1);
     }
+
+    // Wide viewport keeps the legacy 1500px centered max width.
+    await page.setViewportSize({ width: 1800, height: 900 });
+    await page.waitForTimeout(150);
+    const wideViewer = await page.evaluate(() => {
+      const r = document.querySelector('.viewer')!.getBoundingClientRect();
+      return { left: r.left, right: r.right, width: r.width, vw: window.innerWidth };
+    });
+    expect(wideViewer.width).toBeLessThanOrEqual(1501);
+    expect(wideViewer.width).toBeGreaterThan(1400);
+    expect(Math.abs((wideViewer.left + wideViewer.right) / 2 - wideViewer.vw / 2)).toBeLessThanOrEqual(1);
 
     // Narrow width: the two groups wrap naturally to two rows.
     await page.setViewportSize({ width: 700, height: 720 });
@@ -502,8 +543,16 @@ test.describe('viewer mobile layout and touch', () => {
     await page.locator('#zoom-in-btn').tap();
     await expect(page.locator('#zoom-indicator')).toHaveText('156%');
     await page.waitForTimeout(200);
-    const scrollBefore = await page.locator('#page-stage').evaluate((el) => ({ left: el.scrollLeft, top: el.scrollTop, sw: el.scrollWidth, cw: el.clientWidth, sh: el.scrollHeight, ch: el.clientHeight }));
+    const scrollBefore = await page.locator('#page-stage').evaluate((el) => ({
+      left: el.scrollLeft, top: el.scrollTop,
+      sw: el.scrollWidth, cw: el.clientWidth,
+      sh: el.scrollHeight, ch: el.clientHeight,
+      scrollbarWidth: getComputedStyle(el).scrollbarWidth,
+      scrollbarColor: getComputedStyle(el).scrollbarColor,
+    }));
     expect(scrollBefore.sw).toBeGreaterThan(scrollBefore.cw);
+    expect(scrollBefore.scrollbarWidth).toBe('thin');
+    expect(scrollBefore.scrollbarColor).not.toBe('auto');
     expect(scrollBefore.sh).toBeGreaterThan(scrollBefore.ch);
     await touchDrag(context, page, -80, -70);
     const scrollAfter = await page.locator('#page-stage').evaluate((el) => ({ left: el.scrollLeft, top: el.scrollTop }));
