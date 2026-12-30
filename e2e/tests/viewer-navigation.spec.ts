@@ -38,7 +38,8 @@ async function waitPageHigh(page: Page, zeroBasedPage: number) {
   await expect(page.locator('#page-input')).toHaveValue(String(zeroBasedPage + 1));
   const image = page.locator('#page-image');
   await expect(image).toHaveAttribute('data-quality', 'high', { timeout: 15_000 });
-  await expect(image).toHaveAttribute('src', new RegExp(`/pages/${zeroBasedPage}/image\\?w=1600$`));
+  await expect(image).toHaveAttribute('data-high-src', new RegExp(`/pages/${zeroBasedPage}/image\\?w=1600$`));
+  await expect(image).toHaveAttribute('src', /^blob:/);
   await expect.poll(() => image.evaluate((el: HTMLImageElement) => el.naturalWidth)).toBeGreaterThanOrEqual(1590);
   await waitViewerReady(page);
 }
@@ -55,6 +56,12 @@ function waitOpsResponse(page: Page) {
 }
 
 test('parallel prefetch, hand tool lifecycle, rapid next/prev navigation with annotation', async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'connection', {
+      configurable: true,
+      value: { saveData: true, effectiveType: '2g', downlink: 0.2 },
+    });
+  });
   await login(page);
   await uploadOnly(page, path.join(FIXTURES, 'many-pages.pdf'), 'Rapid Navigation E2E', 'rapid-nav');
   await page.evaluate(() => {
@@ -69,8 +76,8 @@ test('parallel prefetch, hand tool lifecycle, rapid next/prev navigation with an
     }));
   });
 
-  // Hold adjacent page images and verify low-res (±1/±2) and high-res preloads
-  // start concurrently without waiting for the first prefetch to finish.
+  // Hold adjacent page images and verify low-res (±1/±2) prefetches start
+  // concurrently, while slow connections do not prefetch adjacent high-res images.
   let releasePrefetch!: () => void;
   const prefetchGate = new Promise<void>((resolve) => { releasePrefetch = resolve; });
   const seenPrefetchImages = new Set<string>();
@@ -100,7 +107,8 @@ test('parallel prefetch, hand tool lifecycle, rapid next/prev navigation with an
     const lowUrls = [...seenPrefetchImages].filter((url) => url.endsWith('w=450'));
     expect(lowUrls.some((url) => url.includes('/pages/1/image'))).toBe(true);
     expect(lowUrls.some((url) => url.includes('/pages/2/image'))).toBe(true);
-    await expect.poll(() => [...seenPrefetchImages].filter((url) => url.endsWith('w=1600')).length).toBeGreaterThanOrEqual(1);
+    await page.waitForTimeout(300);
+    expect([...seenPrefetchImages].filter((url) => url.endsWith('w=1600'))).toEqual([]);
     await expect.poll(() => ['1', '2'].every((n) => seenPageData.has(n))).toBe(true);
   } finally {
     releasePrefetch();

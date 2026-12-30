@@ -290,16 +290,22 @@ test('concurrent cache writes in two tabs keep metadata and Cache Storage consis
   await deleteBookViaApi(page, bookB);
 });
 
-test('settings benchmark measures API RTT and page image speed', async ({ page }) => {
+test('settings benchmark measures API RTT, 1MiB payload range, and reference image speed', async ({ page }) => {
   await login(page);
   const bookId = (await uploadBook(page, path.join(FIXTURES, 'sample.pdf'), 'Benchmark Book', 'benchmark-e2e'))!;
   await closeViewer(page);
 
   const versionRequests: string[] = [];
+  const payloadRequests: string[] = [];
   const imageRequests: string[] = [];
   await page.route(/\/api\/v1\/version\?/, async (route) => {
     versionRequests.push(route.request().url());
     await new Promise((resolve) => setTimeout(resolve, 20));
+    await route.continue();
+  });
+  await page.route(/\/api\/v1\/bench\/payload\?bytes=1048576&_=/, async (route) => {
+    payloadRequests.push(route.request().url());
+    await new Promise((resolve) => setTimeout(resolve, 25));
     await route.continue();
   });
   await page.route(/\/api\/v1\/books\/[^/]+\/pages\/0\/image\?w=400&_=/, async (route) => {
@@ -325,6 +331,16 @@ test('settings benchmark measures API RTT and page image speed', async ({ page }
   await expect(page.locator('#bench-api-avg')).toHaveText(/\d+(\.\d+)? ms/);
   await expect(page.locator('#bench-api-max')).toHaveText(/\d+(\.\d+)? ms/);
   await expect(page.locator('#bench-api-jitter')).toHaveText(/\d+(\.\d+)? ms/);
+  await expect(page.locator('#bench-payload-status')).toContainText('3回中2回');
+  for (const id of [
+    'bench-payload-ttfb-median', 'bench-payload-ttfb-min', 'bench-payload-ttfb-max',
+    'bench-payload-transfer-median', 'bench-payload-transfer-min', 'bench-payload-transfer-max',
+    'bench-payload-total-median', 'bench-payload-total-min', 'bench-payload-total-max',
+  ]) {
+    await expect(page.locator(`#${id}`)).toHaveText(/\d+(\.\d+)? ms/);
+  }
+  await expect(page.locator('#bench-payload-speed')).toHaveText(/\d+(\.\d+)? KB\/s/);
+  await expect(page.locator('#settings-panel-cache')).toContainText('参考: ページ画像（レンダー込み）');
   await expect(page.locator('#bench-image-status')).toHaveText('取得成功');
   await expect(page.locator('#bench-image-ttfb')).toHaveText(/\d+(\.\d+)? ms/);
   await expect(page.locator('#bench-image-transfer')).toHaveText(/\d+(\.\d+)? ms/);
@@ -333,6 +349,8 @@ test('settings benchmark measures API RTT and page image speed', async ({ page }
   await expect(page.locator('#bench-image-speed')).toHaveText(/\d+(\.\d+)? KB\/s/);
   expect(versionRequests.length).toBe(10);
   for (const url of versionRequests) expect(url).toMatch(/_=\d+-/);
+  expect(payloadRequests.length).toBe(3);
+  for (const url of payloadRequests) expect(url).toMatch(/bytes=1048576&_=\d+-/);
   expect(imageRequests.length).toBe(1);
   expect(imageRequests[0]).toContain('w=400&_=');
 

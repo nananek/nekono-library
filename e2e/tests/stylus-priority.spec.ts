@@ -224,3 +224,70 @@ test('stylus priority blocks touch drawing after pen input while keeping hand ge
 
   await page.request.delete(`${BASE_URL}/api/v1/books/${encodeURIComponent(bookId)}`);
 });
+
+test('hand tool pans with touch immediately after pencil input and after stale pen state', async ({ page }) => {
+  test.setTimeout(120_000);
+  await login(page);
+  const bookId = await uploadBook(page, 'Pencil Hand Reset Book');
+  const canvas = page.locator('#annot-drawing');
+  const box = (await canvas.boundingBox())!;
+  const p = (fx: number, fy: number) => ({ x: box.x + box.width * fx, y: box.y + box.height * fy });
+  const stage = page.locator('#page-stage');
+  const touchPan = async (pointerId: number) => {
+    await page.click('#zoom-in-btn');
+    await page.click('#zoom-in-btn');
+    await page.waitForTimeout(150);
+    const before = await stage.evaluate((el) => ({ left: el.scrollLeft, top: el.scrollTop }));
+    await dispatchPointer(page, 'pointerdown', { pointerType: 'touch', pointerId, ...p(0.6, 0.7) });
+    for (let i = 1; i <= 5; i++) {
+      await dispatchPointer(page, 'pointermove', {
+        pointerType: 'touch',
+        pointerId,
+        x: p(0.6, 0.7).x - i * 16,
+        y: p(0.6, 0.7).y - i * 12,
+      });
+      await page.waitForTimeout(16);
+    }
+    await dispatchPointer(page, 'pointerup', { pointerType: 'touch', pointerId, x: p(0.6, 0.7).x - 80, y: p(0.6, 0.7).y - 60 });
+    const after = await stage.evaluate((el) => ({ left: el.scrollLeft, top: el.scrollTop }));
+    await page.click('#zoom-fit-btn');
+    expect(after.left).toBeGreaterThan(before.left);
+    expect(after.top).toBeGreaterThan(before.top);
+  };
+
+  // Finish a pencil stroke and switch to hand immediately (within the old 300ms guard).
+  await page.click('button[data-tool="pen"]');
+  await dispatchPointer(page, 'pointerdown', { pointerType: 'pen', pointerId: 501, ...p(0.25, 0.35) });
+  await dispatchPointer(page, 'pointermove', { pointerType: 'pen', pointerId: 501, ...p(0.35, 0.37) });
+  await dispatchPointer(page, 'pointerup', { pointerType: 'pen', pointerId: 501, ...p(0.45, 0.38) });
+  await page.evaluate(() => (document.querySelector('button[data-tool="hand"]') as HTMLElement).click());
+  await expect(page.locator('#annot-toolbar')).toHaveAttribute('data-active-tool', 'hand');
+  await expect(page.locator('#annot-count')).toHaveAttribute('data-count', '1');
+  await touchPan(601);
+
+  // A pen pointerdown without pointerup is cleared by switching tools.
+  await page.click('button[data-tool="pen"]');
+  await dispatchPointer(page, 'pointerdown', { pointerType: 'pen', pointerId: 701, ...p(0.3, 0.45) });
+  await page.click('button[data-tool="hand"]');
+  await expect(page.locator('#annot-toolbar')).toHaveAttribute('data-active-tool', 'hand');
+  await touchPan(602);
+
+  // A window pointerup also clears an active pen stroke.
+  await page.click('button[data-tool="pen"]');
+  await dispatchPointer(page, 'pointerdown', { pointerType: 'pen', pointerId: 801, ...p(0.3, 0.5) });
+  await page.evaluate(() => {
+    window.dispatchEvent(new PointerEvent('pointerup', {
+      bubbles: true,
+      pointerId: 801,
+      pointerType: 'pen',
+      isPrimary: true,
+      button: 0,
+      buttons: 0,
+    }));
+  });
+  await page.click('button[data-tool="hand"]');
+  await expect(page.locator('#annot-toolbar')).toHaveAttribute('data-active-tool', 'hand');
+  await touchPan(603);
+
+  await page.request.delete(`${BASE_URL}/api/v1/books/${encodeURIComponent(bookId)}`);
+});

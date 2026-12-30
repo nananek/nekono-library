@@ -153,6 +153,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("DELETE /api/v1/books/{id}", s.authed(s.handleDeleteBook))
 	s.mux.HandleFunc("GET /api/v1/books/{id}/pages/{n}", s.authed(s.handleGetPage))
 	s.mux.HandleFunc("GET /api/v1/books/{id}/pages/{n}/image", s.authed(s.handlePageImage))
+	s.mux.HandleFunc("GET /api/v1/bench/payload", s.authed(s.handleBenchPayload))
 	s.mux.HandleFunc("GET /api/v1/books/{id}/outline", s.authed(s.handleGetOutline))
 	s.mux.HandleFunc("GET /api/v1/folders", s.authed(s.handleListFolders))
 	s.mux.HandleFunc("POST /api/v1/folders", s.authed(s.handleCreateFolder))
@@ -1382,6 +1383,9 @@ func (s *Server) handlePageImage(w http.ResponseWriter, r *http.Request, _ model
 		writeError(w, http.StatusConflict, "legacy_pdf_background", "旧形式の本です。削除して取り込み直してください")
 		return
 	}
+	if r.Context().Err() != nil {
+		return
+	}
 	dbDur := time.Since(dbStart)
 	base := filepath.Base(ref.ObjectKey)
 	cacheControl := "private, max-age=31536000, immutable"
@@ -1432,10 +1436,16 @@ func (s *Server) handlePageImage(w http.ResponseWriter, r *http.Request, _ model
 	if err != nil || len(data) == 0 {
 		switch ref.Kind {
 		case "image":
+			if r.Context().Err() != nil {
+				return
+			}
 			readStart := time.Now()
 			src, err := s.readBlob(r.Context(), ref.ObjectKey)
 			readDur = time.Since(readStart)
 			if err != nil {
+				if r.Context().Err() != nil {
+					return
+				}
 				if errors.Is(err, storage.ErrNotFound) {
 					writeError(w, http.StatusNotFound, "not_found", "background image not found")
 					return
@@ -1443,10 +1453,16 @@ func (s *Server) handlePageImage(w http.ResponseWriter, r *http.Request, _ model
 				writeError(w, http.StatusInternalServerError, "internal", err.Error())
 				return
 			}
+			if r.Context().Err() != nil {
+				return
+			}
 			renderStart := time.Now()
-			data, err = renderImageJPEG(src, wPx)
+			data, err = renderImageJPEG(r.Context(), src, wPx)
 			renderDur = time.Since(renderStart)
 			if err != nil {
+				if r.Context().Err() != nil {
+					return
+				}
 				log.Printf("render scan image %s/%d: %v", bookID, idx, err)
 				writeError(w, http.StatusInternalServerError, "render_failed", "failed to render page")
 				return
@@ -1455,10 +1471,16 @@ func (s *Server) handlePageImage(w http.ResponseWriter, r *http.Request, _ model
 			writeError(w, http.StatusNotFound, "no_background", "unsupported background kind")
 			return
 		}
+		if r.Context().Err() != nil {
+			return
+		}
 		tmp := cachePath + ".tmp-" + uuid.NewString()
 		if err := os.WriteFile(tmp, data, 0o644); err == nil {
 			_ = os.Rename(tmp, cachePath)
 		}
+	}
+	if r.Context().Err() != nil {
+		return
 	}
 	w.Header().Set("Content-Type", "image/jpeg")
 	w.Header().Set("ETag", etag)
