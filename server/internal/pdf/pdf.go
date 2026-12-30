@@ -61,20 +61,20 @@ func Parse(data []byte) (*Doc, error) {
 	if err != nil {
 		return nil, fmt.Errorf("validate pdf: %w", err)
 	}
-	dims, err := ctx.PageDims(context.Background())
+	metas, err := readPageMetas(context.Background(), ctx)
 	if err != nil {
-		return nil, fmt.Errorf("page dimensions: %w", err)
+		return nil, err
 	}
-	if len(dims) == 0 {
+	if len(metas) == 0 {
 		return nil, errors.New("pdf has no pages")
 	}
-	out := &Doc{PageCount: len(dims)}
+	out := &Doc{PageCount: len(metas)}
 	if info, err := pdfcpu.Info(context.Background(), ctx, "", nil, false); err == nil && info != nil {
 		out.Title = strings.TrimSpace(info.Title)
 		out.Author = strings.TrimSpace(info.Author)
 	}
 	if bms, err := pdfcpu.Bookmarks(context.Background(), ctx); err == nil {
-		out.Outline = convertBookmarks(bms, len(dims))
+		out.Outline = convertBookmarks(bms, len(metas))
 	}
 	reader, rerr := ledpdf.NewReader(bytes.NewReader(data), int64(len(data)))
 	var fdoc *fitz.Document
@@ -84,8 +84,8 @@ func Parse(data []byte) (*Doc, error) {
 	if fdoc != nil {
 		defer fdoc.Close()
 	}
-	for i, d := range dims {
-		w, h := d.Width, d.Height
+	for i, d := range metas {
+		w, h := d.WidthPt, d.HeightPt
 		if w <= 0 || h <= 0 {
 			w, h = 595, 842
 		}

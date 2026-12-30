@@ -274,12 +274,6 @@ func (w *Worker) handleImport(ctx context.Context, jobID string, args any) (any,
 	switch kind {
 	case "pdf":
 		parsed, err = importer.ParsePDFBook(ctx, data, sha, sink)
-		if err == nil {
-			key := storage.AssetKey(sha)
-			if _, serr := w.Blobs.Stat(ctx, key); serr != nil {
-				err = w.Blobs.Put(ctx, key, bytes.NewReader(data), int64(len(data)), "application/pdf")
-			}
-		}
 	case "goodnotes":
 		parsed, err = importer.ParseGoodNotes(ctx, tmpPath, sink)
 	case "images":
@@ -348,6 +342,9 @@ func (w *Worker) handleExport(ctx context.Context, jobID string, args any) (any,
 	for _, p := range pages {
 		var ref map[string]any
 		_ = json.Unmarshal(p.BgRef, &ref)
+		if kind, _ := ref["kind"].(string); kind == "pdf" {
+			return nil, errors.New("legacy_pdf_background: 旧形式の本です。削除して取り込み直してください")
+		}
 		pe = append(pe, pageForExport{Idx: p.Idx, WidthPt: p.WidthPt, HeightPt: p.HeightPt, BgRef: ref})
 	}
 	outlines, err := w.Store.ListOutlines(ctx, bookID)

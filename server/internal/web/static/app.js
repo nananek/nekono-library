@@ -365,12 +365,17 @@ async function route() {
   }
 }
 
+function notificationButtonHtml() {
+  return `<button id="notification-button" type="button" class="icon-button notification-button" data-notification-button aria-label="通知" title="通知" aria-expanded="false" aria-controls="notification-panel" popovertarget="notification-panel">${ICON.bell}<span class="notification-badge hidden" data-notification-badge aria-hidden="true">0</span></button>`;
+}
+
 function topbarHtml() {
   return `
     <header class="topbar">
       <div class="topbar-brand"><h1><a class="brand" href="#/" aria-label="nekono-library" title="nekono-library"><img src="/icon.svg" alt="" width="36" height="36"></a></h1></div>
       <div class="topbar-title"></div>
       <div class="topbar-actions">
+        ${notificationButtonHtml()}
         <button id="settings-button" type="button" class="icon-button" aria-label="設定" title="設定">${ICON.settings}</button>
         <button id="logout" type="button" class="icon-button" aria-label="ログアウト" title="ログアウト">${ICON.logout}</button>
       </div>
@@ -402,16 +407,25 @@ function viewerTopbarHtml(bookId, book, openBooks) {
           <ul class="open-books-list">${items || '<li class="muted open-books-empty">開いている本はありません</li>'}</ul>
         </div>
       </div>
-      <div class="topbar-actions"></div>
+      <div class="topbar-actions">${notificationButtonHtml()}</div>
     </header>`;
 }
 function bindTopbar() {
+  closeContextMenu();
+  ensureNotificationPanel();
+  syncNotificationUi();
+  document.querySelectorAll('[data-notification-button]').forEach((btn) => {
+    if (!supportsPopover) {
+      btn.addEventListener('click', () => toggleNotificationPanel());
+    }
+  });
   document.getElementById('settings-button')?.addEventListener('click', () => {
     closeContextMenu();
     location.hash = '#/settings';
   });
   document.getElementById('logout')?.addEventListener('click', async () => {
     closeContextMenu();
+    closeNotificationPanel();
     try {
       await api('/api/v1/auth/logout', { method: 'POST' });
     } finally {
@@ -483,34 +497,6 @@ async function renderSettings() {
               <option value="serif">Noto Serif</option>
             </select>
           </section>
-          <section class="settings-section" aria-labelledby="benchmark-heading">
-            <h3 id="benchmark-heading">サーバーとの疎通速度</h3>
-            <p class="muted">API の応答時間とページ画像の取得速度を計測します。</p>
-            <button id="benchmark-run" type="button" class="primary">計測する</button>
-            <div class="muted" id="benchmark-status" role="status"></div>
-            <div class="error" id="benchmark-error" role="alert"></div>
-            <div class="benchmark-results hidden" id="benchmark-results">
-              <div class="benchmark-card">
-                <h4>API RTT（/api/v1/version × 10）</h4>
-                <dl class="info-list">
-                  <div><dt>最小</dt><dd id="bench-api-min">—</dd></div>
-                  <div><dt>中央値</dt><dd id="bench-api-median">—</dd></div>
-                  <div><dt>平均</dt><dd id="bench-api-avg">—</dd></div>
-                  <div><dt>最大</dt><dd id="bench-api-max">—</dd></div>
-                  <div><dt>ジッター（最大−最小）</dt><dd id="bench-api-jitter">—</dd></div>
-                </dl>
-              </div>
-              <div class="benchmark-card">
-                <h4>ページ画像（w=400）</h4>
-                <dl class="info-list">
-                  <div><dt>状態</dt><dd id="bench-image-status">—</dd></div>
-                  <div><dt>時間</dt><dd id="bench-image-time">—</dd></div>
-                  <div><dt>サイズ</dt><dd id="bench-image-size">—</dd></div>
-                  <div><dt>速度</dt><dd id="bench-image-speed">—</dd></div>
-                </dl>
-              </div>
-            </div>
-          </section>
         </section>
         <section class="settings-panel" id="settings-panel-passkeys" role="tabpanel" aria-labelledby="settings-tab-passkeys" tabindex="0" hidden>
           <section class="settings-section" aria-labelledby="account-heading">
@@ -564,6 +550,36 @@ async function renderSettings() {
             </div>
             <div id="cache-book-list" class="cache-book-list"></div>
             <div class="muted" id="cache-status" role="status"></div>
+          </section>
+          <section class="settings-section" aria-labelledby="benchmark-heading">
+            <h3 id="benchmark-heading">サーバーとの疎通速度</h3>
+            <p class="muted">API の応答時間とページ画像の取得速度を計測します。</p>
+            <button id="benchmark-run" type="button" class="primary">計測する</button>
+            <div class="muted" id="benchmark-status" role="status"></div>
+            <div class="error" id="benchmark-error" role="alert"></div>
+            <div class="benchmark-results hidden" id="benchmark-results">
+              <div class="benchmark-card">
+                <h4>API RTT（/api/v1/version × 10）</h4>
+                <dl class="info-list">
+                  <div><dt>最小</dt><dd id="bench-api-min">—</dd></div>
+                  <div><dt>中央値</dt><dd id="bench-api-median">—</dd></div>
+                  <div><dt>平均</dt><dd id="bench-api-avg">—</dd></div>
+                  <div><dt>最大</dt><dd id="bench-api-max">—</dd></div>
+                  <div><dt>ジッター（最大−最小）</dt><dd id="bench-api-jitter">—</dd></div>
+                </dl>
+              </div>
+              <div class="benchmark-card">
+                <h4>ページ画像（w=400）</h4>
+                <dl class="info-list">
+                  <div><dt>状態</dt><dd id="bench-image-status">—</dd></div>
+                  <div><dt>初回応答 (TTFB)</dt><dd id="bench-image-ttfb">—</dd></div>
+                  <div><dt>本文転送</dt><dd id="bench-image-transfer">—</dd></div>
+                  <div><dt>時間（合計）</dt><dd id="bench-image-time">—</dd></div>
+                  <div><dt>サイズ</dt><dd id="bench-image-size">—</dd></div>
+                  <div><dt>転送速度</dt><dd id="bench-image-speed">—</dd></div>
+                </dl>
+              </div>
+            </div>
           </section>
         </section>
         <section class="settings-panel" id="settings-panel-license" role="tabpanel" aria-labelledby="settings-tab-license" tabindex="0" hidden>
@@ -684,16 +700,22 @@ async function renderSettings() {
         const res = await fetch(imageUrl, { credentials: 'same-origin', cache: 'no-store' });
         observeVersionResponse(res);
         if (!res.ok) throw new Error(`画像取得 HTTP ${res.status}`);
+        const ttfb = performance.now() - start;
         const blob = await res.blob();
         const elapsed = Math.max(0.1, performance.now() - start);
+        const transfer = Math.max(0.1, elapsed - ttfb);
         const sizeKb = blob.size / 1024;
-        const speedKb = sizeKb / (elapsed / 1000);
+        const speedKb = sizeKb / (transfer / 1000);
         setText('bench-image-status', '取得成功');
+        setText('bench-image-ttfb', `${ttfb.toFixed(1)} ms`);
+        setText('bench-image-transfer', `${transfer.toFixed(1)} ms`);
         setText('bench-image-time', `${elapsed.toFixed(1)} ms`);
         setText('bench-image-size', `${sizeKb.toFixed(1)} KB`);
         setText('bench-image-speed', `${speedKb.toFixed(1)} KB/s`);
       } else {
         setText('bench-image-status', '蔵書がないためスキップ');
+        setText('bench-image-ttfb', '—');
+        setText('bench-image-transfer', '—');
         setText('bench-image-time', '—');
         setText('bench-image-size', '—');
         setText('bench-image-speed', '—');
@@ -980,18 +1002,21 @@ function tagsHtml(tags) {
 
 function bookCardHtml(b) {
   const href = `#/doc/${encodeURIComponent(b.id)}/0`;
+  const legacy = !!b.legacy_pdf_background;
+  const legacyNotice = legacy ? '<div class="legacy-notice" role="note">旧形式の本です。削除して取り込み直してください</div>' : '';
   const menuButton = `<button type="button" class="book-menu-btn" aria-label="${esc(b.title)} の操作メニュー" title="操作メニュー" aria-haspopup="menu" aria-expanded="false" data-book-menu="${esc(b.id)}">⋯</button>`;
   if (state.view === 'list') {
     return `
-      <article class="book-card book-row" data-book-id="${esc(b.id)}">
+      <article class="book-card book-row${legacy ? ' book-legacy' : ''}" data-book-id="${esc(b.id)}"${legacy ? ' data-legacy-pdf="true"' : ''}>
         <a class="book-card-link" href="${href}">
-          <img class="book-thumb" loading="lazy" src="/api/v1/books/${encodeURIComponent(b.id)}/pages/0/image?w=120" alt="">
+          ${legacy ? '<div class="book-thumb book-thumb-legacy" aria-hidden="true">旧形式</div>' : `<img class="book-thumb" loading="lazy" src="/api/v1/books/${encodeURIComponent(b.id)}/pages/0/image?w=120" alt="">`}
           <div class="row-main">
             <div class="title">${esc(b.title)}</div>
             <div class="row-meta">
               <span>${esc(b.author || '著者不明')}</span>
               <span>${b.page_count} ページ</span>
             </div>
+            ${legacyNotice}
             ${tagsHtml(b.tags)}
           </div>
         </a>
@@ -999,12 +1024,13 @@ function bookCardHtml(b) {
       </article>`;
   }
   return `
-    <article class="book-card" data-book-id="${esc(b.id)}">
+    <article class="book-card${legacy ? ' book-legacy' : ''}" data-book-id="${esc(b.id)}"${legacy ? ' data-legacy-pdf="true"' : ''}>
       <a class="book-card-link" href="${href}">
-        <img loading="lazy" src="/api/v1/books/${encodeURIComponent(b.id)}/pages/0/image?w=400" alt="">
+        ${legacy ? '<div class="book-thumb book-thumb-legacy" aria-hidden="true">旧形式</div>' : `<img loading="lazy" src="/api/v1/books/${encodeURIComponent(b.id)}/pages/0/image?w=400" alt="">`}
         <div class="meta">
           <div class="title">${esc(b.title)}</div>
           <div class="sub">${esc(b.author || '著者不明')} · ${b.page_count} ページ</div>
+          ${legacyNotice}
           ${tagsHtml(b.tags)}
         </div>
       </a>
@@ -1136,12 +1162,47 @@ async function renderLibrary() {
     const bookId = card.getAttribute('data-book-id');
     const getBook = () => state.books.find((b) => b.id === bookId);
     const menuBtn = card.querySelector('.book-menu-btn');
+    let longPressTimer = 0;
+    let suppressClickUntil = 0;
+    const cancelLongPress = () => {
+      if (longPressTimer) {
+        clearTimeout(longPressTimer);
+        longPressTimer = 0;
+      }
+    };
     card.addEventListener('contextmenu', (ev) => {
       const book = getBook();
       if (!book) return;
       ev.preventDefault();
+      cancelLongPress();
       openContextMenu(book, { x: ev.clientX, y: ev.clientY, anchorEl: menuBtn });
     });
+    card.addEventListener('pointerdown', (ev) => {
+      if (ev.pointerType !== 'touch' && ev.pointerType !== 'pen') return;
+      const book = getBook();
+      if (!book) return;
+      const startX = ev.clientX;
+      const startY = ev.clientY;
+      cancelLongPress();
+      longPressTimer = setTimeout(() => {
+        longPressTimer = 0;
+        suppressClickUntil = Date.now() + 700;
+        openContextMenu(book, { x: startX, y: startY, anchorEl: menuBtn });
+      }, 500);
+      const cancel = (moveEv) => {
+        if (moveEv && Math.hypot(moveEv.clientX - startX, moveEv.clientY - startY) > 10) cancelLongPress();
+      };
+      card.addEventListener('pointermove', cancel, { passive: true });
+      card.addEventListener('pointerup', cancelLongPress, { once: true });
+      card.addEventListener('pointercancel', cancelLongPress, { once: true });
+      card.addEventListener('pointerleave', cancelLongPress, { once: true });
+    });
+    card.addEventListener('click', (ev) => {
+      if (Date.now() < suppressClickUntil) {
+        ev.preventDefault();
+        ev.stopPropagation();
+      }
+    }, true);
     menuBtn?.addEventListener('click', (ev) => {
       ev.preventDefault();
       ev.stopPropagation();
@@ -1187,18 +1248,37 @@ function openContextMenu(book, opts = {}) {
   document.body.appendChild(menu);
   const items = [...menu.querySelectorAll('[role="menuitem"]')];
   const anchor = opts.anchorEl || null;
-  const mw = menu.offsetWidth;
-  const mh = menu.offsetHeight;
-  const pad = 8;
+  const rootStyle = getComputedStyle(document.documentElement);
+  const safe = (name) => {
+    const value = parseFloat(rootStyle.getPropertyValue(name));
+    return Number.isFinite(value) ? value : 0;
+  };
+  const bounds = {
+    left: safe('--safe-left') + 8,
+    right: window.innerWidth - safe('--safe-right') - 8,
+    top: safe('--safe-top') + 8,
+    bottom: window.innerHeight - safe('--safe-bottom') - 8,
+  };
+  const maxW = Math.max(120, bounds.right - bounds.left);
+  const maxH = Math.max(120, bounds.bottom - bounds.top);
+  menu.style.maxWidth = `${maxW}px`;
+  menu.style.maxHeight = `${maxH}px`;
+  const mw = Math.min(menu.offsetWidth, maxW);
+  const mh = Math.min(menu.offsetHeight, maxH);
   let left = opts.x ?? 0;
   let top = opts.y ?? 0;
   if (opts.anchorPosition && anchor) {
     const r = anchor.getBoundingClientRect();
     left = r.right - mw;
     top = r.bottom + 4;
+    if (top + mh > bounds.bottom) top = r.top - mh - 4;
+    if (left < bounds.left) left = r.left;
+  } else {
+    if (left + mw > bounds.right) left = left - mw;
+    if (top + mh > bounds.bottom) top = top - mh;
   }
-  left = Math.min(Math.max(pad, left), Math.max(pad, window.innerWidth - mw - pad));
-  top = Math.min(Math.max(pad, top), Math.max(pad, window.innerHeight - mh - pad));
+  left = Math.min(Math.max(bounds.left, left), Math.max(bounds.left, bounds.right - mw));
+  top = Math.min(Math.max(bounds.top, top), Math.max(bounds.top, bounds.bottom - mh));
   menu.style.left = `${left}px`;
   menu.style.top = `${top}px`;
   if (anchor) anchor.setAttribute('aria-expanded', 'true');
@@ -1252,14 +1332,14 @@ function openContextMenu(book, opts = {}) {
     } else if (action === 'export') {
       openExportModal(book);
     } else if (action === 'cache-low') {
-      void ensureBookPageCache(book.id, book.title, book.page_count, 'low', { onProgress: showCacheProgressBanner });
+      void ensureBookPageCache(book.id, book.title, book.page_count, 'low');
     } else if (action === 'cache-high') {
       openConfirmModal({
         title: '高画質をすべてキャッシュ',
         message: `「${book.title}」の全 ${book.page_count} ページを高画質（w=1600）でキャッシュします。容量を多く使います。よろしいですか？`,
         confirmLabel: 'キャッシュする',
         onConfirm: async () => {
-          void ensureBookPageCache(book.id, book.title, book.page_count, 'high', { onProgress: showCacheProgressBanner });
+          void ensureBookPageCache(book.id, book.title, book.page_count, 'high');
         },
       });
     } else if (action === 'delete') {
@@ -1687,8 +1767,375 @@ Object.assign(ICON, (() => {
     plus: wrap('<path d="M12 5v14"/><path d="M5 12h14"/>'),
     minus: wrap('<path d="M5 12h14"/>'),
     fit: wrap('<path d="M4 9V4h5"/><path d="M20 9V4h-5"/><path d="M4 15v5h5"/><path d="M20 15v5h-5"/>'),
+    bell: wrap('<path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/>'),
   };
 })());
+
+const supportsPopover = typeof HTMLElement !== 'undefined' && 'popover' in HTMLElement.prototype;
+const NOTIFICATION_STATUS_LABEL = {
+  running: '実行中',
+  done: '完了',
+  failed: '失敗',
+  cached: 'キャッシュ済み',
+  cancelled: 'キャンセル',
+  pending: '待機中',
+  info: '情報',
+};
+const FINISHED_NOTIFICATION_STATUSES = new Set(['done', 'failed', 'cached', 'cancelled']);
+const notifications = [];
+const dismissedNotificationIds = new Set();
+let notificationSeq = 0;
+let notificationPanelEl = null;
+
+function runningNotificationCount() {
+  return notifications.filter((n) => n.status === 'running').length;
+}
+
+function createNotification(input = {}) {
+  const notification = {
+    id: input.id || `notification-${++notificationSeq}`,
+    type: input.type || 'info',
+    title: String(input.title || ''),
+    detail: String(input.detail || ''),
+    status: input.status || 'info',
+    progress: input.progress || null,
+    actions: Array.isArray(input.actions) ? input.actions : [],
+    createdAt: Number(input.createdAt) || Date.now(),
+    read: !!input.read,
+  };
+  if (input.cache) notification.cache = { ...input.cache };
+  notifications.unshift(notification);
+  renderNotificationPanel();
+  syncNotificationUi();
+  return notification;
+}
+
+function updateNotification(id, patch = {}) {
+  const existing = notifications.find((n) => n.id === id);
+  if (!existing) return false;
+  Object.assign(existing, patch);
+  if (patch.actions) existing.actions = Array.isArray(patch.actions) ? patch.actions : [];
+  if (patch.cache) existing.cache = { ...existing.cache, ...patch.cache };
+  existing.updatedAt = Date.now();
+  renderNotificationPanel();
+  syncNotificationUi();
+  return true;
+}
+
+function removeNotification(id) {
+  const idx = notifications.findIndex((n) => n.id === id);
+  if (idx < 0) return false;
+  notifications.splice(idx, 1);
+  dismissedNotificationIds.add(id);
+  renderNotificationPanel();
+  syncNotificationUi();
+  return true;
+}
+
+function removeCacheJobNotifications(bookId = '', quality = '') {
+  let changed = false;
+  for (let i = notifications.length - 1; i >= 0; i--) {
+    const n = notifications[i];
+    if (n.type !== 'cache-job') continue;
+    if (bookId && n.cache?.bookId !== bookId) continue;
+    if (quality && n.cache?.quality !== quality) continue;
+    dismissedNotificationIds.add(n.id);
+    notifications.splice(i, 1);
+    changed = true;
+  }
+  if (changed) {
+    renderNotificationPanel();
+    syncNotificationUi();
+  }
+  return changed;
+}
+
+function clearFinishedNotifications() {
+  let changed = false;
+  for (let i = notifications.length - 1; i >= 0; i--) {
+    const n = notifications[i];
+    if (!FINISHED_NOTIFICATION_STATUSES.has(n.status)) continue;
+    dismissedNotificationIds.add(n.id);
+    notifications.splice(i, 1);
+    changed = true;
+  }
+  if (changed) {
+    renderNotificationPanel();
+    syncNotificationUi();
+  }
+  return changed;
+}
+
+function markAllNotificationsRead() {
+  let changed = false;
+  for (const n of notifications) {
+    if (!n.read) {
+      n.read = true;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+function notificationItemHtml(n) {
+  const statusLabel = NOTIFICATION_STATUS_LABEL[n.status] || n.status || '';
+  const progress = n.progress && Number(n.progress.total) > 0 ? n.progress : null;
+  const current = progress ? Math.max(0, Math.min(Number(progress.current) || 0, Number(progress.total))) : 0;
+  const total = progress ? Number(progress.total) : 0;
+  const percent = progress ? Math.max(0, Math.min(100, Math.round((current / total) * 100))) : 0;
+  const failed = progress ? Math.max(0, Number(progress.failed) || 0) : 0;
+  const qualityLabel = n.cache?.label || CACHE_QUALITY_LABEL[n.cache?.quality] || '';
+  const detailParts = [];
+  if (qualityLabel && n.type === 'cache-job') detailParts.push(`<span class="notification-quality" data-notification-quality>${esc(qualityLabel)}</span>`);
+  if (n.detail) detailParts.push(`<span class="notification-detail-text">${esc(n.detail)}</span>`);
+  let progressHtml = '';
+  if (progress) {
+    progressHtml = `
+      <div class="notification-progress-row">
+        <span class="notification-pages" data-notification-pages>${current}/${total} ページ</span>
+        <span class="notification-percent" data-notification-percent>${percent}%</span>
+        <span class="notification-failed" data-notification-failed>失敗 ${failed}</span>
+      </div>
+      <div class="notification-progress" role="progressbar" aria-label="${esc(n.title || '通知')} ${esc(qualityLabel || '進捗')}" aria-valuemin="0" aria-valuemax="${total}" aria-valuenow="${current}" aria-valuetext="${current}/${total} ページ (${percent}%)">
+        <div class="notification-progress-bar" style="width:${percent}%"></div>
+      </div>`;
+  }
+  const actions = (n.actions || []).map((a) => `<button type="button" class="notification-action" data-notification-action="${esc(a.id)}" data-notification-id="${esc(n.id)}" data-focus-key="action:${esc(n.id)}:${esc(a.id)}">${esc(a.label || a.id)}</button>`).join('');
+  return `
+    <article class="notification-item" role="listitem" data-notification-id="${esc(n.id)}" data-notification-type="${esc(n.type)}" data-status="${esc(n.status)}" data-read="${n.read ? 'true' : 'false'}">
+      <div class="notification-item-head">
+        <div class="notification-item-titles">
+          <div class="notification-title">${esc(n.title || '通知')}</div>
+          ${detailParts.length ? `<div class="notification-detail">${detailParts.join('')}</div>` : ''}
+        </div>
+        <span class="notification-status status-${esc(n.status)}" data-notification-status>${esc(statusLabel)}</span>
+        <button type="button" class="notification-dismiss" data-notification-dismiss="${esc(n.id)}" data-focus-key="dismiss:${esc(n.id)}" aria-label="「${esc(n.title || '通知')}」の通知を閉じる" title="通知を閉じる">×</button>
+      </div>
+      ${progressHtml}
+      ${actions ? `<div class="notification-actions">${actions}</div>` : ''}
+    </article>`;
+}
+
+function isNotificationPanelOpen() {
+  if (!notificationPanelEl) return false;
+  if (supportsPopover) return notificationPanelEl.matches(':popover-open');
+  return notificationPanelEl.hasAttribute('open');
+}
+
+function currentNotificationButton() {
+  return document.querySelector('[data-notification-button]');
+}
+
+function syncNotificationUi() {
+  ensureNotificationPanel();
+  const count = runningNotificationCount();
+  document.querySelectorAll('[data-notification-button]').forEach((btn) => {
+    btn.setAttribute('aria-expanded', isNotificationPanelOpen() ? 'true' : 'false');
+    const badge = btn.querySelector('[data-notification-badge]');
+    if (!badge) return;
+    badge.textContent = String(count);
+    badge.classList.toggle('hidden', count === 0);
+  });
+}
+
+function onNotificationDocPointer(ev) {
+  if (!notificationPanelEl) return;
+  if (notificationPanelEl.contains(ev.target)) return;
+  if (ev.target.closest?.('[data-notification-button]')) return;
+  closeNotificationPanel();
+}
+
+function onNotificationDocKey(ev) {
+  if (ev.key !== 'Escape') return;
+  ev.preventDefault();
+  closeNotificationPanel();
+}
+
+function handleNotificationPanelState(open) {
+  syncNotificationUi();
+  if (open) {
+    if (markAllNotificationsRead()) renderNotificationPanel();
+    const heading = notificationPanelEl?.querySelector('#notification-panel-title');
+    heading?.focus?.({ preventScroll: true });
+    if (!supportsPopover) {
+      document.addEventListener('pointerdown', onNotificationDocPointer, true);
+      document.addEventListener('keydown', onNotificationDocKey, true);
+    }
+  } else {
+    if (!supportsPopover) {
+      document.removeEventListener('pointerdown', onNotificationDocPointer, true);
+      document.removeEventListener('keydown', onNotificationDocKey, true);
+    }
+    const active = document.activeElement;
+    if (!active || active === document.body || notificationPanelEl?.contains(active)) {
+      currentNotificationButton()?.focus?.({ preventScroll: true });
+    }
+  }
+}
+
+function renderNotificationPanel() {
+  const panel = ensureNotificationPanel();
+  const list = panel.querySelector('#notification-list');
+  const running = runningNotificationCount();
+  const summary = panel.querySelector('[data-notification-running-count]');
+  if (summary) summary.textContent = running > 0 ? `実行中 ${running} 件` : '';
+  const clearBtn = panel.querySelector('[data-clear-finished-notifications]');
+  if (clearBtn) clearBtn.disabled = !notifications.some((n) => FINISHED_NOTIFICATION_STATUSES.has(n.status));
+  const active = document.activeElement;
+  const focusKey = panel.contains(active) ? active.getAttribute('data-focus-key') : '';
+  if (!notifications.length) {
+    list.innerHTML = '<p class="muted empty-inline notification-empty">通知はありません。</p>';
+  } else {
+    list.innerHTML = notifications.map(notificationItemHtml).join('');
+  }
+  if (focusKey) {
+    const target = Array.from(panel.querySelectorAll('[data-focus-key]')).find((el) => el.getAttribute('data-focus-key') === focusKey);
+    if (target) target.focus({ preventScroll: true });
+    else panel.querySelector('#notification-panel-title')?.focus?.({ preventScroll: true });
+  }
+}
+
+function onNotificationPanelClick(ev) {
+  const closeBtn = ev.target.closest?.('[data-notification-close]');
+  if (closeBtn) {
+    closeNotificationPanel();
+    return;
+  }
+  if (ev.target.closest?.('[data-clear-finished-notifications]')) {
+    clearFinishedNotifications();
+    return;
+  }
+  const dismissBtn = ev.target.closest?.('[data-notification-dismiss]');
+  if (dismissBtn) {
+    removeNotification(dismissBtn.getAttribute('data-notification-dismiss') || '');
+    return;
+  }
+  const actionBtn = ev.target.closest?.('[data-notification-action]');
+  if (actionBtn) {
+    const id = actionBtn.getAttribute('data-notification-id') || '';
+    const actionId = actionBtn.getAttribute('data-notification-action') || '';
+    const notification = notifications.find((n) => n.id === id);
+    if (!notification) return;
+    const action = (notification.actions || []).find((a) => a.id === actionId);
+    if (typeof action?.onSelect === 'function') {
+      action.onSelect(notification);
+    } else if (notification.type === 'cache-job' && actionId === 'cancel') {
+      cancelPageCacheJob(notification.cache?.bookId || '', notification.cache?.quality || 'low');
+    }
+  }
+}
+
+function ensureNotificationPanel() {
+  if (notificationPanelEl) return notificationPanelEl;
+  const panel = document.createElement('dialog');
+  panel.id = 'notification-panel';
+  panel.className = 'notification-panel';
+  panel.setAttribute('role', 'dialog');
+  panel.setAttribute('aria-labelledby', 'notification-panel-title');
+  if (supportsPopover) panel.setAttribute('popover', 'auto');
+  else panel.hidden = true;
+  panel.innerHTML = `
+    <div class="notification-panel-head">
+      <div class="notification-panel-heading">
+        <h2 id="notification-panel-title" tabindex="-1">通知</h2>
+        <span class="notification-running-count" data-notification-running-count role="status" aria-live="polite"></span>
+      </div>
+      <button type="button" class="notification-panel-close" data-notification-close data-focus-key="close" aria-label="通知パネルを閉じる" title="通知パネルを閉じる">×</button>
+    </div>
+    <div class="notification-panel-tools">
+      <button type="button" data-clear-finished-notifications data-focus-key="clear">完了した通知を消す</button>
+    </div>
+    <div class="notification-list" id="notification-list" role="list"></div>`;
+  document.body.append(panel);
+  notificationPanelEl = panel;
+  panel.addEventListener('click', onNotificationPanelClick);
+  panel.addEventListener('toggle', (ev) => {
+    if (!supportsPopover) return;
+    const open = ev.newState ? ev.newState === 'open' : panel.matches(':popover-open');
+    handleNotificationPanelState(open);
+  });
+  panel.addEventListener('close', () => {
+    if (!supportsPopover) handleNotificationPanelState(false);
+  });
+  if (!supportsPopover) {
+    panel.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        closeNotificationPanel();
+      }
+    });
+  }
+  return panel;
+}
+
+function openNotificationPanel() {
+  const panel = ensureNotificationPanel();
+  if (supportsPopover) {
+    if (!panel.matches(':popover-open')) panel.showPopover();
+  } else {
+    panel.hidden = false;
+    if (!panel.hasAttribute('open')) panel.show();
+    handleNotificationPanelState(true);
+  }
+}
+
+function closeNotificationPanel() {
+  const panel = ensureNotificationPanel();
+  if (supportsPopover) {
+    if (panel.matches(':popover-open')) panel.hidePopover();
+  } else if (panel.hasAttribute('open')) {
+    panel.close();
+  }
+}
+
+function toggleNotificationPanel() {
+  if (isNotificationPanelOpen()) closeNotificationPanel();
+  else openNotificationPanel();
+}
+
+function updateCacheJobNotification(info) {
+  const id = `cache-job:${info.jobId}`;
+  if (dismissedNotificationIds.has(id)) return;
+  const label = CACHE_QUALITY_LABEL[info.quality] || info.quality || '';
+  const total = Math.max(0, Number(info.totalPages) || 0);
+  const current = Math.max(0, Number(info.cached) || 0);
+  const failed = Math.max(0, Number(info.failed) || 0);
+  const initialCached = Math.max(0, Number(info.initialCached) || 0);
+  let status = 'running';
+  if (info.done) {
+    if (info.cancelled) status = 'cancelled';
+    else if (failed > 0 || current < total) status = 'failed';
+    else if (initialCached >= total) status = 'cached';
+    else status = 'done';
+  }
+  const actions = status === 'running' ? [{ id: 'cancel', label: 'キャンセル' }] : [];
+  const patch = {
+    type: 'cache-job',
+    title: info.title || '無題',
+    detail: `全 ${total} ページ`,
+    status,
+    progress: { current, total, failed, percent: total > 0 ? Math.round((current / total) * 100) : 0 },
+    actions,
+    cache: { bookId: info.bookId, quality: info.quality, label },
+  };
+  const existing = notifications.find((n) => n.id === id);
+  if (existing) {
+    Object.assign(existing, patch);
+    existing.updatedAt = Date.now();
+    renderNotificationPanel();
+    syncNotificationUi();
+    return;
+  }
+  const created = {
+    id,
+    ...patch,
+    createdAt: Date.now(),
+    read: false,
+  };
+  notifications.unshift(created);
+  renderNotificationPanel();
+  syncNotificationUi();
+}
 
 const LOWRES_CACHE_NAME = 'nekono-lowres-pages-v1';
 const LOWRES_META_KEY = 'nekono-lowres-cache-meta-v1';
@@ -2038,6 +2485,7 @@ async function deleteQualityCacheLocked(bookId, quality, { notify = true } = {})
   invalidateLowResMetaCache();
   bumpPageCacheGenerationLocked(bookId, quality);
   cancelLocalCacheJob(bookId, quality);
+  removeCacheJobNotifications(bookId, quality);
   const removed = await removeCacheKeysByPrefix(lowResBookKeyPrefix(bookId, quality));
   if (!removed) return false;
   const meta = loadLowResMeta();
@@ -2066,6 +2514,7 @@ async function deleteBookCacheLocked(bookId, { notify = true } = {}) {
   invalidateLowResMetaCache();
   bumpPageCacheGenerationLocked(bookId);
   cancelLocalCacheJob(bookId);
+  removeCacheJobNotifications(bookId);
   const removed = await removeCacheKeysByPrefix(lowResBookKeyPrefix(bookId));
   if (!removed) return false;
   const meta = loadLowResMeta();
@@ -2178,6 +2627,7 @@ async function clearLowResCache() {
     job.controller.abort();
   }
   lowResJobs.clear();
+  removeCacheJobNotifications();
   await withCacheGlobalTransaction(async () => {
     invalidateLowResMetaCache();
     bumpPageCacheGenerationLocked('');
@@ -2365,44 +2815,6 @@ function ensureLowResPageCached(bookId, page, { title = '', totalPages = 0, sign
   return ensurePageCached(bookId, 'low', page, { title, totalPages, signal, retries });
 }
 
-function showCacheProgressBanner(info) {
-  let banner = document.querySelector('[data-cache-progress]');
-  if (!banner) {
-    banner = document.createElement('div');
-    banner.className = 'cache-progress-banner';
-    banner.setAttribute('data-cache-progress', '');
-    banner.setAttribute('role', 'status');
-    banner.setAttribute('aria-live', 'polite');
-    const text = document.createElement('span');
-    text.className = 'cache-progress-text';
-    const action = document.createElement('button');
-    action.type = 'button';
-    action.className = 'cache-progress-action';
-    banner.append(text, action);
-    document.body.append(banner);
-  }
-  const text = banner.querySelector('.cache-progress-text');
-  const action = banner.querySelector('.cache-progress-action');
-  const label = CACHE_QUALITY_LABEL[info.quality] || info.quality;
-  const title = info.title ? `「${info.title}」` : '';
-  const total = info.totalPages ?? info.total ?? 0;
-  if (info.done) {
-    if (text) text.textContent = info.cancelled
-      ? `${title}${label}キャッシュをキャンセルしました（${info.cached}/${total} ページ）`
-      : `${title}${label}キャッシュ完了: ${info.cached}/${total} ページ${info.failed ? `（失敗 ${info.failed}）` : ''}`;
-    if (action) {
-      action.textContent = '閉じる';
-      action.onclick = () => banner.remove();
-    }
-  } else {
-    if (text) text.textContent = `${title}${label}キャッシュ中… ${info.cached}/${total} ページ${info.failed ? `（失敗 ${info.failed}）` : ''}`;
-    if (action) {
-      action.textContent = 'キャンセル';
-      action.onclick = () => cancelPageCacheJob(info.bookId, info.quality);
-    }
-  }
-}
-
 function cancelPageCacheJob(bookId, quality = 'low') {
   const job = lowResJobs.get(`${bookId}:${quality}`);
   if (!job) return false;
@@ -2411,11 +2823,14 @@ function cancelPageCacheJob(bookId, quality = 'low') {
   return true;
 }
 
+let cacheJobSeq = 0;
 function ensureBookPageCache(bookId, title = '', totalPages = 0, quality = 'low', { onProgress } = {}) {
   if (!bookId || !(totalPages > 0)) return Promise.resolve();
   const jobKey = `${bookId}:${quality}`;
   const existing = lowResJobs.get(jobKey);
   if (existing) {
+    existing.listeners.add(updateCacheJobNotification);
+    try { updateCacheJobNotification(existing.snapshot(existing.done)); } catch { /* ignore progress callback errors */ }
     if (onProgress) {
       existing.listeners.add(onProgress);
       try { onProgress(existing.snapshot(existing.done)); } catch { /* ignore progress callback errors */ }
@@ -2430,24 +2845,29 @@ function ensureBookPageCache(bookId, title = '', totalPages = 0, quality = 'low'
   for (let page = 0; page < totalPages; page++) {
     if (!Object.prototype.hasOwnProperty.call(existingPages, page)) queue.push(page);
   }
+  const initialCached = totalPages - queue.length;
   const job = {
     controller,
     promise: null,
     cancelled: false,
     done: false,
     listeners: new Set(),
+    jobId: `${jobKey}:${Date.now()}:${++cacheJobSeq}`,
     bookId,
     quality,
     title,
     totalPages,
-    cachedCount: totalPages - queue.length,
+    initialCached,
+    cachedCount: initialCached,
     failedCount: 0,
     snapshot(done = this.done) {
       return {
+        jobId: this.jobId,
         bookId: this.bookId,
         quality: this.quality,
         title: this.title,
         totalPages: this.totalPages,
+        initialCached: this.initialCached,
         cached: this.cachedCount,
         failed: this.failedCount,
         done,
@@ -2461,6 +2881,7 @@ function ensureBookPageCache(bookId, title = '', totalPages = 0, quality = 'low'
       }
     },
   };
+  job.listeners.add(updateCacheJobNotification);
   if (onProgress) job.listeners.add(onProgress);
   lowResJobs.set(jobKey, job);
   job.broadcast(false);
@@ -2733,6 +3154,27 @@ async function renderViewer(bookId, page) {
     ]);
   } catch (e) {
     if (version !== renderSeq) return;
+    if (e?.code === 'legacy_pdf_background' || /旧形式の本です/.test(e?.message || '')) {
+      root.innerHTML = `${topbarHtml()}<div class="loading legacy-viewer-error" role="alert">
+        <p class="legacy-viewer-message">旧形式の本です。削除して取り込み直してください。</p>
+        <div class="row legacy-viewer-actions">
+          <button type="button" class="danger" id="legacy-delete-book">この本を削除</button>
+          <a href="#/" class="back-link">蔵書一覧へ戻る</a>
+        </div>
+      </div>`;
+      bindTopbar();
+      document.getElementById('legacy-delete-book')?.addEventListener('click', async () => {
+        try {
+          await api(`/api/v1/books/${encodeURIComponent(bookId)}`, { method: 'DELETE' });
+          removeOpenBook(bookId);
+          removeCacheJobNotifications(bookId);
+          location.hash = '#/';
+        } catch (err) {
+          alert(`削除に失敗しました: ${err.message || err}`);
+        }
+      });
+      return;
+    }
     root.innerHTML = `${topbarHtml()}<div class="loading">ページを開けません: ${esc(e.message)} <a href="#/">蔵書一覧へ</a></div>`;
     bindTopbar();
     return;

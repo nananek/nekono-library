@@ -127,15 +127,15 @@ func TestIntegrationWorkerImportExport(t *testing.T) {
 	if bookID == "" || res["duplicate"] == true {
 		t.Fatalf("import result=%v", res)
 	}
-	// Upload row and staged object removed; background PDF kept under assets/<sha>.
+	// Upload row and staged object removed; the source PDF is not stored.
 	if _, err := store.GetUpload(ctx, uploadID); err == nil {
 		t.Fatal("upload row should be deleted after import")
 	}
 	if _, err := blobs.Stat(ctx, storage.UploadKey(uploadID)); err == nil {
 		t.Fatal("upload object should be deleted after import")
 	}
-	if info, err := blobs.Stat(ctx, storage.AssetKey(sha)); err != nil || info.Size != int64(len(pdfData)) {
-		t.Fatalf("background asset missing: %+v err=%v", info, err)
+	if info, err := blobs.Stat(ctx, storage.AssetKey(sha)); err == nil {
+		t.Fatalf("source PDF asset must not be stored: %+v", info)
 	}
 	book, err := store.GetBook(ctx, bookID)
 	if err != nil || book.Title != "取り込みテスト" || book.Author != "著者" || book.SourceKind != "pdf" || book.PageCount != 1 {
@@ -147,6 +147,31 @@ func TestIntegrationWorkerImportExport(t *testing.T) {
 	page, err := store.GetPage(ctx, bookID, 0)
 	if err != nil || page.Text == "" || !bytes.Contains([]byte(page.Text), []byte("Integration Hello")) {
 		t.Fatalf("page text=%q err=%v", page.Text, err)
+	}
+	var bg map[string]any
+	if err := json.Unmarshal(page.BgRef, &bg); err != nil {
+		t.Fatalf("page bg_ref=%s: %v", page.BgRef, err)
+	}
+	if bg["kind"] != "image" {
+		t.Fatalf("page bg_ref kind=%v want image: %s", bg["kind"], page.BgRef)
+	}
+	pageKey, _ := bg["object_key"].(string)
+	if pageKey == "" || pageKey == storage.AssetKey(sha) {
+		t.Fatalf("page image key=%q", pageKey)
+	}
+	if info, err := blobs.Stat(ctx, pageKey); err != nil || info.Size == 0 {
+		t.Fatalf("page image asset missing: %+v err=%v", info, err)
+	}
+	if book.CoverPath != pageKey {
+		t.Fatalf("cover=%q want page image %q", book.CoverPath, pageKey)
+	}
+	// No legacy PDF migration jobs are created for a new image-based import.
+	var migrationJobs int
+	if err := store.Pool().QueryRow(ctx, `SELECT count(*) FROM jobs WHERE kind='migrate_pdf'`).Scan(&migrationJobs); err != nil {
+		t.Fatal(err)
+	}
+	if migrationJobs != 0 {
+		t.Fatalf("unexpected migration jobs=%d", migrationJobs)
 	}
 	hits, err := search.NewPG(store.Pool()).Search(ctx, search.Query{Query: "Integration Hello", Limit: 10})
 	if err != nil || len(hits) != 1 || hits[0].BookID != bookID {

@@ -11,10 +11,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/pdfcpu/pdfcpu/pkg/api"
-	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu"
-	pcmodel "github.com/pdfcpu/pdfcpu/pkg/pdfcpu/model"
-
 	"github.com/nananek/nekono-library/server/internal/model"
 	pdfpkg "github.com/nananek/nekono-library/server/internal/pdf"
 	"github.com/nananek/nekono-library/server/internal/storage"
@@ -162,19 +158,20 @@ func readExport(t *testing.T, st storage.BlobStore, key string) []byte {
 	return buf.Bytes()
 }
 
-func TestExportGoodNotesPageExtractionOrderAndOutlines(t *testing.T) {
+func TestExportGoodNotesPageOrderAndOutlines(t *testing.T) {
 	st, err := storage.NewLocal(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	putBlob(t, st, "assets/bg3", buildTextPDF([]string{"Page A", "Page B", "Page C"}))
-	putBlob(t, st, "assets/img", testImage(t, "png", 20, 30))
+	putBlob(t, st, "assets/p1", testImage(t, "jpeg", 60, 80))
+	putBlob(t, st, "assets/p2", testImage(t, "png", 40, 50))
+	putBlob(t, st, "assets/p3", testImage(t, "jpeg", 70, 90))
 	pages := []pageForExport{
-		{Idx: 0, WidthPt: 300, HeightPt: 400, BgRef: map[string]any{"kind": "pdf", "object_key": "assets/bg3", "page": float64(1)}},
-		{Idx: 1, WidthPt: 100, HeightPt: 150, BgRef: map[string]any{"kind": "image", "object_key": "assets/img"}},
-		{Idx: 2, WidthPt: 300, HeightPt: 400, BgRef: map[string]any{"kind": "pdf", "object_key": "assets/bg3", "page": float64(0)}},
-		{Idx: 3, WidthPt: 300, HeightPt: 400, BgRef: map[string]any{"kind": "pdf", "object_key": "assets/bg3", "page": float64(0)}},
-		{Idx: 4, WidthPt: 300, HeightPt: 400, BgRef: map[string]any{"kind": "pdf", "object_key": "assets/bg3", "page": float64(2)}},
+		{Idx: 0, WidthPt: 300, HeightPt: 400, BgRef: map[string]any{"kind": "image", "object_key": "assets/p2"}},
+		{Idx: 1, WidthPt: 100, HeightPt: 150, BgRef: map[string]any{"kind": "image", "object_key": "assets/p3"}},
+		{Idx: 2, WidthPt: 300, HeightPt: 400, BgRef: map[string]any{"kind": "image", "object_key": "assets/p1"}},
+		{Idx: 3, WidthPt: 300, HeightPt: 400, BgRef: map[string]any{"kind": "image", "object_key": "assets/p1"}},
+		{Idx: 4, WidthPt: 300, HeightPt: 400, BgRef: map[string]any{"kind": "image", "object_key": "assets/p2"}},
 	}
 	outlines := []model.OutlineNode{
 		{ID: "n1", Title: "Section B", PageIdx: 0, Children: []model.OutlineNode{{ID: "n2", Title: "Page A", PageIdx: 2}}},
@@ -195,12 +192,6 @@ func TestExportGoodNotesPageExtractionOrderAndOutlines(t *testing.T) {
 	if doc.PageCount != 5 {
 		t.Fatalf("page count=%d want 5", doc.PageCount)
 	}
-	wantTexts := []string{"Page B", "", "Page A", "Page A", "Page C"}
-	for i, want := range wantTexts {
-		if !strings.Contains(doc.Pages[i].Text, want) {
-			t.Fatalf("page %d text=%q want contains %q", i, doc.Pages[i].Text, want)
-		}
-	}
 	if len(doc.Outline) != 2 || doc.Outline[0].Title != "Section B" || doc.Outline[0].PageIdx != 0 {
 		t.Fatalf("outline=%+v", doc.Outline)
 	}
@@ -217,10 +208,11 @@ func TestExportGoodNotesOnlyReferencedPagesRepro(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	putBlob(t, st, "assets/bg3", buildTextPDF([]string{"Page A", "Page B", "Page C"}))
+	putBlob(t, st, "assets/p1", testImage(t, "jpeg", 60, 80))
+	putBlob(t, st, "assets/p2", testImage(t, "png", 40, 50))
 	pages := []pageForExport{
-		{Idx: 0, WidthPt: 300, HeightPt: 400, BgRef: map[string]any{"kind": "pdf", "object_key": "assets/bg3", "page": float64(0)}},
-		{Idx: 1, WidthPt: 300, HeightPt: 400, BgRef: map[string]any{"kind": "pdf", "object_key": "assets/bg3", "page": float64(1)}},
+		{Idx: 0, WidthPt: 210, HeightPt: 310, BgRef: map[string]any{"kind": "image", "object_key": "assets/p1"}},
+		{Idx: 1, WidthPt: 320, HeightPt: 420, BgRef: map[string]any{"kind": "image", "object_key": "assets/p2"}},
 	}
 	r := &exportRunner{blobs: st, cacheDir: t.TempDir()}
 	key, err := r.run(context.Background(), "job-repro", "book-repro", "goodnotes", pages, nil)
@@ -234,8 +226,8 @@ func TestExportGoodNotesOnlyReferencedPagesRepro(t *testing.T) {
 	if doc.PageCount != 2 {
 		t.Fatalf("page count=%d want 2", doc.PageCount)
 	}
-	if !strings.Contains(doc.Pages[0].Text, "Page A") || !strings.Contains(doc.Pages[1].Text, "Page B") {
-		t.Fatalf("texts=%q / %q", doc.Pages[0].Text, doc.Pages[1].Text)
+	if doc.Pages[0].WidthPt != 210 || doc.Pages[1].WidthPt != 320 {
+		t.Fatalf("page dims=%v / %v", doc.Pages[0].WidthPt, doc.Pages[1].WidthPt)
 	}
 }
 
@@ -268,38 +260,21 @@ func TestExportImagesWithOutlines(t *testing.T) {
 	}
 }
 
-func pdfWithBookmark(t *testing.T, title string) []byte {
-	t.Helper()
-	data := buildTextPDF([]string{"One", "Two"})
-	ctx, err := api.ReadAndValidate(context.Background(), bytes.NewReader(data), pcmodel.NewDefaultConfiguration())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := pdfcpu.AddBookmarks(context.Background(), ctx, []pdfcpu.Bookmark{{Title: title, PageFrom: 1}}, true); err != nil {
-		t.Fatal(err)
-	}
-	var out bytes.Buffer
-	if err := api.WriteContext(context.Background(), ctx, &out); err != nil {
-		t.Fatal(err)
-	}
-	return out.Bytes()
-}
-
-func TestExportPDFReplacesOutlineWithDBTree(t *testing.T) {
+func TestExportReplacesOutlineWithDBTree(t *testing.T) {
 	st, err := storage.NewLocal(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	putBlob(t, st, "assets/orig", pdfWithBookmark(t, "Old Bookmark"))
+	putBlob(t, st, "assets/orig", testImage(t, "jpeg", 60, 80))
 	pages := []pageForExport{
-		{Idx: 0, WidthPt: 300, HeightPt: 400, BgRef: map[string]any{"kind": "pdf", "object_key": "assets/orig", "page": float64(0)}},
-		{Idx: 1, WidthPt: 300, HeightPt: 400, BgRef: map[string]any{"kind": "pdf", "object_key": "assets/orig", "page": float64(1)}},
+		{Idx: 0, WidthPt: 300, HeightPt: 400, BgRef: map[string]any{"kind": "image", "object_key": "assets/orig"}},
+		{Idx: 1, WidthPt: 300, HeightPt: 400, BgRef: map[string]any{"kind": "image", "object_key": "assets/orig"}},
 	}
 	outlines := []model.OutlineNode{{ID: "db1", Title: "DB Outline", PageIdx: 1}}
 	r := &exportRunner{blobs: st, cacheDir: t.TempDir()}
 	key, err := r.run(context.Background(), "job-pdf", "book-pdf", "pdf", pages, outlines)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("run: %v", err)
 	}
 	doc, err := pdfpkg.Parse(readExport(t, st, key))
 	if err != nil {
@@ -308,7 +283,7 @@ func TestExportPDFReplacesOutlineWithDBTree(t *testing.T) {
 	if len(doc.Outline) != 1 || doc.Outline[0].Title != "DB Outline" || doc.Outline[0].PageIdx != 1 {
 		t.Fatalf("outline=%+v", doc.Outline)
 	}
-	// Empty DB outline removes the source bookmark as DB is the source of truth.
+	// Empty DB outline removes bookmarks from the generated PDF.
 	key2, err := r.run(context.Background(), "job-pdf2", "book-pdf", "pdf", pages, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -322,16 +297,15 @@ func TestExportPDFReplacesOutlineWithDBTree(t *testing.T) {
 	}
 }
 
-func TestExportGoodNotesInvalidPageFails(t *testing.T) {
+func TestExportRejectsLegacyPDFBackground(t *testing.T) {
 	st, err := storage.NewLocal(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	putBlob(t, st, "assets/bg3", buildTextPDF([]string{"Page A"}))
 	pages := []pageForExport{{Idx: 0, WidthPt: 300, HeightPt: 400,
 		BgRef: map[string]any{"kind": "pdf", "object_key": "assets/bg3", "page": float64(5)}}}
 	r := &exportRunner{blobs: st, cacheDir: t.TempDir()}
-	if _, err := r.run(context.Background(), "job-bad", "book", "goodnotes", pages, nil); err == nil {
-		t.Fatal("expected error for out of range background page")
+	if _, err := r.run(context.Background(), "job-bad", "book", "goodnotes", pages, nil); err == nil || !strings.Contains(err.Error(), "legacy_pdf_background") {
+		t.Fatalf("expected legacy_pdf_background error, got %v", err)
 	}
 }

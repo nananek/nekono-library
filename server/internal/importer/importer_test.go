@@ -561,11 +561,24 @@ func TestParseGoodNotesSynthetic(t *testing.T) {
 		t.Fatalf("page0 dims=%vx%v", book.Pages[0].WidthPt, book.Pages[0].HeightPt)
 	}
 	ref := book.Pages[1].BgRef.(map[string]any)
-	if ref["kind"] != "pdf" || ref["object_key"] != pdfKey || ref["page"] != 0 {
+	pageKey, _ := ref["object_key"].(string)
+	if ref["kind"] != "image" || pageKey == "" || len(sink.files[pageKey]) == 0 {
 		t.Fatalf("page1 bg_ref=%+v", ref)
 	}
-	if len(sink.files[pdfKey]) == 0 || len(sink.files[imgKey]) == 0 {
-		t.Fatalf("assets missing: pdf=%d img=%d", len(sink.files[pdfKey]), len(sink.files[imgKey]))
+	if !strings.HasPrefix(pageKey, "assets/") || ref["source"] == "pdf" {
+		t.Fatalf("page1 bg_ref=%+v", ref)
+	}
+	if len(sink.files[imgKey]) == 0 {
+		t.Fatalf("attachment image asset missing: %d", len(sink.files[imgKey]))
+	}
+	if _, exists := sink.files[pageKey]; !exists {
+		t.Fatalf("page1 image asset missing: %s", pageKey)
+	}
+	if _, exists := sink.files[pdfKey]; exists {
+		t.Fatalf("source PDF asset must not be stored: %s", pdfKey)
+	}
+	if len(sink.files) != 3 {
+		t.Fatalf("expected 2 page images + 1 attachment, got %d", len(sink.files))
 	}
 	if len(book.Outline) != 2 || book.Outline[0].Title != "第2章" || book.Outline[0].PageIdx != 0 || book.Outline[1].Title != "第1章" || book.Outline[1].PageIdx != 1 {
 		t.Fatalf("outline=%+v", book.Outline)
@@ -805,5 +818,51 @@ func TestGoodNotesSharedImageAttachmentReadOnce(t *testing.T) {
 	}
 	if len(sink.files) != 1 {
 		t.Fatalf("expected one cached image asset, got %d", len(sink.files))
+	}
+}
+
+func TestParsePDFBookStoresPageImagesInsteadOfSourcePDF(t *testing.T) {
+	data := buildTwoPagePDF()
+	sum := sha256.Sum256(data)
+	sourceKey := "assets/" + hex.EncodeToString(sum[:])
+	sink := newMemSink()
+	book, err := ParsePDFBook(context.Background(), data, hex.EncodeToString(sum[:]), sink)
+	if err != nil {
+		t.Fatalf("ParsePDFBook: %v", err)
+	}
+	if len(book.Pages) != 2 {
+		t.Fatalf("pages=%d", len(book.Pages))
+	}
+	if _, exists := sink.files[sourceKey]; exists {
+		t.Fatalf("source PDF asset must not be stored: %s", sourceKey)
+	}
+	for i, p := range book.Pages {
+		ref := p.BgRef.(map[string]any)
+		if ref["kind"] != "image" {
+			t.Fatalf("page %d bg_ref=%+v", i, ref)
+		}
+		key, _ := ref["object_key"].(string)
+		if key == "" || len(sink.files[key]) == 0 {
+			t.Fatalf("page %d image missing: %+v", i, ref)
+		}
+		if ref["width_px"] != 1250 || ref["height_px"] != 1667 {
+			t.Fatalf("page %d pixel dims=%v x %v", i, ref["width_px"], ref["height_px"])
+		}
+		if dpi, _ := ref["dpi"].(float64); dpi < 299 || dpi > 301 {
+			t.Fatalf("page %d dpi=%v", i, ref["dpi"])
+		}
+		cfg, format, err := image.DecodeConfig(bytes.NewReader(sink.files[key]))
+		if err != nil || format != "jpeg" || cfg.Width != 1250 || cfg.Height != 1667 {
+			t.Fatalf("page %d image format=%s cfg=%dx%d err=%v", i, format, cfg.Width, cfg.Height, err)
+		}
+		if !strings.Contains(p.Text, "Page") {
+			t.Fatalf("page %d text=%q", i, p.Text)
+		}
+	}
+	if len(sink.files) != 2 {
+		t.Fatalf("expected exactly 2 page image assets, got %d", len(sink.files))
+	}
+	if book.CoverKey == "" || book.CoverKey == sourceKey {
+		t.Fatalf("cover=%q", book.CoverKey)
 	}
 }

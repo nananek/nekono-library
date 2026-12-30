@@ -2,7 +2,7 @@
 
 PDF・GoodNotes 6（`.goodnotes`）・スキャン本 ZIP を同じ蔵書として管理する電子書籍ライブラリです。設計書は [docs/design.md](docs/design.md) にあります。
 
-現在は M1（サーバー骨格、認証、アップロードと取り込み、検索、ビューア PWA、書き出し PDF）に加え、M2 として注釈モデルと操作ログ同期 API、PWA ビューアの注釈編集 UI を実装しています。
+現在は M1（サーバー骨格、認証、アップロードと取り込み、検索、ビューア PWA、書き出し PDF）に加え、M2 として注釈モデルと操作ログ同期 API、PWA ビューアの注釈編集 UI を実装しています。PDF と `.goodnotes` の背景はページ画像として保存し、取り込んだ PDF 自体は保存しません。低画質・高画質のページキャッシュ、通知センター、疎通ベンチマーク、更新検知も PWA に含みます。
 
 ## 構成
 
@@ -24,7 +24,7 @@ deploy/                    docker compose、serve.json、config/（*.env.example
 
 ## セットアップ（Docker Compose）
 
-Docker Compose v2.30 以降が必要です（`env_file` の `format: raw` を使用するため）。
+Docker Compose v2.30 以降を使ってください。`env_file` の `format: raw` を使用します。
 
 1. 非秘密の設定は `deploy/config/*.env.example` から `deploy/config/*.env` を作り、秘密情報は `deploy/secret/` にファイルを分けて 0600 で置きます。`deploy/volumes/`、`deploy/secret/`、`deploy/config/*.env` は Git の対象外です。
 
@@ -65,7 +65,7 @@ Docker Compose v2.30 以降が必要です（`env_file` の `format: raw` を使
    出力された `$argon2id$...` を `deploy/secret/app.env` の `LIBRARY_PASSWORD_HASH` に設定します。各 `env_file` は `format: raw` で読み込むため、`$` はそのまま書きます。
 3. `docker compose -f deploy/docker-compose.yml up -d`
 
-   `app` は `ghcr.io/nananek/nekono-library:latest` を使います。ローカルの `server` をビルドして同じ compose で動かす場合は、先に `docker build -t ghcr.io/nananek/nekono-library:latest server` でイメージを差し替えてください。
+   コンテナイメージは既定で `ghcr.io/nananek/nekono-library:latest` を使います。ローカルの `server` をビルドして同じ compose で動かす場合は、先に `docker build -t ghcr.io/nananek/nekono-library:latest server` でイメージを差し替えてください。
 
 `app`・`db`・`storage` は `network_mode: "none"` で、共有ボリューム上の UDS だけで通信します。外部ネットワークを持つのは `tailscale` と、そのネットワーク名前空間を共有して 80→443 リダイレクトを担う `redirect-https` だけです。`app` は UDS 共有のため `group_add: ["0"]` で補助グループ 0 を保持し、降権後もそのグループを残します。
 
@@ -191,13 +191,14 @@ bash e2e/scripts/run-e2e.sh npm --prefix e2e test
 
 ## M1 の範囲と既知の差分
 
-- **PDF エンジンの差分**: 設計書 §4 は UniPDF を指定していますが、UniPDF は有効なライセンスキーが無いと実行時に `unipdf license code required` で拒否されるため、このリポジトリでは AGPL 互換の代替として `pdfcpu`（構造・目次・ページ抽出/結合・画像からの PDF 生成）、`ledongthuc/pdf`（座標付きテキスト）、`go-fitz`（MuPDF によるページ描画）を使用しています。設計書は変更していません。ライセンスキーを用意できる環境では `internal/pdf` と `internal/jobs/export.go` の実装を差し替えられます。
+- **PDF エンジン**: `pdfcpu`（構造・目次・ページ抽出/結合・画像からの PDF 生成）、`ledongthuc/pdf`（座標付きテキスト）、`go-fitz`（MuPDF によるページ描画）を使用しています。UniPDF は有効なライセンスキーがないと実行時に拒否されるため使っていません。
 - **MuPDF の CJK フォント制約**: `go-fitz` 同梱の MuPDF は `TOFU` / `TOFU_CJK` 有効でビルドされており CJK ビルトインフォントを含みません。フォント埋め込み済み PDF は描画できますが、非埋め込みの CJK フォントを使う PDF のページ画像描画ではグリフが欠け、`syntax error: cannot find builtin CJK font` が stderr に出ます（go-fitz は warning callback のみ抑制し、error callback は抑制しません）。コンテナに CJK フォントを置くだけでは MuPDF が OS フォントを検索しないため解決せず、`fz_install_load_system_font_funcs` 等の登録または CJK フォント有効な MuPDF の再ビルドが必要です。テキスト抽出側はこの制約の影響を受けません。
-- **`.goodnotes`**: 形式調査メモ（ZIP コンテナ、`index.*.pb` の varint 区切りストリーム、`index.events.pb` のエンベロープ `{1: objectUUID, N: payload}`、type 2/6/30/31/54/55/60/65、UUID 最終バイト +1 のファイル名導出、`attachments/`、`notes/` のバージョンレコード + 要素ペイロードペア）に沿って Go に移植しています。`notes/` のストローク（field 7、`bv41` の生 float32 点列とパックの始点-終点直線近似）、画像（field 1）、テキストボックス（field 8 の RTF）は `elements` テーブルへ保存し、ページ API の `elements` に返します。共有される背景 PDF・画像添付は `fpath` 単位で生バイトをキャッシュし、ZIP 展開と展開バジェット計上は 1 回だけ行います。`search/` のページ別手書き認識は可能与えられた UUID からページ対応を推定し、対応不能な場合は順序フォールバックと警告を残します。実サンプル `.goodnotes` fixture はリポジトリに含めていないため、検証は形式メモに沿った合成 fixture で行っています。
-- **書き出し**: 注釈なし PDF のみです。PDF 原本・スキャン本・`.goodnotes` の各経路で、DB の目次ツリーを PDF のしおり（TOC）として書き込みます（DB が空なら元のしおりを除去）。`.goodnotes` は背景 PDF の参照ページだけをページ単位で抽出して順番どおり結合し、画像背景も混在順に結合します。注釈付き書き出しは M2 で実装します。
+- **`.goodnotes`**: 形式仕様は [docs/import-formats.md](docs/import-formats.md) にまとめています。背景 PDF はページごとに画像化して `assets/<sha256>` へ保存し、PDF チャンク自体は保存しません。添付画像は元の画素寸法と形式のまま保存します。`notes/` のストローク（field 7、`bv41` の生 float32 点列とパックの始点-終点直線近似）、画像（field 1）、テキストボックス（field 8 の RTF）は `elements` テーブルへ保存し、ページ API の `elements` に返します。共有される添付ファイルは展開バジェットを共有し、1 回だけ読み込みます。実サンプル `.goodnotes` fixture はリポジトリに含めていないため、検証は形式仕様に沿った合成 fixture で行っています。
+- **画像ベース取り込みと旧形式**: PDF はページの MediaBox/CropBox/UserUnit/Rotate と埋め込み画像を読み、画像主体のページは元画像の画素寸法と形式を尊重し、ベクター・複合ページはメタデータから画素寸法を計算して 300dpi 相当をフォールバックにします（極端な大寸法のみ上限を適用）。PDF 由来の元 PDF アセットは保存しません。旧形式の `pages.bg_ref.kind == "pdf"` の本は非対応で、ページ取得 API とページ画像 API が `409 legacy_pdf_background` を返します。一覧とビューアに「旧形式の本です。削除して取り込み直してください」と表示し、削除時に参照のない元 PDF アセットも削除します。
+- **書き出し**: 注釈なし PDF のみです。保存済みのページ画像をページ寸法の PDF ページとして並べ、DB の目次ツリーを PDF のしおり（TOC）として書き込みます（DB が空ならしおりを除去）。旧形式の PDF 背景を含む本は失敗します。注釈付き書き出しは将来対応です。
 - **アップロード**: 通常のチャンクは S3 マルチパートで `uploads/<id>` に向けて組み立て、任意オフセットの小チャンクは `uploads/<id>` オブジェクト自体に Read-Modify-Write で永続化します（`app-cache` には依存しません）。途中でモードを切り替える場合は既存マルチパートを完了してオブジェクト化します。再起動後も `complete` できます。連続追記はシーク可能な一時ファイル経由で書き戻し、重複レンジの再送は完了時に区間の和集合で検証します。
-- **スキャン本**: 宣言寸法と実画像寸法の不一致は警告（ジョブ結果の `warnings` とログ）に留めます。ZIP の実展開合計サイズも読みながら再検証します。ページ画像 API は `w` に応じて縮小描画し `app-cache` にキャッシュします。
-- **PWA**: 蔵書一覧の検索は `/api/v1/search`（PGroonga）を使い、スニペットと `viewer_url` を表示します。オフライン保存とキャッシュの本格対応は M5 の範囲です。
+- **スキャン本**: 宣言寸法と実画像寸法の不一致は警告（ジョブ結果の `warnings` とログ）に留めます。ZIP の実展開合計サイズも読みながら再検証します。ページ画像 API は保存済みページ画像から `w` に応じた JPEG を生成し `app-cache` にキャッシュします。旧形式の本は `409 legacy_pdf_background` を返します。
+- **PWA**: 蔵書一覧の検索は `/api/v1/search`（PGroonga）を使い、スニペットと `viewer_url` を表示します。ページ画像の低画質（w=450）・高画質（w=1600）キャッシュ、LRU と未使用削除、キャッシュタブ、通知センター、疎通ベンチマーク、更新バナーを実装しています。全冊オフライン保存は将来対応です。
 
 ## M2 の範囲と既知の差分
 

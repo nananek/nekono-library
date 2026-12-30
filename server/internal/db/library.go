@@ -215,6 +215,12 @@ func (s *Store) attachTags(ctx context.Context, b *model.Book) error {
 	return rows.Err()
 }
 
+func (s *Store) bookLegacyPDFBackground(ctx context.Context, id string) (bool, error) {
+	var legacy bool
+	err := s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pages WHERE book_id=$1::uuid AND bg_ref->>'kind'='pdf')`, id).Scan(&legacy)
+	return legacy, err
+}
+
 func (s *Store) GetBook(ctx context.Context, id string) (model.Book, error) {
 	b, err := scanBook(s.pool.QueryRow(ctx, `SELECT `+bookCols+` FROM books WHERE id=$1::uuid AND deleted_at IS NULL`, id))
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -223,10 +229,22 @@ func (s *Store) GetBook(ctx context.Context, id string) (model.Book, error) {
 	if err != nil {
 		return b, err
 	}
+	if legacy, lerr := s.bookLegacyPDFBackground(ctx, id); lerr == nil {
+		b.LegacyPDFBackground = legacy
+	}
 	if err := s.attachTags(ctx, &b); err != nil {
 		return b, err
 	}
 	return b, nil
+}
+
+func (s *Store) CountAssetReferences(ctx context.Context, key string) (int, error) {
+	var n int
+	err := s.pool.QueryRow(ctx, `SELECT
+		(SELECT count(*) FROM pages p JOIN books b ON b.id=p.book_id
+		 WHERE b.deleted_at IS NULL AND p.bg_ref->>'object_key'=$1)
+		+ (SELECT count(*) FROM books b WHERE b.deleted_at IS NULL AND b.cover_path=$1)`, key).Scan(&n)
+	return n, err
 }
 
 func (s *Store) GetBookBySHA(ctx context.Context, sha string) (model.Book, error) {
@@ -236,6 +254,9 @@ func (s *Store) GetBookBySHA(ctx context.Context, sha string) (model.Book, error
 	}
 	if err != nil {
 		return b, err
+	}
+	if legacy, lerr := s.bookLegacyPDFBackground(ctx, b.ID); lerr == nil {
+		b.LegacyPDFBackground = legacy
 	}
 	if err := s.attachTags(ctx, &b); err != nil {
 		return b, err
@@ -303,6 +324,9 @@ func (s *Store) ListBooks(ctx context.Context, folder, tag, q, sortBy string, li
 		return nil, err
 	}
 	for i := range out {
+		if legacy, lerr := s.bookLegacyPDFBackground(ctx, out[i].ID); lerr == nil {
+			out[i].LegacyPDFBackground = legacy
+		}
 		if err := s.attachTags(ctx, &out[i]); err != nil {
 			return nil, err
 		}

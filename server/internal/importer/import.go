@@ -64,25 +64,51 @@ func DetectKind(path string) (string, error) {
 	return "", errors.New("unsupported file content")
 }
 
+func imageBackgroundRef(key string, img *pdfpkg.RasterPage) map[string]any {
+	return map[string]any{
+		"kind":         "image",
+		"object_key":   key,
+		"width_px":     img.WidthPx,
+		"height_px":    img.HeightPx,
+		"dpi":          img.DPI,
+		"image_source": img.Source,
+	}
+}
+
 func ParsePDFBook(ctx context.Context, data []byte, sha string, sink AssetSink) (*ParsedBook, error) {
 	doc, err := pdfpkg.Parse(data)
 	if err != nil {
 		return nil, err
 	}
+	raster, err := pdfpkg.NewRasterizer(ctx, data)
+	if err != nil {
+		return nil, err
+	}
+	defer raster.Close()
 	book := &ParsedBook{
 		Title:      doc.Title,
 		Author:     doc.Author,
 		Lang:       doc.Lang,
 		SourceKind: "pdf",
-		Meta:       map[string]any{},
-		CoverKey:   "assets/" + sha,
+		Meta:       map[string]any{"sha256": sha},
 	}
 	for i, p := range doc.Pages {
+		img, err := raster.RenderPage(ctx, i)
+		if err != nil {
+			return nil, fmt.Errorf("render page %d: %w", i+1, err)
+		}
+		key, err := sink.PutBytes(ctx, img.Data, img.ContentType)
+		if err != nil {
+			return nil, fmt.Errorf("store page %d image: %w", i+1, err)
+		}
+		if i == 0 {
+			book.CoverKey = key
+		}
 		book.Pages = append(book.Pages, ParsedPage{
 			Idx:      i,
-			WidthPt:  p.WidthPt,
-			HeightPt: p.HeightPt,
-			BgRef:    map[string]any{"kind": "pdf", "object_key": "assets/" + sha, "page": i},
+			WidthPt:  img.WidthPt,
+			HeightPt: img.HeightPt,
+			BgRef:    imageBackgroundRef(key, img),
 			Text:     p.Text,
 			Words:    p.Words,
 		})

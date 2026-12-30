@@ -220,6 +220,9 @@ func ParseScanZIP(ctx context.Context, zipPath string, sink AssetSink) (*ParsedB
 			BgRef: map[string]any{
 				"kind":       "image",
 				"object_key": key,
+				"width_px":   width,
+				"height_px":  height,
+				"dpi":        dpi,
 			},
 			Text:  text,
 			Words: words,
