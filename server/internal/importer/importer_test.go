@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -606,7 +607,7 @@ func TestParseGoodNotesSynthetic(t *testing.T) {
 	if len(pts) != 2 {
 		t.Fatalf("stroke points=%v", pts)
 	}
-	if math.Abs(pts[0][0]-60) > 0.1 || math.Abs(pts[0][1]-340) > 0.1 {
+	if math.Abs(pts[0][0]-60) > 0.1 || math.Abs(pts[0][1]-60) > 0.1 {
 		t.Fatalf("stroke point0=%v", pts[0])
 	}
 	if math.Abs(pts[1][0]-72) > 0.1 || pts[0][2] != 1 {
@@ -618,7 +619,7 @@ func TestParseGoodNotesSynthetic(t *testing.T) {
 		t.Fatalf("image data=%+v", id)
 	}
 	frame := id["frame"].([]float64)
-	if len(frame) != 4 || math.Abs(frame[0]-60) > 0.1 || math.Abs(frame[1]-310) > 0.1 || math.Abs(frame[2]-30) > 0.1 || math.Abs(frame[3]-30) > 0.1 {
+	if len(frame) != 4 || math.Abs(frame[0]-60) > 0.1 || math.Abs(frame[1]-60) > 0.1 || math.Abs(frame[2]-30) > 0.1 || math.Abs(frame[3]-30) > 0.1 {
 		t.Fatalf("image frame=%v", frame)
 	}
 	txt := byKind["text"]
@@ -627,7 +628,7 @@ func TestParseGoodNotesSynthetic(t *testing.T) {
 		t.Fatalf("text data=%+v", td)
 	}
 	tf := td["frame"].([]float64)
-	if len(tf) != 4 || math.Abs(tf[0]-60) > 0.1 || math.Abs(tf[2]-60) > 0.1 || math.Abs(tf[3]-30) > 0.1 {
+	if len(tf) != 4 || math.Abs(tf[0]-60) > 0.1 || math.Abs(tf[1]-60) > 0.1 || math.Abs(tf[2]-60) > 0.1 || math.Abs(tf[3]-30) > 0.1 {
 		t.Fatalf("text frame=%v", tf)
 	}
 }
@@ -864,5 +865,198 @@ func TestParsePDFBookStoresPageImagesInsteadOfSourcePDF(t *testing.T) {
 	}
 	if book.CoverKey == "" || book.CoverKey == sourceKey {
 		t.Fatalf("cover=%q", book.CoverKey)
+	}
+}
+
+func gnFrameFloat64(x, y, w, h float64) []byte {
+	pos := append(pbFieldDouble(1, x), pbFieldDouble(2, y)...)
+	size := append(pbFieldDouble(1, w), pbFieldDouble(2, h)...)
+	return append(pbFieldBytes(1, pos), pbFieldBytes(2, size)...)
+}
+
+func hexEscapedRTF(hexBytes string) string {
+	var b strings.Builder
+	for i := 0; i+1 < len(hexBytes); i += 2 {
+		b.WriteString(`\'`)
+		b.WriteString(strings.ToLower(hexBytes[i : i+2]))
+	}
+	return b.String()
+}
+
+func TestGoodNotesRTFSampleCP932(t *testing.T) {
+	sample := `e1xydGYxXGFuc2lcYW5zaWNwZzEyNTJcY29jb2FydGYyODIyClxjb2NvYXRleHRzY2FsaW5nMVxjb2NvYXBsYXRmb3JtMXtcZm9udHRibFxmMFxmbmlsXGZjaGFyc2V0MTI4IEhpcmFNaW5Qcm9OLVczO30Ke1xjb2xvcnRibDtccmVkMjU1XGdyZWVuMjU1XGJsdWUyNTU7XHJlZDBcZ3JlZW4wXGJsdWUwO30Ke1wqXGV4cGFuZGVkY29sb3J0Ymw7O1xjc3NyZ2JcYzBcYzBcYzA7fQpccGFyZFx0eDU2MFx0eDExMjBcdHgxNjgwXHR4MjI0MFx0eDI4MDBcdHgzMzYwXHR4MzkyMFx0eDQ0ODBcdHg1MDQwXHR4NTYwMFx0eDYxNjBcdHg2NzIwXHNsLTI0MFxwYXJ0aWdodGVuZmFjdG9yMAoKXGYwXGZzMjQgXGNmMiBcJzkwXCc1ZVwnOGVcJ2MwXCc5NFwnYWRcJzhjXCdhOVwnODJcJ2M2XCc5MFwnNmNcJzhjXCdhMFwnOTVcJ2RiXCc4ZlwnZTF9`
+	raw, err := base64.StdEncoding.DecodeString(sample)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := rtfToText(string(raw)); got != "真実発見と人権保障" {
+		t.Fatalf("page33 text=%q", got)
+	}
+	if got := extractNotesText(append([]byte{0, 1, 2}, raw...)); got != "真実発見と人権保障" {
+		t.Fatalf("extractNotesText page33=%q", got)
+	}
+
+	wantTexts := map[string]string{
+		`94c68ddf82cc8fd896be82aa82a082c182bd82c682ab82be82af974c8ddf82e78cb491a596b38ddf`:                                                                 "犯罪の証明があったときだけ有罪ら原則無罪",
+		`917b8db894e497e182cc8cb491a582e091c3939682b782e982aa814192ca8fed82cd82b182ea82e782c98b7a8efb82b382ea82e982bd82df96e291e882c982c882e782c882a28142`: "捜査比例の原則も妥当するが、通常はこれらに吸収されるため問題にならない。",
+	}
+	for hexBytes, want := range wantTexts {
+		rtf := `{\rtf1\ansi{\fonttbl\f0\fnil\fcharset128 HiraginoMinchoProN-W3;}\fs24 ` + hexEscapedRTF(hexBytes) + `}`
+		if got := rtfToText(rtf); got != want {
+			t.Fatalf("cp932 text=%q want %q", got, want)
+		}
+	}
+}
+
+func TestGoodNotesRTFUnicodeAndCharsetFallback(t *testing.T) {
+	cases := []struct {
+		name string
+		rtf  string
+		want string
+	}{
+		{
+			name: "cp1252",
+			rtf:  `{\rtf1\ansi{\fonttbl\f0\fnil\fcharset0 Helvetica;}Caf\'e9}`,
+			want: "Café",
+		},
+		{
+			name: "unicode snowman and negative",
+			rtf:  `{\rtf1\ansi \u9731? \u-10179?\u-8704?}`,
+			want: "☃ 😀",
+		},
+		{
+			name: "lone surrogate",
+			rtf:  `{\rtf1\ansi \u-10179?}`,
+			want: "\uFFFD",
+		},
+		{
+			name: "controls and escapes",
+			rtf:  `{\rtf1\ansi A\par B\line C\tab D\\E\{F\}}`,
+			want: "A\nB\nC\tD\\E{F}",
+		},
+		{
+			name: "unknown charset cp932 fallback",
+			rtf:  `{\rtf1\ansi{\fonttbl\f0\fnil\fcharset999 Unknown;}` + hexEscapedRTF("905e8ec094ad8ca982c6906c8ca095db8fe1") + `}`,
+			want: "真実発見と人権保障",
+		},
+		{
+			name: "no font table cp932 fallback",
+			rtf:  `{\rtf1\ansi ` + hexEscapedRTF("905e8ec094ad8ca982c6906c8ca095db8fe1") + `}`,
+			want: "真実発見と人権保障",
+		},
+		{
+			name: "unknown charset cp1252 fallback",
+			rtf:  `{\rtf1\ansi{\fonttbl\f0\fnil\fcharset999 Unknown;}Caf\'e9}`,
+			want: "Café",
+		},
+		{
+			name: "font switching",
+			rtf:  `{\rtf1\ansi{\fonttbl\f0\fnil\fcharset0 Helvetica;\f1\fnil\fcharset128 Hiragino;}Caf\'e9 \f1 ` + hexEscapedRTF("905e8ec094ad8ca982c6906c8ca095db8fe1") + `}`,
+			want: "Café 真実発見と人権保障",
+		},
+		{
+			name: "utf8 fallback",
+			rtf:  "{\\rtf1\\ansi 日本語の本文}",
+			want: "日本語の本文",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := rtfToText(tc.rtf); got != tc.want {
+				t.Fatalf("got %q want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseGNFrameFieldPriorityAndCenterFallback(t *testing.T) {
+	sub := append(
+		pbFieldBytes(2, gnFrameFloat64(203.35, 237.30, 69.82, 20.73)),
+		pbFieldBytes(3, gnFrameFloat64(208.81, 242.76, 58.91, 9.82))...,
+	)
+	subFields, err := parsePBFields(sub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame, ok := parseGNFrame(subFields)
+	if !ok || len(frame) != 4 {
+		t.Fatalf("parseGNFrame=%v ok=%v", frame, ok)
+	}
+	want := []float64{203.35 * 6.0 / 11.0, 237.30 * 6.0 / 11.0, 69.82 * 6.0 / 11.0, 20.73 * 6.0 / 11.0}
+	for i := range want {
+		if math.Abs(frame[i]-want[i]) > 1e-6 {
+			t.Fatalf("field2 frame[%d]=%v want %v (all=%v)", i, frame[i], want[i], frame)
+		}
+	}
+
+	centerOnly := pbFieldBytes(3, gnFrameFloat64(208.81, 242.76, 58.91, 9.82))
+	centerFields, err := parsePBFields(centerOnly)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame, ok = parseGNFrame(centerFields)
+	if !ok || len(frame) != 4 {
+		t.Fatalf("field3 frame=%v ok=%v", frame, ok)
+	}
+	want = []float64{(208.81 - 58.91/2) * 6.0 / 11.0, (242.76 - 9.82/2) * 6.0 / 11.0, 58.91 * 6.0 / 11.0, 9.82 * 6.0 / 11.0}
+	for i := range want {
+		if math.Abs(frame[i]-want[i]) > 1e-6 {
+			t.Fatalf("field3 frame[%d]=%v want %v (all=%v)", i, frame[i], want[i], frame)
+		}
+	}
+}
+
+func TestParseGoodNotesMarkerPackedCoordinates(t *testing.T) {
+	elemID := "44444444-4444-4444-8444-444444444444"
+	var blob bytes.Buffer
+	blob.WriteString("bv41")
+	blob.Write([]byte{1, 2, 3, 4})
+	blob.WriteString("vA(f)")
+	blob.Write([]byte{0, 2, 0})
+	_ = binary.Write(&blob, binary.LittleEndian, float32(24.0))
+	blob.Write([]byte{0xFF, 0xFF, 0xFF, 0xFF})
+	_ = binary.Write(&blob, binary.LittleEndian, float32(189.931900))
+	_ = binary.Write(&blob, binary.LittleEndian, float32(677.281738))
+	blob.Write([]byte{0x08, 0x00, 0x31})
+	blob.Write(make([]byte, 12))
+	_ = binary.Write(&blob, binary.LittleEndian, float32(210.0))
+	_ = binary.Write(&blob, binary.LittleEndian, float32(690.0))
+	blob.Write([]byte{0xFE, 0xFF, 0xFF, 0xFF})
+	blob.WriteString("bv4$")
+
+	ver := append(pbFieldBytes(1, []byte(elemID)), pbFieldBytes(2, append(pbFieldVarint(1, 1), pbFieldVarint(2, 55)...))...)
+	strokePayload := pbFieldBytes(1, []byte(elemID))
+	strokePayload = append(strokePayload, pbFieldBytes(2, blob.Bytes())...)
+	color := append(pbFieldFixed32(1, 0.2), pbFieldFixed32(2, 0.3)...)
+	color = append(color, pbFieldFixed32(3, 0.4)...)
+	color = append(color, pbFieldFixed32(4, 0.5)...)
+	strokePayload = append(strokePayload, pbFieldBytes(4, color)...)
+	notesData := pbDelimited(ver, pbFieldBytes(7, strokePayload))
+
+	elems, _ := parseGNNotes(notesData, 0, func(string) (string, bool) { return "", false })
+	if len(elems) != 1 {
+		t.Fatalf("elements=%+v", elems)
+	}
+	data, ok := elems[0].Data.(map[string]any)
+	if !ok {
+		t.Fatalf("data=%T", elems[0].Data)
+	}
+	if data["tool"] != "marker" {
+		t.Fatalf("tool=%v", data["tool"])
+	}
+	width, _ := data["width"].(float64)
+	if math.Abs(width-24.0*6.0/11.0) > 0.01 {
+		t.Fatalf("width=%v want %v", width, 24.0*6.0/11.0)
+	}
+	col, _ := data["color"].([]float64)
+	if len(col) != 4 || math.Abs(col[3]-0.5) > 1e-6 {
+		t.Fatalf("color=%v", col)
+	}
+	pts, _ := data["points"].([][]float64)
+	if len(pts) < 2 {
+		t.Fatalf("points=%v", pts)
+	}
+	if math.Abs(pts[0][0]-103.60) > 0.05 || math.Abs(pts[0][1]-369.43) > 0.05 {
+		t.Fatalf("point0=%v want x~103.60 y~369.43 (all=%v)", pts[0], pts)
 	}
 }
