@@ -1560,7 +1560,7 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 	if ct != "" {
 		w.Header().Set("Content-Type", ct)
 	}
-	if ext == ".html" || ext == ".js" || ext == ".css" || name == "sw.js" {
+	if ext == ".html" || ext == ".js" || ext == ".css" || ext == ".webmanifest" || name == "sw.js" {
 		w.Header().Set("Cache-Control", "no-cache")
 	}
 	data, err := io.ReadAll(f)

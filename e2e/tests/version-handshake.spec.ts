@@ -1,6 +1,8 @@
 import { test, expect, Page, Route } from '@playwright/test';
 
 const BASE_URL = process.env.E2E_BASE_URL || 'http://localhost:8080';
+const USERNAME = process.env.E2E_USERNAME || 'owner';
+const PASSWORD = process.env.E2E_PASSWORD || 'e2e-password';
 
 test.use({ serviceWorkers: 'block' });
 
@@ -36,6 +38,12 @@ function versionRoute(options: VersionRouteOptions) {
         : options.serverVersion;
       if (value === null) delete headers['x-app-version'];
       else if (value !== undefined) headers['x-app-version'] = value;
+      if (url.pathname === '/api/v1/version' && value !== null && value !== undefined) {
+        headers['content-type'] = 'application/json';
+        delete headers['content-length'];
+        await route.fulfill({ response: res, headers, body: JSON.stringify({ version: value }) });
+        return;
+      }
       await route.fulfill({ response: res, headers });
       return;
     }
@@ -101,6 +109,21 @@ test.describe('app version handshake', () => {
     await expect(page.locator('meta[name="app-version"]')).toHaveAttribute('content', 'dev');
     await expect(page.locator('#login-form')).toBeVisible();
     await expectNoBanner(page);
+  });
+
+  test('settings shows client and server versions', async ({ page }) => {
+    const handler = versionRoute({ clientVersion: 'rel-client', serverVersion: 'rel-server' });
+    await page.route('**/*', handler);
+    await page.goto('/');
+    await page.fill('input[name="username"]', USERNAME);
+    await page.fill('input[name="password"]', PASSWORD);
+    await page.click('#login-form button[type="submit"]');
+    await expect(page.locator('#upload-button')).toBeVisible();
+    await page.click('#settings-button');
+    await expect(page.locator('#settings-panel-general')).toBeVisible();
+    await expect(page.locator('#settings-app-version')).toHaveText('rel-client');
+    await expect(page.locator('#settings-server-version')).toHaveText('rel-server');
+    await page.unroute('**/*', handler);
   });
 
   test('detects a version change while idle via the version endpoint on focus', async ({ page }) => {
