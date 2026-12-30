@@ -2,7 +2,7 @@
 
 PDF・GoodNotes 6（`.goodnotes`）・スキャン本 ZIP を同じ蔵書として管理する電子書籍ライブラリです。設計書は [docs/design.md](docs/design.md) にあります。
 
-現在は M1（サーバー骨格、認証、アップロードと取り込み、検索、ビューア PWA、書き出し PDF）に加え、M2 として注釈モデルと操作ログ同期 API、PWA ビューアの注釈編集 UI を実装しています。PDF と `.goodnotes` の背景はページ画像として保存し、取り込んだ PDF 自体は保存しません。低画質・高画質のページキャッシュ、通知センター、疎通ベンチマーク、更新検知も PWA に含みます。
+現在は M1（サーバー骨格、認証、アップロードと取り込み、検索、ビューア PWA、書き出し PDF）に加え、M2 として注釈モデルと操作ログ同期 API、PWA ビューアの注釈編集 UI、注釈付き PDF 書き出しを実装しています。PDF と `.goodnotes` の背景はページ画像として保存し、取り込んだ PDF 自体は保存しません。低画質・高画質のページキャッシュ、通知センター、疎通ベンチマーク、更新検知も PWA に含みます。
 
 ## 構成
 
@@ -162,8 +162,22 @@ Go のツールチェーンは 1.26 が必要です。CGO を使うため gcc �
 
 ```sh
 cd server
+bash scripts/fetch-fonts.sh
 CGO_ENABLED=1 go test ./...
 ```
+
+テスト用フォントは Docker ビルドと同じ固定コミットから `server/scripts` の取得スクリプトで `internal/web/static/fonts` に保存します。取得したファイルは Git の対象外です。フォントが無い環境では、ストローク・画像だけの注釈付き書き出しは動作し、テキスト注釈の描画検証テストはスキップされ、実行時にテキスト注釈を書き出そうとすると `font_missing` エラーになります。
+
+実サンプル（`.goodnotes` と GoodNotes が書き出した注釈付き PDF）はリポジトリに含めず、環境変数で指定した場合だけ比較テストを実行します。
+
+```sh
+cd server
+KEISO_GOODNOTES=/path/to/keiso.goodnotes \
+KEISO_PDF=/path/to/keiso.pdf \
+go test ./internal/jobs -run TestRealSampleAnnotatedExportCompare -v
+```
+
+比較テストはページ数・各ページ寸法を確認し、既定では注釈要素のある全ページ（`KEISO_COMPARE_PAGES=33` のように 1 始まりのページ番号をカンマ区切りで指定可能）を同一 DPI（`KEISO_COMPARE_DPI`、既定 96）でラスタライズして、注釈領域の位置・色・ストローク太さ・文字列を許容閾値で比較します。page33 の既知値（テキスト「真実発見と人権保障」・`font_size`≈6.545pt・黒・serif・frame `[203.35,237.30,69.82,20.73]`、marker 端点 `(189.93,677.28)→(103.60,369.43)`・幅 13.09・alpha≈0.5）も検査します。
 
 外部サービスを使う統合テストは環境変数で有効になります。
 
@@ -195,7 +209,7 @@ bash e2e/scripts/run-e2e.sh npm --prefix e2e test
 - **MuPDF の CJK フォント制約**: `go-fitz` 同梱の MuPDF は `TOFU` / `TOFU_CJK` 有効でビルドされており CJK ビルトインフォントを含みません。フォント埋め込み済み PDF は描画できますが、非埋め込みの CJK フォントを使う PDF のページ画像描画ではグリフが欠け、`syntax error: cannot find builtin CJK font` が stderr に出ます（go-fitz は warning callback のみ抑制し、error callback は抑制しません）。コンテナに CJK フォントを置くだけでは MuPDF が OS フォントを検索しないため解決せず、`fz_install_load_system_font_funcs` 等の登録または CJK フォント有効な MuPDF の再ビルドが必要です。テキスト抽出側はこの制約の影響を受けません。
 - **`.goodnotes`**: 形式仕様は [docs/import-formats.md](docs/import-formats.md) にまとめています。背景 PDF はページごとに画像化して `assets/<sha256>` へ保存し、PDF チャンク自体は保存しません。添付画像は元の画素寸法と形式のまま保存します。`notes/` のストローク（field 7、`bv41` の座標範囲・連続性を検証した生 float32 点列とパックの始点-終点直線近似。点が取れない退化ブロブは除外）、画像（field 1）、テキストボックス（field 8 の RTF）は `elements` テーブルへ保存し、ページ API の `elements` に返します。共有される添付ファイルは展開バジェットを共有し、1 回だけ読み込みます。実サンプル `.goodnotes` fixture はリポジトリに含めていないため、検証は形式仕様に沿った合成 fixture で行っています。
 - **画像ベース取り込みと旧形式**: PDF はページの MediaBox/CropBox/UserUnit/Rotate と埋め込み画像を読み、画像主体のページは元画像の画素寸法と形式を尊重し、ベクター・複合ページはメタデータから画素寸法を計算して 300dpi 相当をフォールバックにします（極端な大寸法のみ上限を適用）。PDF 由来の元 PDF アセットは保存しません。旧形式の `pages.bg_ref.kind == "pdf"` の本は非対応で、ページ取得 API とページ画像 API が `409 legacy_pdf_background` を返します。一覧とビューアに「旧形式の本です。削除して取り込み直してください」と表示し、削除時に参照のない元 PDF アセットも削除します。
-- **書き出し**: 注釈なし PDF のみです。保存済みのページ画像をページ寸法の PDF ページとして並べ、DB の目次ツリーを PDF のしおり（TOC）として書き込みます（DB が空ならしおりを除去）。旧形式の PDF 背景を含む本は失敗します。注釈付き書き出しは将来対応です。
+- **書き出し**: `POST /api/v1/books/{id}/exports` の `annotations` に `true` を渡すと、保存済みのページ画像を背景に、DB の `elements`（ストローク、テキスト、画像）をページ順にベクターで重ねて PDF を作ります。`false` または省略時は従来どおり背景画像だけを書き出します。ページ寸法・ページ順・DB の目次ツリー由来のしおり（空なら除去）・7日後の定期削除は共通です。テキストは Noto Sans JP / Noto Serif JP / M PLUS Rounded 1c を PDF に埋め込み、ToUnicode CMap を付けてコピー・検索できるようにします。フォントは Docker ビルド時に `server/internal/web/static/fonts` へ取得してバイナリへ埋め込み、実行時は埋め込み→`/fonts`（または `LIBRARY_FONT_DIR`）の順で探します。テキスト注釈があるのに必要なフォントが見つからない場合は、文字を省略せず `font_missing` で失敗します。画像背景は JPEG/PNG を元の画素寸法のまま埋め込みます。旧形式の PDF 背景を含む本は失敗します。`.goodnotes` への書き戻しは行いません。
 - **アップロード**: 通常のチャンクは S3 マルチパートで `uploads/<id>` に向けて組み立て、任意オフセットの小チャンクは `uploads/<id>` オブジェクト自体に Read-Modify-Write で永続化します（`app-cache` には依存しません）。途中でモードを切り替える場合は既存マルチパートを完了してオブジェクト化します。再起動後も `complete` できます。連続追記はシーク可能な一時ファイル経由で書き戻し、重複レンジの再送は完了時に区間の和集合で検証します。
 - **スキャン本**: 宣言寸法と実画像寸法の不一致は警告（ジョブ結果の `warnings` とログ）に留めます。ZIP の実展開合計サイズも読みながら再検証します。ページ画像 API は保存済みページ画像から `w` に応じた JPEG を生成し `app-cache` にキャッシュします。旧形式の本は `409 legacy_pdf_background` を返します。
 - **PWA**: 蔵書一覧の検索は `/api/v1/search`（PGroonga）を使い、スニペットと `viewer_url` を表示します。ページ画像の低画質（w=450）・高画質（w=1600）キャッシュ、LRU と未使用削除、キャッシュタブ、通知センター、疎通ベンチマーク、更新バナーを実装しています。全冊オフライン保存は将来対応です。
@@ -204,4 +218,5 @@ bash e2e/scripts/run-e2e.sh npm --prefix e2e test
 
 - **第1スライス（実装済み）**: 注釈要素の検証、`devices` 登録、`ops` への冪等追記と要素単位 LWW、`changes` のカーソル差分、ページ注釈スナップショット。`.goodnotes` 取り込みが `elements` に保存した既存要素は `lww_device_id = ''` として互換に扱います。
 - **PWA 注釈 UI（実装済み）**: ビューアのページ画像に確定層・描画中層の2枚の Canvas を重ね、ペン・マーカー・テキスト・消しゴムを提供します。色・太さ・フォントサイズを選べ、テキストは内容・位置・サイズ・色・フォントサイズ・配置を編集できます。Pointer Events の筆圧・傾きを点に持たせ（傾きは任意の4/5要素として保存し、線幅にも反映）、`getCoalescedEvents()` を取り込み、`getPredictedEvents()` は表示先端だけに使います。Apple Pencil や S Pen は `pointerType=pen` として届くため、最初のペン入力でデバイスセッションをペン検出済みにし、設定「一般」の「ペン使用時は指で描かない（スタイラス優先）」（既定 ON、localStorage `nekono-stylus-priority`）が有効なら、以降の指（`pointerType=touch`）による描画・消去とテキストの新規作成を無言で無視します。汎用静電容量式ペンは指と同じ `pointerType=touch` で届き区別できません。指は手のひらツールのパン・スワイプ、2本指のピンチ・パン、UI 操作、既存テキストの選択・移動に使えます。マウスは従来どおり描画でき、設定を OFF にすると指でも描画・消去できます。Canvas は `touch-action: none` です。ストロークは確定時に点を間引いて二次ベジェで表示し、1操作として `POST /ops` に送ります。端末 ID は `POST /devices` で登録して localStorage に保持し、LWW の counter/hash を付与します。取り消し・やり直しは端末内スタックから逆操作を送り、`applied` / `stale` / `duplicate` の結果に応じて表示を合わせます（`stale` 時はページスナップショットを再取得）。WS/SSE は使わず、ページ読み込み時の `annotation_cursor` と `element_lww` を起点に `GET /changes?since=<cursor>` で差分をポーリング（8秒ごと、focus / visibility / online 時にも実行）し、LWW で統合します。端末登録失敗やネットワーク・5xx の同期失敗は指数バックオフ（0.5秒〜30秒）で再試行し、未登録 `device_id` の 400 は端末を再登録して再送します。恒久的な4xxは失敗件数として可視化し、後続の操作へ進みます。ログアウト時はエディタを破棄してポーリング・イベントリスナー・タイマーを停止します。
-- **今後のスライス**: 注釈あり PDF 書き出し、目次の編集 API、OCR テキスト層の修正 API はまだ実装していません。
+- **注釈付き PDF 書き出し（実装済み）**: ペン・マーカー・テキスト・画像の注釈をページ背景へ合成します。DB の左上原点・y 下向き座標を PDF の左下原点へ変換し、テキストはフォントの ascent を足したベースライン位置へ描画します。ペンは筆圧・傾きに応じた線幅で二次ベジェを描き、マーカーは半透明と乗算ブレンド、テキストは `frame`・`font`・`font_size`・`color`・`align` に従って実フォントで描画し、`frame` でクリップします。合成テストでは取り込みから書き出し・ラスタライズまでと上下反転がないことを確認し、実サンプルの `.goodnotes` と書き出し PDF の比較テストを環境変数指定で実行できます（下記「テスト」参照）。
+- **今後のスライス**: 目次の編集 API、OCR テキスト層の修正 API はまだ実装していません。

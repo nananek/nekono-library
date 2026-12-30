@@ -1658,6 +1658,7 @@ function openExportModal(book) {
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="export-modal-title">
       <h2 id="export-modal-title">PDF を書き出す</h2>
       <p>${esc(book.title)}</p>
+      <p class="muted">注釈を含めて書き出します</p>
       <div class="progress"><div id="export-progress"></div></div>
       <div class="muted" id="export-status">準備中…</div>
       <div class="error" id="export-error" role="alert"></div>
@@ -1685,7 +1686,7 @@ function openExportModal(book) {
   (async () => {
     try {
       const job = await api(`/api/v1/books/${encodeURIComponent(book.id)}/exports`, {
-        method: 'POST', body: { annotations: false },
+        method: 'POST', body: { annotations: true },
       });
       for (;;) {
         if (closed) return;

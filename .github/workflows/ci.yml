@@ -37,6 +37,8 @@ jobs:
             echo "$unformatted"
             exit 1
           fi
+      - name: Fetch embedded fonts for annotated PDF tests
+        run: bash scripts/fetch-fonts.sh
       - name: go vet
         run: go vet ./...
       - name: go test
@@ -105,6 +107,9 @@ jobs:
           test -S "$SGW_SOCKET_DIR/s3.sock"
           docker exec library-pg pg_isready -U library -d library -h /var/run/postgresql
           sleep 1
+      - name: Fetch embedded fonts for annotated PDF tests
+        working-directory: server
+        run: bash scripts/fetch-fonts.sh
       - name: Run integration tests (parallel packages)
         env:
           CGO_ENABLED: "1"
@@ -154,6 +159,9 @@ jobs:
         run: |
           npm ci --no-audit --no-fund
           npx playwright install --with-deps chromium
+      - name: Fetch embedded fonts for annotated PDF export
+        working-directory: server
+        run: bash scripts/fetch-fonts.sh
       - name: Build library-server
         working-directory: server
         env:

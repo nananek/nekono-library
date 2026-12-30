@@ -1195,12 +1195,32 @@ test.describe('M1 browser E2E', () => {
     const contextDownloadPromise = page.waitForEvent('download', { timeout: 60_000 });
     await page.locator('#book-context-menu [data-action="export"]').click();
     await expect(page.locator('#export-status')).toBeVisible();
+    await expect(page.locator('.modal')).toContainText('注釈を含めて書き出します');
     const contextDownload = await contextDownloadPromise;
     expect(contextDownload.suggestedFilename()).toMatch(/\.pdf$/);
     const contextPath = await contextDownload.path();
     expect(contextPath).toBeTruthy();
     const contextBytes = await fs.readFile(contextPath as string);
     expect(contextBytes.subarray(0, 5).toString()).toBe('%PDF-');
+    await expect(page.locator('#export-status')).toContainText('完了');
+    await page.click('#export-close');
+    await expect(page.locator('#export-close')).toHaveCount(0);
+
+    // Export the scan book that has pen/marker/text annotations. The embedded
+    // font stream (/Length1) and PDF header prove the annotated export path ran.
+    const annotatedRow = page.locator('.book-row').filter({ hasText: 'E2E スキャン本' });
+    await expect(annotatedRow).toBeVisible();
+    await annotatedRow.click({ button: 'right' });
+    const annotatedDownloadPromise = page.waitForEvent('download', { timeout: 60_000 });
+    await page.locator('#book-context-menu [data-action="export"]').click();
+    await expect(page.locator('#export-status')).toBeVisible();
+    const annotatedDownload = await annotatedDownloadPromise;
+    expect(annotatedDownload.suggestedFilename()).toMatch(/\.pdf$/);
+    const annotatedPath = await annotatedDownload.path();
+    expect(annotatedPath).toBeTruthy();
+    const annotatedBytes = await fs.readFile(annotatedPath as string);
+    expect(annotatedBytes.subarray(0, 5).toString()).toBe('%PDF-');
+    expect(annotatedBytes.includes(Buffer.from('/Length1'))).toBe(true);
     await expect(page.locator('#export-status')).toContainText('完了');
     await page.click('#export-close');
     await expect(page.locator('#export-close')).toHaveCount(0);

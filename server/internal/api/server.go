@@ -1243,10 +1243,6 @@ func (s *Server) handleCreateExport(w http.ResponseWriter, r *http.Request, _ mo
 			return
 		}
 	}
-	if in.Annotations {
-		writeError(w, http.StatusBadRequest, "not_implemented", "annotated PDF export is not available in M1")
-		return
-	}
 	bookID := r.PathValue("id")
 	if _, err := s.store.GetBook(r.Context(), bookID); err != nil {
 		if errors.Is(err, db.ErrNotFound) {
@@ -1256,7 +1252,7 @@ func (s *Server) handleCreateExport(w http.ResponseWriter, r *http.Request, _ mo
 		writeError(w, http.StatusInternalServerError, "internal", err.Error())
 		return
 	}
-	jobID, err := s.store.CreateJob(r.Context(), "export_pdf", map[string]any{"book_id": bookID, "annotations": false})
+	jobID, err := s.store.CreateJob(r.Context(), "export_pdf", map[string]any{"book_id": bookID, "annotations": in.Annotations})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal", err.Error())
 		return

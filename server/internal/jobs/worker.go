@@ -326,9 +326,7 @@ func (w *Worker) handleExport(ctx context.Context, jobID string, args any) (any,
 	if bookID == "" {
 		return nil, errors.New("book_id missing")
 	}
-	if annotations, ok := boolArg(m, "annotations"); ok && annotations {
-		return nil, errors.New("annotated export is not available yet")
-	}
+	includeAnnotations, _ := boolArg(m, "annotations")
 	book, err := w.Store.GetBook(ctx, bookID)
 	if err != nil {
 		return nil, fmt.Errorf("get book: %w", err)
@@ -345,7 +343,15 @@ func (w *Worker) handleExport(ctx context.Context, jobID string, args any) (any,
 		if kind, _ := ref["kind"].(string); kind == "pdf" {
 			return nil, errors.New("legacy_pdf_background: 旧形式の本です。削除して取り込み直してください")
 		}
-		pe = append(pe, pageForExport{Idx: p.Idx, WidthPt: p.WidthPt, HeightPt: p.HeightPt, BgRef: ref})
+		pePage := pageForExport{Idx: p.Idx, WidthPt: p.WidthPt, HeightPt: p.HeightPt, BgRef: ref}
+		if includeAnnotations {
+			elems, err := w.Store.ListElements(ctx, bookID, p.Idx)
+			if err != nil {
+				return nil, fmt.Errorf("list annotation elements: %w", err)
+			}
+			pePage.Elements = elems
+		}
+		pe = append(pe, pePage)
 	}
 	outlines, err := w.Store.ListOutlines(ctx, bookID)
 	if err != nil {
