@@ -144,6 +144,14 @@ function formatDate(value) {
   });
 }
 
+function formatByteSize(bytes) {
+  const n = Math.max(0, Number(bytes) || 0);
+  if (n < 1024) return `${Math.round(n)} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
 function splitTags(value) {
   return String(value || '').split(/[,、]/).map((s) => s.trim()).filter(Boolean);
 }
@@ -448,6 +456,7 @@ async function renderSettings() {
     return;
   }
   if (version !== renderSeq) return;
+  const cacheSettings = loadLowResCacheSettings();
   root.innerHTML = `
     ${topbarHtml()}
     <main class="settings-page">
@@ -462,6 +471,7 @@ async function renderSettings() {
         <div class="settings-tabs" role="tablist" aria-label="設定">
           <button type="button" class="settings-tab" id="settings-tab-general" role="tab" aria-selected="true" aria-controls="settings-panel-general" data-settings-tab="general" tabindex="0">一般</button>
           <button type="button" class="settings-tab" id="settings-tab-passkeys" role="tab" aria-selected="false" aria-controls="settings-panel-passkeys" data-settings-tab="passkeys" tabindex="-1">パスキー</button>
+          <button type="button" class="settings-tab" id="settings-tab-cache" role="tab" aria-selected="false" aria-controls="settings-panel-cache" data-settings-tab="cache" tabindex="-1">キャッシュ</button>
           <button type="button" class="settings-tab" id="settings-tab-license" role="tab" aria-selected="false" aria-controls="settings-panel-license" data-settings-tab="license" tabindex="-1">ライセンス表記</button>
         </div>
         <section class="settings-panel" id="settings-panel-general" role="tabpanel" aria-labelledby="settings-tab-general" tabindex="0">
@@ -472,6 +482,34 @@ async function renderSettings() {
               <option value="sans">Noto Sans</option>
               <option value="serif">Noto Serif</option>
             </select>
+          </section>
+          <section class="settings-section" aria-labelledby="benchmark-heading">
+            <h3 id="benchmark-heading">サーバーとの疎通速度</h3>
+            <p class="muted">API の応答時間とページ画像の取得速度を計測します。</p>
+            <button id="benchmark-run" type="button" class="primary">計測する</button>
+            <div class="muted" id="benchmark-status" role="status"></div>
+            <div class="error" id="benchmark-error" role="alert"></div>
+            <div class="benchmark-results hidden" id="benchmark-results">
+              <div class="benchmark-card">
+                <h4>API RTT（/api/v1/version × 10）</h4>
+                <dl class="info-list">
+                  <div><dt>最小</dt><dd id="bench-api-min">—</dd></div>
+                  <div><dt>中央値</dt><dd id="bench-api-median">—</dd></div>
+                  <div><dt>平均</dt><dd id="bench-api-avg">—</dd></div>
+                  <div><dt>最大</dt><dd id="bench-api-max">—</dd></div>
+                  <div><dt>ジッター（最大−最小）</dt><dd id="bench-api-jitter">—</dd></div>
+                </dl>
+              </div>
+              <div class="benchmark-card">
+                <h4>ページ画像（w=400）</h4>
+                <dl class="info-list">
+                  <div><dt>状態</dt><dd id="bench-image-status">—</dd></div>
+                  <div><dt>時間</dt><dd id="bench-image-time">—</dd></div>
+                  <div><dt>サイズ</dt><dd id="bench-image-size">—</dd></div>
+                  <div><dt>速度</dt><dd id="bench-image-speed">—</dd></div>
+                </dl>
+              </div>
+            </div>
           </section>
         </section>
         <section class="settings-panel" id="settings-panel-passkeys" role="tabpanel" aria-labelledby="settings-tab-passkeys" tabindex="0" hidden>
@@ -493,6 +531,39 @@ async function renderSettings() {
             </form>
             <div class="error" id="passkey-error" role="alert"></div>
             <div class="muted" id="passkey-status" role="status"></div>
+          </section>
+        </section>
+        <section class="settings-panel" id="settings-panel-cache" role="tabpanel" aria-labelledby="settings-tab-cache" tabindex="0" hidden>
+          <section class="settings-section" aria-labelledby="cache-settings-heading">
+            <h3 id="cache-settings-heading">低画質キャッシュ設定</h3>
+            <form id="cache-settings-form" class="cache-settings-form">
+              <label for="cache-max-mib">最大サイズ (MiB)
+                <input id="cache-max-mib" type="number" min="${MIN_LOWRES_MAX_MIB}" max="${MAX_LOWRES_MAX_MIB}" step="1" value="${cacheSettings.maxMiB}">
+              </label>
+              <label for="cache-stale-days">未使用削除のしきい値 (日)
+                <input id="cache-stale-days" type="number" min="${MIN_LOWRES_STALE_DAYS}" max="${MAX_LOWRES_STALE_DAYS}" step="1" value="${cacheSettings.staleDays}">
+              </label>
+              <button id="cache-settings-save" class="primary" type="submit">保存</button>
+            </form>
+            <div class="muted" id="cache-settings-status" role="status"></div>
+          </section>
+          <section class="settings-section" aria-labelledby="cache-storage-heading">
+            <h3 id="cache-storage-heading">ブラウザの保存領域</h3>
+            <div class="muted" id="cache-storage-estimate">確認中…</div>
+            <div class="row cache-persist-row">
+              <button id="cache-persist-btn" type="button">永続化をリクエスト</button>
+              <span class="muted" id="cache-persist-status" role="status"></span>
+            </div>
+          </section>
+          <section class="settings-section" aria-labelledby="cache-list-heading">
+            <h3 id="cache-list-heading">キャッシュされた本</h3>
+            <div class="muted" id="cache-summary"></div>
+            <div class="row cache-actions">
+              <button id="cache-delete-stale" type="button">最近使っていない本のキャッシュを削除（${cacheSettings.staleDays}日以上）</button>
+              <button id="cache-clear-all" type="button" class="danger">すべてのキャッシュを削除</button>
+            </div>
+            <div id="cache-book-list" class="cache-book-list"></div>
+            <div class="muted" id="cache-status" role="status"></div>
           </section>
         </section>
         <section class="settings-panel" id="settings-panel-license" role="tabpanel" aria-labelledby="settings-tab-license" tabindex="0" hidden>
@@ -561,6 +632,262 @@ async function renderSettings() {
     }));
     licenseLoaded = true;
   };
+  const benchmarkBtn = document.getElementById('benchmark-run');
+  const benchmarkStatus = document.getElementById('benchmark-status');
+  const benchmarkError = document.getElementById('benchmark-error');
+  const benchmarkResults = document.getElementById('benchmark-results');
+  const runBenchmark = async () => {
+    if (!benchmarkBtn) return;
+    benchmarkBtn.disabled = true;
+    if (benchmarkStatus) benchmarkStatus.textContent = '計測中…';
+    if (benchmarkError) benchmarkError.textContent = '';
+    benchmarkResults?.classList.add('hidden');
+    try {
+      const apiTimes = [];
+      for (let i = 0; i < 10; i++) {
+        const start = performance.now();
+        const url = `/api/v1/version?_=${Date.now()}-${i}-${Math.random().toString(36).slice(2)}`;
+        const res = await fetch(url, { credentials: 'same-origin', cache: 'no-store' });
+        observeVersionResponse(res);
+        await res.text();
+        if (!res.ok) throw new Error(`API RTT HTTP ${res.status}`);
+        apiTimes.push(performance.now() - start);
+      }
+      const sorted = [...apiTimes].sort((a, b) => a - b);
+      const min = sorted[0];
+      const max = sorted[sorted.length - 1];
+      const avg = sorted.reduce((sum, value) => sum + value, 0) / sorted.length;
+      const median = sorted.length % 2
+        ? sorted[(sorted.length - 1) / 2]
+        : (sorted[sorted.length / 2 - 1] + sorted[sorted.length / 2]) / 2;
+      const setText = (id, text) => {
+        const el = document.getElementById(id);
+        if (el) el.textContent = text;
+      };
+      setText('bench-api-min', `${min.toFixed(1)} ms`);
+      setText('bench-api-median', `${median.toFixed(1)} ms`);
+      setText('bench-api-avg', `${avg.toFixed(1)} ms`);
+      setText('bench-api-max', `${max.toFixed(1)} ms`);
+      setText('bench-api-jitter', `${(max - min).toFixed(1)} ms`);
+
+      let books = state.books || [];
+      if (!books.length) {
+        try {
+          const data = await api('/api/v1/books?sort=title');
+          books = data.books || [];
+        } catch { books = []; }
+      }
+      if (books.length) {
+        const book = books[0];
+        const imageUrl = `/api/v1/books/${encodeURIComponent(book.id)}/pages/0/image?w=400&_=${Date.now()}-${Math.random().toString(36).slice(2)}`;
+        const start = performance.now();
+        const res = await fetch(imageUrl, { credentials: 'same-origin', cache: 'no-store' });
+        observeVersionResponse(res);
+        if (!res.ok) throw new Error(`画像取得 HTTP ${res.status}`);
+        const blob = await res.blob();
+        const elapsed = Math.max(0.1, performance.now() - start);
+        const sizeKb = blob.size / 1024;
+        const speedKb = sizeKb / (elapsed / 1000);
+        setText('bench-image-status', '取得成功');
+        setText('bench-image-time', `${elapsed.toFixed(1)} ms`);
+        setText('bench-image-size', `${sizeKb.toFixed(1)} KB`);
+        setText('bench-image-speed', `${speedKb.toFixed(1)} KB/s`);
+      } else {
+        setText('bench-image-status', '蔵書がないためスキップ');
+        setText('bench-image-time', '—');
+        setText('bench-image-size', '—');
+        setText('bench-image-speed', '—');
+      }
+      benchmarkResults?.classList.remove('hidden');
+      if (benchmarkStatus) benchmarkStatus.textContent = '計測完了';
+    } catch (e) {
+      if (benchmarkError) benchmarkError.textContent = `計測に失敗しました: ${e.message || e}`;
+      if (benchmarkStatus) benchmarkStatus.textContent = '';
+    } finally {
+      benchmarkBtn.disabled = false;
+    }
+  };
+  benchmarkBtn?.addEventListener('click', runBenchmark);
+
+  const cacheListEl = document.getElementById('cache-book-list');
+  const cacheSummaryEl = document.getElementById('cache-summary');
+  const cacheStatusEl = document.getElementById('cache-status');
+  const cacheSettingsStatusEl = document.getElementById('cache-settings-status');
+  const cacheStorageEstimateEl = document.getElementById('cache-storage-estimate');
+  const cachePersistStatusEl = document.getElementById('cache-persist-status');
+  const updateStorageEstimate = async () => {
+    if (!cacheStorageEstimateEl) return;
+    if (!navigator.storage?.estimate) {
+      cacheStorageEstimateEl.textContent = 'このブラウザは保存領域の推定に対応していません。';
+      return;
+    }
+    try {
+      const estimate = await navigator.storage.estimate();
+      cacheStorageEstimateEl.textContent = `使用量 ${formatByteSize(estimate.usage || 0)} / 割当 ${formatByteSize(estimate.quota || 0)}`;
+    } catch {
+      cacheStorageEstimateEl.textContent = '保存領域を取得できませんでした。';
+    }
+  };
+  const updatePersistedStatus = async () => {
+    if (!cachePersistStatusEl) return;
+    if (!navigator.storage?.persisted) {
+      cachePersistStatusEl.textContent = '永続化状態を確認できません。';
+      return;
+    }
+    try {
+      const persisted = await navigator.storage.persisted();
+      cachePersistStatusEl.textContent = persisted ? '現在: 永続化済み' : '現在: 未永続化';
+    } catch {
+      cachePersistStatusEl.textContent = '';
+    }
+  };
+  const refreshCachePanel = () => {
+    if (cacheListEl) {
+      cacheListEl.innerHTML = '';
+      const meta = loadLowResMeta();
+      const books = Object.values(meta.books)
+        .filter((book) => (cachedQualityCount(book, 'low') + cachedQualityCount(book, 'high')) > 0)
+        .sort((a, b) => b.lastUsedAt - a.lastUsedAt);
+      const totalBytes = books.reduce((sum, book) => sum + (Number(book.totalBytes) || 0), 0);
+      const settings = loadLowResCacheSettings();
+      if (cacheSummaryEl) {
+        cacheSummaryEl.textContent = `合計 ${formatByteSize(totalBytes)} / ${books.length} 冊（上限 ${settings.maxMiB} MiB）`;
+      }
+      const staleBtn = document.getElementById('cache-delete-stale');
+      if (staleBtn) staleBtn.textContent = `最近使っていない本のキャッシュを削除（${settings.staleDays}日以上）`;
+      if (!books.length) {
+        const empty = document.createElement('p');
+        empty.className = 'muted empty-inline';
+        empty.textContent = 'キャッシュされた本はありません。';
+        cacheListEl.append(empty);
+      } else {
+        for (const book of books) {
+          const row = document.createElement('div');
+          row.className = 'cache-book-row';
+          row.dataset.bookId = book.bookId;
+          const main = document.createElement('div');
+          main.className = 'cache-book-main';
+          const title = document.createElement('div');
+          title.className = 'cache-book-title';
+          title.textContent = book.title || '無題';
+          const metaLine = document.createElement('div');
+          metaLine.className = 'muted cache-book-meta';
+          metaLine.textContent = `最終使用 ${formatDate(new Date(book.lastUsedAt).toISOString())}`;
+          main.append(title, metaLine);
+          const qualities = document.createElement('div');
+          qualities.className = 'cache-book-qualities';
+          for (const quality of CACHE_QUALITIES) {
+            const count = cachedQualityCount(book, quality);
+            const bytes = cachedQualityBytes(book, quality);
+            const qRow = document.createElement('div');
+            qRow.className = 'cache-quality-row';
+            qRow.dataset.cacheQuality = quality;
+            const info = document.createElement('span');
+            info.textContent = `${CACHE_QUALITY_LABEL[quality]}: ${count} / ${book.totalPages || count} ページ · ${formatByteSize(bytes)}`;
+            const del = document.createElement('button');
+            del.type = 'button';
+            del.className = 'danger';
+            del.setAttribute('data-delete-book-cache', book.bookId);
+            del.setAttribute('data-cache-quality', quality);
+            del.textContent = '削除';
+            del.disabled = count === 0;
+            qRow.append(info, del);
+            qualities.append(qRow);
+          }
+          main.append(qualities);
+          row.append(main);
+          cacheListEl.append(row);
+        }
+      }
+    }
+    void updateStorageEstimate();
+    void updatePersistedStatus();
+  };
+  cacheListEl?.addEventListener('click', (ev) => {
+    const btn = ev.target.closest?.('[data-delete-book-cache]');
+    if (!btn) return;
+    const bookId = btn.getAttribute('data-delete-book-cache') || '';
+    const quality = btn.getAttribute('data-cache-quality') || 'low';
+    const book = loadLowResMeta().books[bookId];
+    const label = CACHE_QUALITY_LABEL[quality] || quality;
+    openConfirmModal({
+      title: 'キャッシュを削除',
+      message: `「${book?.title || '無題'}」の${label}キャッシュを削除しますか？`,
+      confirmLabel: '削除する',
+      onConfirm: async () => {
+        await deleteQualityLowResCache(bookId, quality);
+        refreshCachePanel();
+        if (cacheStatusEl) cacheStatusEl.textContent = `${label}キャッシュを削除しました。`;
+      },
+    });
+  });
+  document.getElementById('cache-delete-stale')?.addEventListener('click', () => {
+    const settings = loadLowResCacheSettings();
+    openConfirmModal({
+      title: '未使用キャッシュを削除',
+      message: `${settings.staleDays}日以上使われていない本の低画質キャッシュを削除しますか？`,
+      confirmLabel: '削除する',
+      onConfirm: async () => {
+        const count = await deleteStaleLowResCache();
+        refreshCachePanel();
+        if (cacheStatusEl) cacheStatusEl.textContent = count > 0 ? `${count} 冊のキャッシュを削除しました。` : '削除対象はありませんでした。';
+      },
+    });
+  });
+  document.getElementById('cache-clear-all')?.addEventListener('click', () => {
+    openConfirmModal({
+      title: 'すべてのキャッシュを削除',
+      message: 'すべての低画質キャッシュとメタデータを削除しますか？',
+      confirmLabel: 'すべて削除',
+      onConfirm: async () => {
+        await clearLowResCache();
+        refreshCachePanel();
+        if (cacheStatusEl) cacheStatusEl.textContent = 'すべてのキャッシュを削除しました。';
+      },
+    });
+  });
+  document.getElementById('cache-settings-form')?.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const maxInput = document.getElementById('cache-max-mib');
+    const staleInput = document.getElementById('cache-stale-days');
+    const maxMiB = Number(maxInput?.value);
+    const staleDays = Number(staleInput?.value);
+    if (!Number.isFinite(maxMiB) || maxMiB < MIN_LOWRES_MAX_MIB || maxMiB > MAX_LOWRES_MAX_MIB || !Number.isFinite(staleDays) || staleDays < MIN_LOWRES_STALE_DAYS || staleDays > MAX_LOWRES_STALE_DAYS) {
+      if (cacheSettingsStatusEl) cacheSettingsStatusEl.textContent = `上限は ${MIN_LOWRES_MAX_MIB}〜${MAX_LOWRES_MAX_MIB} MiB、未使用日数は ${MIN_LOWRES_STALE_DAYS}〜${MAX_LOWRES_STALE_DAYS} 日で入力してください。`;
+      return;
+    }
+    const saved = saveLowResCacheSettings({ maxMiB, staleDays: Math.round(staleDays) });
+    if (maxInput) maxInput.value = String(saved.maxMiB);
+    if (staleInput) staleInput.value = String(saved.staleDays);
+    await evictLowResCache();
+    refreshCachePanel();
+    if (cacheSettingsStatusEl) cacheSettingsStatusEl.textContent = '保存しました。上限を再評価しました。';
+  });
+  document.getElementById('cache-persist-btn')?.addEventListener('click', async () => {
+    const btn = document.getElementById('cache-persist-btn');
+    if (btn) btn.disabled = true;
+    try {
+      if (!navigator.storage?.persist) {
+        if (cachePersistStatusEl) cachePersistStatusEl.textContent = 'このブラウザは永続化 API に対応していません。';
+        return;
+      }
+      const granted = await navigator.storage.persist();
+      if (cachePersistStatusEl) cachePersistStatusEl.textContent = granted ? '永続化が許可されました。' : '永続化は許可されませんでした。';
+    } catch (e) {
+      if (cachePersistStatusEl) cachePersistStatusEl.textContent = `永続化のリクエストに失敗しました: ${e?.message || e}`;
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+  const onLowResCacheChanged = () => {
+    if (!document.getElementById('cache-book-list')) {
+      window.removeEventListener('nekono-lowres-cache-changed', onLowResCacheChanged);
+      return;
+    }
+    refreshCachePanel();
+  };
+  window.addEventListener('nekono-lowres-cache-changed', onLowResCacheChanged);
+
   const settingsTabs = Array.from(document.querySelectorAll('[role="tab"][data-settings-tab]'));
   const selectSettingsTab = (name, { focus = false } = {}) => {
     const selectedTab = settingsTabs.find((tab) => tab.dataset.settingsTab === name) || settingsTabs[0];
@@ -573,7 +900,12 @@ async function renderSettings() {
       if (panel) panel.hidden = !selected;
     }
     if (focus) selectedTab.focus();
+    selectedTab.scrollIntoView?.({ block: 'nearest', inline: 'nearest', container: 'nearest' });
     if (selectedTab.dataset.settingsTab === 'license' && !licenseLoaded) void loadLicenseTexts();
+    if (selectedTab.dataset.settingsTab === 'cache') {
+      refreshCachePanel();
+      void reconcileLowResCache().then(() => refreshCachePanel()).catch(() => {});
+    }
   };
   settingsTabs.forEach((tab, index) => {
     tab.addEventListener('click', () => selectSettingsTab(tab.dataset.settingsTab));
@@ -848,6 +1180,9 @@ function openContextMenu(book, opts = {}) {
     <button type="button" role="menuitem" data-action="edit">情報を編集</button>
     <button type="button" role="menuitem" data-action="export">PDF を書き出す</button>
     <div class="menu-sep" role="separator"></div>
+    <button type="button" role="menuitem" data-action="cache-low">低画質をすべてキャッシュ</button>
+    <button type="button" role="menuitem" data-action="cache-high">高画質をすべてキャッシュ</button>
+    <div class="menu-sep" role="separator"></div>
     <button type="button" role="menuitem" class="menu-danger" data-action="delete">削除</button>`;
   document.body.appendChild(menu);
   const items = [...menu.querySelectorAll('[role="menuitem"]')];
@@ -916,6 +1251,17 @@ function openContextMenu(book, opts = {}) {
       openBookEditModal(book);
     } else if (action === 'export') {
       openExportModal(book);
+    } else if (action === 'cache-low') {
+      void ensureBookPageCache(book.id, book.title, book.page_count, 'low', { onProgress: showCacheProgressBanner });
+    } else if (action === 'cache-high') {
+      openConfirmModal({
+        title: '高画質をすべてキャッシュ',
+        message: `「${book.title}」の全 ${book.page_count} ページを高画質（w=1600）でキャッシュします。容量を多く使います。よろしいですか？`,
+        confirmLabel: 'キャッシュする',
+        onConfirm: async () => {
+          void ensureBookPageCache(book.id, book.title, book.page_count, 'high', { onProgress: showCacheProgressBanner });
+        },
+      });
     } else if (action === 'delete') {
       openConfirmModal({
         title: '蔵書を削除',
@@ -923,6 +1269,7 @@ function openContextMenu(book, opts = {}) {
         confirmLabel: '削除する',
         onConfirm: async () => {
           await api(`/api/v1/books/${encodeURIComponent(book.id)}`, { method: 'DELETE' });
+          await deleteBookLowResCache(book.id, { notify: false });
           state.books = state.books.filter((b) => b.id !== book.id);
           state.hits = state.hits.filter((h) => h.book_id !== book.id);
           await renderLibrary();
@@ -1343,6 +1690,919 @@ Object.assign(ICON, (() => {
   };
 })());
 
+const LOWRES_CACHE_NAME = 'nekono-lowres-pages-v1';
+const LOWRES_META_KEY = 'nekono-lowres-cache-meta-v1';
+const LOWRES_SETTINGS_KEY = 'nekono-lowres-cache-settings-v1';
+const DEFAULT_LOWRES_MAX_MIB = 1024;
+const DEFAULT_LOWRES_STALE_DAYS = 30;
+const MIN_LOWRES_MAX_MIB = 1;
+const MAX_LOWRES_MAX_MIB = 20480;
+const MIN_LOWRES_STALE_DAYS = 1;
+const MAX_LOWRES_STALE_DAYS = 3650;
+const LOWRES_CACHE_CONCURRENCY = 3;
+const CACHE_QUALITIES = ['low', 'high'];
+const CACHE_QUALITY_LABEL = { low: '低画質', high: '高画質' };
+const CACHE_QUALITY_WIDTH = { low: 450, high: 1600 };
+const lowResFetchPromises = new Map();
+const lowResJobs = new Map();
+const lowResObjectUrls = new Set();
+const CACHE_SYNC_LOCK_NAME = 'nekono-page-cache-sync-v1';
+const CACHE_GENERATION_KEY = 'nekono-page-cache-generation-v1';
+const CACHE_FALLBACK_LOCK_KEY = 'nekono-page-cache-lock-v1';
+const pageCacheLocks = new Map();
+let lowResMetaCache = null;
+let lowResSettingsCache = null;
+
+function invalidateLowResMetaCache() {
+  lowResMetaCache = null;
+}
+
+function loadPageCacheGeneration() {
+  try {
+    const raw = localStorage.getItem(CACHE_GENERATION_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        return {
+          epoch: Number(parsed.epoch) || 0,
+          books: parsed.books && typeof parsed.books === 'object' ? parsed.books : {},
+        };
+      }
+    }
+  } catch { /* storage can be unavailable */ }
+  return { epoch: 0, books: {} };
+}
+
+function savePageCacheGeneration(gen) {
+  try { localStorage.setItem(CACHE_GENERATION_KEY, JSON.stringify(gen)); } catch { /* ignore */ }
+}
+
+function pageCacheToken(bookId, quality) {
+  const gen = loadPageCacheGeneration();
+  return `${gen.epoch}:${Number(gen.books[bookId]) || 0}:${Number(gen.books[`${bookId}:${quality}`]) || 0}`;
+}
+
+function bumpPageCacheGenerationLocked(bookId, quality = '') {
+  const gen = loadPageCacheGeneration();
+  if (!bookId) {
+    gen.epoch += 1;
+  } else {
+    gen.books[bookId] = (Number(gen.books[bookId]) || 0) + 1;
+    const qualities = quality ? [quality] : CACHE_QUALITIES;
+    for (const q of qualities) {
+      const key = `${bookId}:${q}`;
+      gen.books[key] = (Number(gen.books[key]) || 0) + 1;
+    }
+  }
+  savePageCacheGeneration(gen);
+}
+
+function withPageCacheLock(bookId, fn) {
+  const key = bookId || '*';
+  const previous = pageCacheLocks.get(key) || Promise.resolve();
+  const run = previous.catch(() => {}).then(fn);
+  let tracked;
+  tracked = run.catch(() => {}).finally(() => {
+    if (pageCacheLocks.get(key) === tracked) pageCacheLocks.delete(key);
+  });
+  pageCacheLocks.set(key, tracked);
+  return run;
+}
+
+async function withFallbackCacheLock(fn) {
+  const token = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const tryAcquire = () => {
+    try {
+      const raw = localStorage.getItem(CACHE_FALLBACK_LOCK_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && Number(parsed.expires) > Date.now() && parsed.token !== token) return false;
+      }
+      localStorage.setItem(CACHE_FALLBACK_LOCK_KEY, JSON.stringify({ token, expires: Date.now() + 5000 }));
+      return true;
+    } catch {
+      return true;
+    }
+  };
+  for (let i = 0; i < 200; i++) {
+    if (tryAcquire()) {
+      try {
+        return await fn();
+      } finally {
+        try {
+          const raw = localStorage.getItem(CACHE_FALLBACK_LOCK_KEY);
+          if (raw && JSON.parse(raw).token === token) localStorage.removeItem(CACHE_FALLBACK_LOCK_KEY);
+        } catch { /* ignore */ }
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  return fn();
+}
+
+function withCrossTabCacheLock(fn) {
+  if (typeof navigator !== 'undefined' && navigator.locks?.request) {
+    return navigator.locks.request(CACHE_SYNC_LOCK_NAME, fn);
+  }
+  return withFallbackCacheLock(fn);
+}
+
+function withCacheTransaction(bookId, fn) {
+  return withPageCacheLock(bookId || '*', () => withCrossTabCacheLock(fn));
+}
+
+function withCacheGlobalTransaction(fn) {
+  return withPageCacheLock('*', () => withCrossTabCacheLock(fn));
+}
+
+async function removeCacheKeysByPrefix(prefix) {
+  const cache = await openLowResCache();
+  if (!cache) return false;
+  try {
+    const requests = await cache.keys();
+    const targets = requests.filter((req) => req.url.startsWith(prefix));
+    const results = await Promise.all(targets.map((req) => cache.delete(req)));
+    return results.every(Boolean);
+  } catch {
+    return false;
+  }
+}
+
+function lowResCachesAvailable() {
+  return typeof caches !== 'undefined' && typeof caches.open === 'function';
+}
+
+function createEmptyLowResMeta() {
+  return { version: 1, books: {} };
+}
+
+function normalizeLowResSettings(value) {
+  const maxMiB = Number(value?.maxMiB);
+  const staleDays = Number(value?.staleDays);
+  return {
+    maxMiB: Number.isFinite(maxMiB) && maxMiB > 0
+      ? Math.max(MIN_LOWRES_MAX_MIB, Math.min(MAX_LOWRES_MAX_MIB, Math.round(maxMiB * 100) / 100))
+      : DEFAULT_LOWRES_MAX_MIB,
+    staleDays: Number.isFinite(staleDays) && staleDays > 0
+      ? Math.max(MIN_LOWRES_STALE_DAYS, Math.min(MAX_LOWRES_STALE_DAYS, Math.round(staleDays)))
+      : DEFAULT_LOWRES_STALE_DAYS,
+  };
+}
+
+function loadLowResCacheSettings() {
+  if (lowResSettingsCache) return { ...lowResSettingsCache };
+  let parsed = null;
+  try {
+    const raw = localStorage.getItem(LOWRES_SETTINGS_KEY);
+    if (raw) parsed = JSON.parse(raw);
+  } catch { parsed = null; }
+  lowResSettingsCache = normalizeLowResSettings(parsed);
+  return { ...lowResSettingsCache };
+}
+
+function saveLowResCacheSettings(settings) {
+  lowResSettingsCache = normalizeLowResSettings(settings);
+  try { localStorage.setItem(LOWRES_SETTINGS_KEY, JSON.stringify(lowResSettingsCache)); } catch { /* ignore */ }
+  return { ...lowResSettingsCache };
+}
+
+function lowResMaxBytes() {
+  return loadLowResCacheSettings().maxMiB * 1024 * 1024;
+}
+
+function lowResStaleMs() {
+  return loadLowResCacheSettings().staleDays * 24 * 60 * 60 * 1000;
+}
+
+function normalizeQualityState(entry) {
+  const pages = {};
+  let totalBytes = 0;
+  for (const [key, rawSize] of Object.entries(entry?.pages || {})) {
+    const page = Number(key);
+    const size = Number(rawSize);
+    if (Number.isInteger(page) && page >= 0 && Number.isFinite(size) && size >= 0) {
+      pages[page] = size;
+      totalBytes += size;
+    }
+  }
+  return {
+    pages,
+    totalBytes,
+    lastUsedAt: Number(entry?.lastUsedAt) || 0,
+  };
+}
+
+function normalizeLowResBook(bookId, entry) {
+  let lowEntry = entry?.qualities?.low;
+  if (!lowEntry && entry?.pages) lowEntry = { pages: entry.pages, lastUsedAt: entry.lastUsedAt };
+  const low = normalizeQualityState(lowEntry);
+  const high = normalizeQualityState(entry?.qualities?.high);
+  const lastUsedAt = Number(entry?.lastUsedAt) || Math.max(low.lastUsedAt, high.lastUsedAt) || Date.now();
+  return {
+    bookId: String(bookId),
+    title: String(entry?.title || ''),
+    totalPages: Math.max(0, Number(entry?.totalPages) || 0),
+    lastUsedAt,
+    qualities: { low, high },
+    totalBytes: low.totalBytes + high.totalBytes,
+  };
+}
+
+function loadLowResMeta() {
+  if (lowResMetaCache) return lowResMetaCache;
+  let meta = createEmptyLowResMeta();
+  try {
+    const raw = localStorage.getItem(LOWRES_META_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed?.version === 1 && parsed.books && typeof parsed.books === 'object') {
+        meta = { version: 1, books: {} };
+        for (const [bookId, entry] of Object.entries(parsed.books)) {
+          meta.books[bookId] = normalizeLowResBook(bookId, entry);
+        }
+      }
+    }
+  } catch {
+    meta = createEmptyLowResMeta();
+  }
+  lowResMetaCache = meta;
+  return meta;
+}
+
+function notifyLowResCacheChanged() {
+  window.dispatchEvent(new CustomEvent('nekono-lowres-cache-changed'));
+}
+
+function saveLowResMeta(meta = loadLowResMeta(), { notify = true } = {}) {
+  for (const book of Object.values(meta.books)) {
+    for (const quality of CACHE_QUALITIES) {
+      const qualityState = book.qualities?.[quality];
+      if (!qualityState) continue;
+      qualityState.totalBytes = Object.values(qualityState.pages || {}).reduce((sum, size) => sum + (Number(size) || 0), 0);
+    }
+    book.totalBytes = CACHE_QUALITIES.reduce((sum, quality) => sum + (Number(book.qualities?.[quality]?.totalBytes) || 0), 0);
+  }
+  try {
+    localStorage.setItem(LOWRES_META_KEY, JSON.stringify(meta));
+  } catch {
+    return false;
+  }
+  lowResMetaCache = meta;
+  if (notify) notifyLowResCacheChanged();
+  return true;
+}
+
+function ensureQualityState(book, quality) {
+  if (!book.qualities) book.qualities = {};
+  if (!book.qualities[quality]) {
+    book.qualities[quality] = { pages: {}, totalBytes: 0, lastUsedAt: 0 };
+  }
+  return book.qualities[quality];
+}
+
+async function recordCacheUsage(bookId, title, totalPages, quality = 'low') {
+  if (!bookId) return;
+  await withCacheTransaction(bookId, async () => {
+    invalidateLowResMetaCache();
+    const meta = loadLowResMeta();
+    const book = meta.books[bookId];
+    if (!book) return;
+    if (title) book.title = String(title);
+    if (Number(totalPages) > 0) book.totalPages = Number(totalPages);
+    const now = Date.now();
+    book.lastUsedAt = now;
+    ensureQualityState(book, quality).lastUsedAt = now;
+    saveLowResMeta(meta, { notify: false });
+  });
+}
+
+function cachedQualityCount(book, quality) {
+  return Object.keys(book?.qualities?.[quality]?.pages || {}).length;
+}
+
+function cachedQualityBytes(book, quality) {
+  return Number(book?.qualities?.[quality]?.totalBytes) || 0;
+}
+
+function lowResCacheKey(bookId, quality, page) {
+  const width = CACHE_QUALITY_WIDTH[quality] || 450;
+  return new URL(`/__page-cache/${encodeURIComponent(bookId)}/w=${width}/${page}`, location.origin).toString();
+}
+
+function lowResBookKeyPrefix(bookId, quality = '') {
+  const suffix = quality ? `w=${CACHE_QUALITY_WIDTH[quality] || 450}/` : '';
+  return new URL(`/__page-cache/${encodeURIComponent(bookId)}/${suffix}`, location.origin).toString();
+}
+
+async function openLowResCache() {
+  if (!lowResCachesAvailable()) return null;
+  try { return await caches.open(LOWRES_CACHE_NAME); } catch { return null; }
+}
+
+async function readLowResBlobFromCache(bookId, quality, page) {
+  const cache = await openLowResCache();
+  if (!cache) return null;
+  try {
+    const res = await cache.match(lowResCacheKey(bookId, quality, page));
+    if (!res) return null;
+    const blob = await res.blob();
+    return blob.size > 0 ? blob : null;
+  } catch {
+    return null;
+  }
+}
+
+function isPageInCacheMeta(bookId, quality, page) {
+  const book = loadLowResMeta().books[bookId];
+  return !!book && Object.prototype.hasOwnProperty.call(book.qualities?.[quality]?.pages || {}, page);
+}
+
+function isLowResPageInMeta(bookId, page) {
+  return isPageInCacheMeta(bookId, 'low', page);
+}
+
+function cancelLocalCacheJob(bookId, quality = '') {
+  const qualities = quality ? [quality] : CACHE_QUALITIES;
+  for (const q of qualities) {
+    const jobKey = `${bookId}:${q}`;
+    const job = lowResJobs.get(jobKey);
+    if (job) {
+      job.cancelled = true;
+      job.controller.abort();
+      lowResJobs.delete(jobKey);
+    }
+  }
+}
+
+async function deleteQualityCacheLocked(bookId, quality, { notify = true } = {}) {
+  invalidateLowResMetaCache();
+  bumpPageCacheGenerationLocked(bookId, quality);
+  cancelLocalCacheJob(bookId, quality);
+  const removed = await removeCacheKeysByPrefix(lowResBookKeyPrefix(bookId, quality));
+  if (!removed) return false;
+  const meta = loadLowResMeta();
+  if (meta.books[bookId]) {
+    const nextMeta = JSON.parse(JSON.stringify(meta));
+    const nextBook = nextMeta.books[bookId];
+    if (nextBook) {
+      const state = ensureQualityState(nextBook, quality);
+      state.pages = {};
+      state.totalBytes = 0;
+      state.lastUsedAt = 0;
+      if (cachedQualityCount(nextBook, 'low') === 0 && cachedQualityCount(nextBook, 'high') === 0) {
+        delete nextMeta.books[bookId];
+      }
+      if (!saveLowResMeta(nextMeta, { notify })) return false;
+    }
+  }
+  return true;
+}
+
+async function deleteQualityLowResCache(bookId, quality, { notify = true } = {}) {
+  return withCacheTransaction(bookId, () => deleteQualityCacheLocked(bookId, quality, { notify }));
+}
+
+async function deleteBookCacheLocked(bookId, { notify = true } = {}) {
+  invalidateLowResMetaCache();
+  bumpPageCacheGenerationLocked(bookId);
+  cancelLocalCacheJob(bookId);
+  const removed = await removeCacheKeysByPrefix(lowResBookKeyPrefix(bookId));
+  if (!removed) return false;
+  const meta = loadLowResMeta();
+  if (meta.books[bookId]) {
+    const nextMeta = JSON.parse(JSON.stringify(meta));
+    delete nextMeta.books[bookId];
+    if (!saveLowResMeta(nextMeta, { notify })) return false;
+  }
+  return true;
+}
+
+async function deleteBookLowResCache(bookId, { notify = true } = {}) {
+  return withCacheTransaction(bookId, () => deleteBookCacheLocked(bookId, { notify }));
+}
+
+function totalCacheBytes() {
+  const meta = loadLowResMeta();
+  return Object.values(meta.books).reduce((sum, book) => sum + (Number(book.totalBytes) || 0), 0);
+}
+
+async function evictLowResCache(protectedBookId = '', protectedQuality = '') {
+  await withCacheGlobalTransaction(async () => {
+    invalidateLowResMetaCache();
+    const maxBytes = lowResMaxBytes();
+    if (totalCacheBytes() <= maxBytes) return;
+    const candidates = () => {
+      const meta = loadLowResMeta();
+      const list = [];
+      for (const book of Object.values(meta.books)) {
+        for (const quality of CACHE_QUALITIES) {
+          const state = book.qualities?.[quality];
+          const bytes = Number(state?.totalBytes) || 0;
+          if (!state || cachedQualityCount(book, quality) === 0 || bytes <= 0) continue;
+          list.push({
+            bookId: book.bookId,
+            quality,
+            bytes,
+            lastUsedAt: Number(state.lastUsedAt) || Number(book.lastUsedAt) || 0,
+          });
+        }
+      }
+      return list.sort((a, b) => a.lastUsedAt - b.lastUsedAt);
+    };
+    let changed = false;
+    for (const candidate of candidates()) {
+      if (totalCacheBytes() <= maxBytes) break;
+      if (candidate.bookId === protectedBookId && candidate.quality === protectedQuality) continue;
+      if (await deleteQualityCacheLocked(candidate.bookId, candidate.quality, { notify: false })) changed = true;
+    }
+    for (const candidate of candidates()) {
+      if (totalCacheBytes() <= maxBytes) break;
+      if (await deleteQualityCacheLocked(candidate.bookId, candidate.quality, { notify: false })) changed = true;
+    }
+    if (changed) notifyLowResCacheChanged();
+  });
+}
+
+async function writeLowResPageToCache(bookId, quality, page, blob, { title = '', totalPages = 0, token = '' } = {}) {
+  return withCacheTransaction(bookId, async () => {
+    invalidateLowResMetaCache();
+    if (token && token !== pageCacheToken(bookId, quality)) return false;
+    const cache = await openLowResCache();
+    if (!cache) return false;
+    const key = lowResCacheKey(bookId, quality, page);
+    try {
+      const headers = { 'Content-Type': blob.type || 'image/jpeg' };
+      await cache.put(key, new Response(blob, { headers }));
+    } catch {
+      return false;
+    }
+    const meta = loadLowResMeta();
+    const nextMeta = JSON.parse(JSON.stringify(meta));
+    const nextBook = nextMeta.books[bookId] || normalizeLowResBook(bookId, {});
+    if (title) nextBook.title = String(title);
+    if (Number(totalPages) > 0) nextBook.totalPages = Number(totalPages);
+    const now = Date.now();
+    nextBook.lastUsedAt = now;
+    const state = ensureQualityState(nextBook, quality);
+    state.pages[page] = blob.size;
+    state.lastUsedAt = now;
+    nextMeta.books[bookId] = nextBook;
+    if (!saveLowResMeta(nextMeta, { notify: true })) {
+      try { await cache.delete(key); } catch { /* ignore */ }
+      return false;
+    }
+    return true;
+  });
+}
+
+async function deleteStaleLowResCache(maxAgeMs = lowResStaleMs()) {
+  let removed = 0;
+  await withCacheGlobalTransaction(async () => {
+    invalidateLowResMetaCache();
+    const cutoff = Date.now() - maxAgeMs;
+    const meta = loadLowResMeta();
+    const staleIds = Object.values(meta.books)
+      .filter((book) => (cachedQualityCount(book, 'low') + cachedQualityCount(book, 'high')) > 0 && book.lastUsedAt < cutoff)
+      .map((book) => book.bookId);
+    for (const bookId of staleIds) {
+      if (await deleteBookCacheLocked(bookId, { notify: false })) removed++;
+    }
+    notifyLowResCacheChanged();
+  });
+  return removed;
+}
+
+async function clearLowResCache() {
+  for (const job of lowResJobs.values()) {
+    job.cancelled = true;
+    job.controller.abort();
+  }
+  lowResJobs.clear();
+  await withCacheGlobalTransaction(async () => {
+    invalidateLowResMetaCache();
+    bumpPageCacheGenerationLocked('');
+    if (lowResCachesAvailable()) {
+      try { await caches.delete(LOWRES_CACHE_NAME); } catch { /* ignore */ }
+    }
+    try { localStorage.removeItem(LOWRES_META_KEY); } catch { /* ignore */ }
+    lowResMetaCache = createEmptyLowResMeta();
+  });
+  for (const url of lowResObjectUrls) {
+    try { URL.revokeObjectURL(url); } catch { /* ignore */ }
+  }
+  lowResObjectUrls.clear();
+  notifyLowResCacheChanged();
+}
+
+async function reconcileLowResCache({ notify = true } = {}) {
+  const result = { orphansRemoved: 0, pagesRepaired: 0 };
+  await withCacheGlobalTransaction(async () => {
+    invalidateLowResMetaCache();
+    const cache = await openLowResCache();
+    if (!cache) return;
+    let requests;
+    try { requests = await cache.keys(); } catch { return; }
+    const actualSet = new Set(requests.map((req) => req.url));
+    const meta = loadLowResMeta();
+    const nextMeta = JSON.parse(JSON.stringify(meta));
+    let metaChanged = false;
+    for (const bookId of Object.keys(nextMeta.books)) {
+      const book = nextMeta.books[bookId];
+      for (const quality of CACHE_QUALITIES) {
+        const pages = book?.qualities?.[quality]?.pages;
+        if (!pages) continue;
+        for (const page of Object.keys(pages)) {
+          if (!actualSet.has(lowResCacheKey(bookId, quality, Number(page)))) {
+            delete pages[page];
+            result.pagesRepaired++;
+            metaChanged = true;
+          }
+        }
+      }
+      if ((cachedQualityCount(book, 'low') + cachedQualityCount(book, 'high')) === 0) {
+        delete nextMeta.books[bookId];
+        metaChanged = true;
+      }
+    }
+    if (metaChanged && !saveLowResMeta(nextMeta, { notify: false })) return;
+    const finalMeta = loadLowResMeta();
+    const expected = new Set();
+    for (const [bookId, book] of Object.entries(finalMeta.books)) {
+      for (const quality of CACHE_QUALITIES) {
+        for (const page of Object.keys(book?.qualities?.[quality]?.pages || {})) {
+          expected.add(lowResCacheKey(bookId, quality, Number(page)));
+        }
+      }
+    }
+    for (const req of requests) {
+      if (expected.has(req.url)) continue;
+      try {
+        if (await cache.delete(req)) result.orphansRemoved++;
+      } catch { /* ignore */ }
+    }
+    if (notify && (metaChanged || result.orphansRemoved > 0)) notifyLowResCacheChanged();
+  });
+  return result;
+}
+
+function createLowResObjectUrl(blob) {
+  const url = URL.createObjectURL(blob);
+  lowResObjectUrls.add(url);
+  return url;
+}
+
+function releaseLowResObjectUrl(url) {
+  if (!url) return;
+  if (lowResObjectUrls.delete(url)) {
+    try { URL.revokeObjectURL(url); } catch { /* ignore */ }
+  }
+}
+
+function delayWithSignal(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Aborted', 'AbortError'));
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function waitPromiseWithSignal(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(new DOMException('Aborted', 'AbortError'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => { signal.removeEventListener('abort', onAbort); resolve(value); },
+      (error) => { signal.removeEventListener('abort', onAbort); reject(error); },
+    );
+  });
+}
+
+function fetchPageImageBlob(bookId, quality, page) {
+  const key = `${bookId}:${quality}:${page}`;
+  const existing = lowResFetchPromises.get(key);
+  if (existing) return existing;
+  const width = CACHE_QUALITY_WIDTH[quality] || 450;
+  const url = `/api/v1/books/${encodeURIComponent(bookId)}/pages/${page}/image?w=${width}`;
+  const options = { credentials: 'same-origin' };
+  if (quality === 'low') options.priority = 'low';
+  const promise = (async () => {
+    const res = await fetch(url, options);
+    observeVersionResponse(res);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const blob = await res.blob();
+    if (!blob.size) throw new Error('empty page image');
+    return blob;
+  })().finally(() => {
+    if (lowResFetchPromises.get(key) === promise) lowResFetchPromises.delete(key);
+  });
+  lowResFetchPromises.set(key, promise);
+  return promise;
+}
+
+async function getPageCacheResource(bookId, quality, page, { title = '', totalPages = 0, signal } = {}) {
+  let blob = null;
+  try { blob = await readLowResBlobFromCache(bookId, quality, page); } catch { blob = null; }
+  if (blob) {
+    await recordCacheUsage(bookId, title, totalPages, quality);
+    return { blob, fromCache: true };
+  }
+  const token = pageCacheToken(bookId, quality);
+  const fetched = await waitPromiseWithSignal(fetchPageImageBlob(bookId, quality, page), signal);
+  const written = await writeLowResPageToCache(bookId, quality, page, fetched, { title, totalPages, token });
+  if (written) await evictLowResCache(bookId, quality);
+  return { blob: fetched, fromCache: false };
+}
+
+function getLowResPageResource(bookId, page, options = {}) {
+  return getPageCacheResource(bookId, 'low', page, options);
+}
+
+async function ensurePageCached(bookId, quality, page, { title = '', totalPages = 0, signal, retries = 2 } = {}) {
+  if (isPageInCacheMeta(bookId, quality, page)) return true;
+  const token = pageCacheToken(bookId, quality);
+  const attempt = async () => {
+    if (token !== pageCacheToken(bookId, quality)) throw new DOMException('Aborted', 'AbortError');
+    const cached = await readLowResBlobFromCache(bookId, quality, page);
+    if (cached) {
+      await recordCacheUsage(bookId, title, totalPages, quality);
+      return true;
+    }
+    const blob = await waitPromiseWithSignal(fetchPageImageBlob(bookId, quality, page), signal);
+    if (token !== pageCacheToken(bookId, quality)) throw new DOMException('Aborted', 'AbortError');
+    const written = await writeLowResPageToCache(bookId, quality, page, blob, { title, totalPages, token });
+    if (!written) {
+      if (token !== pageCacheToken(bookId, quality)) throw new DOMException('Aborted', 'AbortError');
+      throw new Error('failed to persist page cache');
+    }
+    await evictLowResCache(bookId, quality);
+    return true;
+  };
+  for (let i = 0; i <= retries; i++) {
+    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+    try {
+      return await attempt();
+    } catch (error) {
+      if (signal?.aborted || navigator.onLine === false || i === retries) throw error;
+      await delayWithSignal((i + 1) * 300, signal);
+    }
+  }
+  return false;
+}
+
+function ensureLowResPageCached(bookId, page, { title = '', totalPages = 0, signal, retries = 2 } = {}) {
+  return ensurePageCached(bookId, 'low', page, { title, totalPages, signal, retries });
+}
+
+function showCacheProgressBanner(info) {
+  let banner = document.querySelector('[data-cache-progress]');
+  if (!banner) {
+    banner = document.createElement('div');
+    banner.className = 'cache-progress-banner';
+    banner.setAttribute('data-cache-progress', '');
+    banner.setAttribute('role', 'status');
+    banner.setAttribute('aria-live', 'polite');
+    const text = document.createElement('span');
+    text.className = 'cache-progress-text';
+    const action = document.createElement('button');
+    action.type = 'button';
+    action.className = 'cache-progress-action';
+    banner.append(text, action);
+    document.body.append(banner);
+  }
+  const text = banner.querySelector('.cache-progress-text');
+  const action = banner.querySelector('.cache-progress-action');
+  const label = CACHE_QUALITY_LABEL[info.quality] || info.quality;
+  const title = info.title ? `「${info.title}」` : '';
+  const total = info.totalPages ?? info.total ?? 0;
+  if (info.done) {
+    if (text) text.textContent = info.cancelled
+      ? `${title}${label}キャッシュをキャンセルしました（${info.cached}/${total} ページ）`
+      : `${title}${label}キャッシュ完了: ${info.cached}/${total} ページ${info.failed ? `（失敗 ${info.failed}）` : ''}`;
+    if (action) {
+      action.textContent = '閉じる';
+      action.onclick = () => banner.remove();
+    }
+  } else {
+    if (text) text.textContent = `${title}${label}キャッシュ中… ${info.cached}/${total} ページ${info.failed ? `（失敗 ${info.failed}）` : ''}`;
+    if (action) {
+      action.textContent = 'キャンセル';
+      action.onclick = () => cancelPageCacheJob(info.bookId, info.quality);
+    }
+  }
+}
+
+function cancelPageCacheJob(bookId, quality = 'low') {
+  const job = lowResJobs.get(`${bookId}:${quality}`);
+  if (!job) return false;
+  job.cancelled = true;
+  job.controller.abort();
+  return true;
+}
+
+function ensureBookPageCache(bookId, title = '', totalPages = 0, quality = 'low', { onProgress } = {}) {
+  if (!bookId || !(totalPages > 0)) return Promise.resolve();
+  const jobKey = `${bookId}:${quality}`;
+  const existing = lowResJobs.get(jobKey);
+  if (existing) {
+    if (onProgress) {
+      existing.listeners.add(onProgress);
+      try { onProgress(existing.snapshot(existing.done)); } catch { /* ignore progress callback errors */ }
+    }
+    return existing.promise;
+  }
+  const controller = new AbortController();
+  invalidateLowResMetaCache();
+  const existingBook = loadLowResMeta().books[bookId];
+  const existingPages = existingBook?.qualities?.[quality]?.pages || {};
+  const queue = [];
+  for (let page = 0; page < totalPages; page++) {
+    if (!Object.prototype.hasOwnProperty.call(existingPages, page)) queue.push(page);
+  }
+  const job = {
+    controller,
+    promise: null,
+    cancelled: false,
+    done: false,
+    listeners: new Set(),
+    bookId,
+    quality,
+    title,
+    totalPages,
+    cachedCount: totalPages - queue.length,
+    failedCount: 0,
+    snapshot(done = this.done) {
+      return {
+        bookId: this.bookId,
+        quality: this.quality,
+        title: this.title,
+        totalPages: this.totalPages,
+        cached: this.cachedCount,
+        failed: this.failedCount,
+        done,
+        cancelled: this.cancelled,
+      };
+    },
+    broadcast(done = this.done) {
+      const info = this.snapshot(done);
+      for (const listener of this.listeners) {
+        try { listener(info); } catch { /* ignore progress callback errors */ }
+      }
+    },
+  };
+  if (onProgress) job.listeners.add(onProgress);
+  lowResJobs.set(jobKey, job);
+  job.broadcast(false);
+  if (!queue.length) {
+    job.done = true;
+    job.broadcast(true);
+    job.promise = Promise.resolve();
+    if (lowResJobs.get(jobKey) === job) lowResJobs.delete(jobKey);
+    return job.promise;
+  }
+  const run = async () => {
+    let cursor = 0;
+    const worker = async () => {
+      while (!controller.signal.aborted && navigator.onLine !== false) {
+        const page = queue[cursor++];
+        if (page === undefined) return;
+        try {
+          await ensurePageCached(bookId, quality, page, { title, totalPages, signal: controller.signal });
+          job.cachedCount++;
+          job.broadcast(false);
+        } catch (error) {
+          if (controller.signal.aborted || navigator.onLine === false || error?.name === 'AbortError') {
+            controller.abort();
+            return;
+          }
+          job.failedCount++;
+          job.broadcast(false);
+        }
+      }
+    };
+    const workerCount = Math.min(LOWRES_CACHE_CONCURRENCY, queue.length);
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+  };
+  job.promise = run().catch(() => {}).finally(() => {
+    job.done = true;
+    job.broadcast(true);
+    if (lowResJobs.get(jobKey) === job) lowResJobs.delete(jobKey);
+  });
+  return job.promise;
+}
+
+function ensureBookLowResCached(bookId, title = '', totalPages = 0) {
+  return ensureBookPageCache(bookId, title, totalPages, 'low');
+}
+
+function startHighResPreload(bookId, page, signal) {
+  const highUrl = `/api/v1/books/${encodeURIComponent(bookId)}/pages/${page}/image?w=1600`;
+  const img = new Image();
+  img.decoding = 'async';
+  img.alt = `ページ ${page + 1}`;
+  img.setAttribute('decoding', 'async');
+  img.setAttribute('fetchpriority', 'high');
+  let state = 'pending';
+  let objectUrl = null;
+  let resolveReady;
+  const ready = new Promise((resolve) => { resolveReady = resolve; });
+  const settle = (next) => {
+    if (state !== 'pending') return;
+    state = next;
+    resolveReady(next);
+  };
+  img.addEventListener('load', () => settle('loaded'), { once: true });
+  img.addEventListener('error', () => settle('failed'), { once: true });
+  signal?.addEventListener('abort', () => settle('aborted'), { once: true });
+  void (async () => {
+    let blob = null;
+    try { blob = await readLowResBlobFromCache(bookId, 'high', page); } catch { blob = null; }
+    if (signal?.aborted) {
+      settle('aborted');
+      return;
+    }
+    if (blob) {
+      await recordCacheUsage(bookId, '', 0, 'high');
+      objectUrl = createLowResObjectUrl(blob);
+      if (signal?.aborted) {
+        releaseLowResObjectUrl(objectUrl);
+        objectUrl = null;
+        settle('aborted');
+        return;
+      }
+      img.src = objectUrl;
+    } else {
+      img.src = highUrl;
+    }
+  })();
+  return {
+    img,
+    ready,
+    state: () => state,
+    url: highUrl,
+    getObjectUrl: () => objectUrl,
+    releaseObjectUrl: () => {
+      if (objectUrl) {
+        releaseLowResObjectUrl(objectUrl);
+        objectUrl = null;
+      }
+    },
+  };
+}
+
+function waitForFirstPageImage(lowPromise, highPreload, signal) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let lowResource = null;
+    let lowFailed = false;
+    let highState = 'pending';
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+    const check = () => {
+      if (settled) return;
+      if (highState === 'loaded') { finish({ kind: 'high' }); return; }
+      if (lowResource) { finish({ kind: 'low', resource: lowResource }); return; }
+      if (lowFailed && highState === 'failed') finish({ kind: 'error' });
+    };
+    highPreload.ready.then((state) => { highState = state; check(); });
+    lowPromise.then((resource) => {
+      lowResource = resource;
+      check();
+    }, () => {
+      lowFailed = true;
+      check();
+    });
+    signal?.addEventListener('abort', () => finish({ kind: 'aborted' }), { once: true });
+  });
+}
+
+window.addEventListener('online', () => {
+  if (!viewerShell?.bookId) return;
+  const book = loadLowResMeta().books[viewerShell.bookId];
+  if (book) void ensureBookPageCache(viewerShell.bookId, book.title, book.totalPages, 'low');
+});
+
+window.addEventListener('storage', (event) => {
+  if (event.key !== LOWRES_META_KEY && event.key !== LOWRES_SETTINGS_KEY && event.key !== null) return;
+  invalidateLowResMetaCache();
+  if (event.key === LOWRES_SETTINGS_KEY || event.key === null) lowResSettingsCache = null;
+  notifyLowResCacheChanged();
+});
+
 const pagePrefetchCache = new Map();
 const MAX_PREFETCH_IMAGES = 8;
 const pageDataCache = new Map();
@@ -1413,7 +2673,7 @@ function prefetchImage(url, meta) {
   return entry;
 }
 
-function prefetchAdjacentPages(bookId, page, total, direction, signal) {
+function prefetchAdjacentPages(bookId, page, total, direction, signal, bookTitle = '') {
   if (!bookId || !(total > 1)) return;
   for (const [url, entry] of pagePrefetchCache) {
     if (entry.bookId !== bookId || Math.abs(entry.page - page) > 2) pagePrefetchCache.delete(url);
@@ -1425,11 +2685,11 @@ function prefetchAdjacentPages(bookId, page, total, direction, signal) {
   const highOrder = nearDirs;
   const base = `/api/v1/books/${encodeURIComponent(bookId)}/pages`;
   if (signal?.aborted) return;
-  // Issue low-res prefetches in priority order without waiting for earlier
-  // image loads; page data and high-res preloads run concurrently too.
+  // Issue low-res cache fills in priority order without waiting for earlier
+  // fetches; page data and high-res preloads run concurrently too.
   for (const idx of lowOrder) {
     if (signal?.aborted) return;
-    prefetchImage(`${base}/${idx}/image?w=450`, { bookId, page: idx, quality: 'low', fetchPriority: 'low' });
+    void ensureLowResPageCached(bookId, idx, { title: bookTitle, totalPages: total, signal }).catch(() => {});
   }
   for (const idx of lowOrder) {
     if (signal?.aborted) return;
@@ -1437,6 +2697,7 @@ function prefetchAdjacentPages(bookId, page, total, direction, signal) {
   }
   for (const idx of highOrder) {
     if (signal?.aborted) return;
+    if (isPageInCacheMeta(bookId, 'high', idx)) continue;
     prefetchImage(`${base}/${idx}/image?w=1600`, { bookId, page: idx, quality: 'high', fetchPriority: 'low' });
   }
 }
@@ -1489,6 +2750,7 @@ async function renderViewer(bookId, page) {
   const viewerUiAc = new AbortController();
   currentViewerUiAbort = viewerUiAc;
   const viewerUiSignal = viewerUiAc.signal;
+  const viewerBlobUrls = new Set();
   let currentPage = page;
   let targetPage = page;
   let readDirection = 1;
@@ -1564,7 +2826,7 @@ async function renderViewer(bookId, page) {
           <div class="page-stage" id="page-stage">
             <div class="page-stage-inner">
             <div class="page-canvas-wrap" id="page-canvas-wrap">
-              <img id="page-image" src="${lowResImgUrl}" data-high-src="${highResImgUrl}" alt="ページ ${page + 1}" decoding="async" fetchpriority="high">
+              <img id="page-image" data-high-src="${highResImgUrl}" alt="ページ ${page + 1}" decoding="async" fetchpriority="high">
               <canvas id="annot-committed" class="annot-canvas" aria-hidden="true"></canvas>
               <canvas id="annot-drawing" class="annot-canvas" aria-label="注釈キャンバス"></canvas>
               <div id="text-selection-box" class="text-selection-box hidden">
@@ -1646,11 +2908,10 @@ async function renderViewer(bookId, page) {
     }
   }, { signal: viewerUiSignal });
   const go = (n) => {
-    if (n < 0 || n >= total) return;
-    if (n === targetPage && (n === currentPage || loadingTargetPage === n)) return;
-    const hash = `#/doc/${encodeURIComponent(bookId)}/${n}`;
-    if (location.hash !== hash) location.hash = hash;
-    void loadViewerPage(n);
+    const bounded = Math.max(0, Math.min(total - 1, n));
+    if (bounded === targetPage && (bounded === currentPage || loadingTargetPage === bounded)) return;
+    if (bounded === targetPage && loadingTargetPage !== null) return;
+    void loadViewerPage(bounded);
   };
   let outlineCollapsedState = outlineCollapsed;
   const viewerEl = root.querySelector('.viewer');
@@ -1694,16 +2955,12 @@ async function renderViewer(bookId, page) {
   const ZOOM_MAX = 4;
   const ZOOM_STEP = 1.25;
   let zoomFactor = 1;
-  const applyLayout = () => {
-    if (!stage || !pageWrap) return;
+  const updatePageSize = () => {
+    if (!stage || !pageWrap) return null;
     const rect = stage.getBoundingClientRect();
-    if (rect.width < 2 || rect.height < 2) return;
+    if (rect.width < 2 || rect.height < 2) return null;
     const availW = Math.max(40, rect.width - 33);
     const availH = Math.max(40, rect.height - 33);
-    const prevScrollW = Math.max(1, stage.scrollWidth);
-    const prevScrollH = Math.max(1, stage.scrollHeight);
-    const centerX = (stage.scrollLeft + stage.clientWidth / 2) / prevScrollW;
-    const centerY = (stage.scrollTop + stage.clientHeight / 2) / prevScrollH;
     const fitScale = Math.min(availW / pageWidthPt, availH / pageHeightPt);
     const width = Math.max(1, Math.floor(pageWidthPt * fitScale * zoomFactor));
     const height = Math.max(1, Math.floor(pageHeightPt * fitScale * zoomFactor));
@@ -1712,6 +2969,17 @@ async function renderViewer(bookId, page) {
     if (zoomIndicator) zoomIndicator.textContent = `${Math.round(zoomFactor * 100)}%`;
     if (zoomInBtn) zoomInBtn.disabled = zoomFactor >= ZOOM_MAX - 0.001;
     if (zoomOutBtn) zoomOutBtn.disabled = zoomFactor <= ZOOM_MIN + 0.001;
+    return { rect, width, height, fitScale };
+  };
+  const applyLayout = () => {
+    if (!stage || !pageWrap) return;
+    const rect = stage.getBoundingClientRect();
+    if (rect.width < 2 || rect.height < 2) return;
+    const prevScrollW = Math.max(1, stage.scrollWidth);
+    const prevScrollH = Math.max(1, stage.scrollHeight);
+    const centerX = (stage.scrollLeft + stage.clientWidth / 2) / prevScrollW;
+    const centerY = (stage.scrollTop + stage.clientHeight / 2) / prevScrollH;
+    if (!updatePageSize()) return;
     if (zoomFactor > 1.0001) {
       stage.scrollLeft = Math.max(0, centerX * stage.scrollWidth - stage.clientWidth / 2);
       stage.scrollTop = Math.max(0, centerY * stage.scrollHeight - stage.clientHeight / 2);
@@ -1719,6 +2987,22 @@ async function renderViewer(bookId, page) {
       stage.scrollLeft = 0;
       stage.scrollTop = 0;
     }
+  };
+  const applyPinchTransform = (nextZoom, startPoint, centroid) => {
+    if (!stage || !pageWrap) return;
+    const clamped = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, Number(nextZoom) || 1));
+    zoomFactor = Math.round(clamped * 10000) / 10000;
+    if (!updatePageSize()) return;
+    const stageRect = stage.getBoundingClientRect();
+    const wrapRect = pageWrap.getBoundingClientRect();
+    const pageLeft = wrapRect.left - stageRect.left + stage.scrollLeft;
+    const pageTop = wrapRect.top - stageRect.top + stage.scrollTop;
+    const maxLeft = Math.max(0, stage.scrollWidth - stage.clientWidth);
+    const maxTop = Math.max(0, stage.scrollHeight - stage.clientHeight);
+    const desiredLeft = pageLeft + startPoint.nx * wrapRect.width - (centroid.x - stageRect.left);
+    const desiredTop = pageTop + startPoint.ny * wrapRect.height - (centroid.y - stageRect.top);
+    stage.scrollLeft = Math.max(0, Math.min(maxLeft, desiredLeft));
+    stage.scrollTop = Math.max(0, Math.min(maxTop, desiredTop));
   };
   const setZoomFactor = (next) => {
     const clamped = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, Number(next) || 1));
@@ -1768,15 +3052,27 @@ async function renderViewer(bookId, page) {
   const activeTouches = new Map();
   let pinchState = null;
   const touchDistance = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+  const touchCentroid = (a, b) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
+  const beginPinchState = () => {
+    const [a, b] = Array.from(activeTouches.values());
+    if (!a || !b || !stage || !pageWrap) return null;
+    const centroid = touchCentroid(a, b);
+    const stageRect = stage.getBoundingClientRect();
+    const wrapRect = pageWrap.getBoundingClientRect();
+    const nx = Math.max(0, Math.min(1, (centroid.x - wrapRect.left) / Math.max(1, wrapRect.width)));
+    const ny = Math.max(0, Math.min(1, (centroid.y - wrapRect.top) / Math.max(1, wrapRect.height)));
+    return {
+      dist: Math.max(1, touchDistance(a, b)),
+      zoom: zoomFactor,
+      point: { nx, ny },
+    };
+  };
   stage?.addEventListener('pointerdown', (ev) => {
     if (ev.pointerType !== 'touch') return;
     activeTouches.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
     if (activeTouches.size >= 2) {
       currentAnnotationEditor?.cancelActive?.();
-      if (activeTouches.size === 2) {
-        const [a, b] = Array.from(activeTouches.values());
-        pinchState = { dist: Math.max(1, touchDistance(a, b)), zoom: zoomFactor };
-      }
+      if (activeTouches.size === 2) pinchState = beginPinchState();
       ev.preventDefault();
       ev.stopPropagation();
     }
@@ -1787,9 +3083,10 @@ async function renderViewer(bookId, page) {
     if (activeTouches.size >= 2 && pinchState) {
       const [a, b] = Array.from(activeTouches.values());
       const dist = Math.max(1, touchDistance(a, b));
+      const centroid = touchCentroid(a, b);
       ev.preventDefault();
       ev.stopPropagation();
-      setZoomFactor(pinchState.zoom * (dist / pinchState.dist));
+      applyPinchTransform(pinchState.zoom * (dist / pinchState.dist), pinchState.point, centroid);
     }
   }, { capture: true, signal: viewerUiSignal });
   const endTouch = (ev) => {
@@ -1821,6 +3118,10 @@ async function renderViewer(bookId, page) {
       loadingTimer = 0;
     }
     pageLoadingEl?.classList.add('hidden');
+    for (const url of viewerBlobUrls) {
+      releaseLowResObjectUrl(url);
+    }
+    viewerBlobUrls.clear();
   });
   const beginLoading = () => {
     loadingCount++;
@@ -1841,23 +3142,23 @@ async function renderViewer(bookId, page) {
       pageLoadingEl?.classList.add('hidden');
     }
   };
-  const setupPageImage = (idx, signal, onLowReady) => {
+  const setupPageImage = (idx, signal, onLowReady, options = {}) => {
     let currentImage = document.getElementById('page-image');
     if (!currentImage) {
       onLowReady?.();
       return;
     }
-    const base = `/api/v1/books/${encodeURIComponent(bookId)}/pages/${idx}/image`;
-    const lowUrl = `${base}?w=450`;
-    const highUrl = `${base}?w=1600`;
+    const highUrl = `/api/v1/books/${encodeURIComponent(bookId)}/pages/${idx}/image?w=1600`;
     let lowState = 'pending';
     let highState = 'pending';
     let highShown = false;
-    let highSwapping = false;
-    let lowHandled = false;
+    let displayed = false;
     let readySignaled = false;
     let loadingActive = true;
+    let lowObjectUrl = null;
     const active = () => !signal.aborted;
+    const lowPromise = options.lowPromise || getLowResPageResource(bookId, idx, { title: book.title, totalPages: total, signal });
+    const highPreload = options.highPreload || startHighResPreload(bookId, idx, signal);
     const finishLoading = () => {
       if (!loadingActive) return;
       loadingActive = false;
@@ -1867,6 +3168,18 @@ async function renderViewer(bookId, page) {
       if (readySignaled) return;
       readySignaled = true;
       onLowReady?.();
+    };
+    const notifyDisplayed = () => {
+      if (displayed) return;
+      displayed = true;
+      if (pageErrorEl) {
+        pageErrorEl.classList.add('hidden');
+        pageErrorEl.textContent = 'ページ画像を読み込めませんでした';
+      }
+      if (pageLoadingEl) pageLoadingEl.classList.add('hidden');
+      try { options.onDisplayed?.(idx); } catch { /* ignore callback errors */ }
+      finishLoading();
+      signalReady();
     };
     currentImage.dataset.quality = 'low';
     currentImage.dataset.highSrc = highUrl;
@@ -1887,23 +3200,15 @@ async function renderViewer(bookId, page) {
       }
     };
 
-    // Show the low-res image in the current <img>. When the high-res element
-    // is ready it replaces this node, so the high-res URL is fetched once.
-    const lowImage = currentImage;
     const markLow = (ok) => {
-      if (!active() || lowHandled) return;
-      lowHandled = true;
+      if (!active() || highShown) return;
       if (ok) {
         lowState = 'loaded';
-        finishLoading();
-        signalReady();
-        if (highShown || highSwapping) return;
-        if (highState === 'failed') {
-          currentImage.dataset.quality = 'low-fallback';
-          currentImage.title = '高画質画像を読み込めませんでした';
-        } else {
-          currentImage.dataset.quality = 'low';
+        if (currentImage.dataset.quality !== 'high') {
+          currentImage.dataset.quality = highState === 'failed' ? 'low-fallback' : 'low';
+          if (highState === 'failed') currentImage.title = '高画質画像を読み込めませんでした';
         }
+        notifyDisplayed();
         return;
       }
       lowState = 'failed';
@@ -1911,55 +3216,57 @@ async function renderViewer(bookId, page) {
       if (highState === 'loaded' || highShown) return;
       maybeShowError();
     };
-    const onLowLoad = () => {
-      if (lowImage.getAttribute('src') === lowUrl) markLow(true);
-    };
-    const onLowError = () => {
-      if (lowImage.getAttribute('src') === lowUrl) markLow(false);
-    };
-    lowImage.addEventListener('load', onLowLoad, { signal });
-    lowImage.addEventListener('error', onLowError, { signal });
-    if (lowImage.getAttribute('src') !== lowUrl) lowImage.src = lowUrl;
-    if (lowImage.complete && lowImage.getAttribute('src') === lowUrl) {
-      if (lowImage.naturalWidth > 0) markLow(true);
-      else markLow(false);
-    }
 
-    const highImage = new Image();
-    highImage.decoding = 'async';
-    highImage.alt = lowImage.alt || `ページ ${idx + 1}`;
-    highImage.setAttribute('decoding', 'async');
-    highImage.setAttribute('fetchpriority', 'high');
-    let highHandled = false;
+    const prepareLow = async () => {
+      let resource;
+      try {
+        resource = await lowPromise;
+      } catch {
+        if (active() && !highShown) markLow(false);
+        return;
+      }
+      if (!active() || highShown || displayed || !resource?.blob) return;
+      const previousUrl = currentImage.dataset.lowResObjectUrl || '';
+      lowObjectUrl = createLowResObjectUrl(resource.blob);
+      viewerBlobUrls.add(lowObjectUrl);
+      if (previousUrl && previousUrl !== lowObjectUrl) releaseLowResObjectUrl(previousUrl);
+      currentImage.dataset.lowResObjectUrl = lowObjectUrl;
+      const lowImage = currentImage;
+      const lowSrc = lowObjectUrl;
+      const onLowLoad = () => {
+        if (!active() || highShown || currentImage !== lowImage) return;
+        if (lowImage.getAttribute('src') === lowSrc || lowImage.src === lowSrc) markLow(true);
+      };
+      const onLowError = () => {
+        if (!active() || highShown || currentImage !== lowImage) return;
+        if (lowImage.getAttribute('src') === lowSrc || lowImage.src === lowSrc) markLow(false);
+      };
+      lowImage.addEventListener('load', onLowLoad, { once: true });
+      lowImage.addEventListener('error', onLowError, { once: true });
+      lowImage.src = lowSrc;
+      if (lowImage.complete && lowImage.naturalWidth > 0) markLow(true);
+    };
+
     const handleHighFailure = () => {
       highState = 'failed';
-      if (!active() || highShown || highSwapping) return;
+      if (!active() || highShown) return;
       if (lowState === 'loaded') {
         currentImage.dataset.quality = 'low-fallback';
         currentImage.title = '高画質画像を読み込めませんでした';
-        finishLoading();
       } else if (lowState === 'failed') {
         maybeShowError();
       }
     };
-    const onHighError = () => {
-      if (!active() || highHandled) return;
-      highHandled = true;
-      handleHighFailure();
-    };
-    const onHighLoad = async () => {
-      if (!active() || highHandled || highShown) return;
-      highHandled = true;
+
+    const showHigh = async () => {
+      if (!active() || highShown || highState === 'failed') return;
+      const highImage = highPreload.img;
+      if (highPreload.state() !== 'loaded') return;
       highState = 'loaded';
-      finishLoading();
-      signalReady();
-      highSwapping = true;
       try { await highImage.decode(); } catch { /* load event already confirmed the image */ }
-      highSwapping = false;
       if (!active() || highShown) return;
       if (highImage.naturalWidth < 1) {
         highState = 'pending';
-        highHandled = false;
         handleHighFailure();
         return;
       }
@@ -1968,40 +3275,71 @@ async function renderViewer(bookId, page) {
       highImage.dataset.highSrc = highUrl;
       highImage.classList.remove('fade-in');
       highImage.removeAttribute('title');
-      if (currentImage.isConnected) {
-        currentImage.replaceWith(highImage);
+      highImage.setAttribute('decoding', 'async');
+      const replaced = currentImage;
+      if (replaced.isConnected) {
+        replaced.replaceWith(highImage);
       } else {
         const live = document.getElementById('page-image');
         if (live) live.replaceWith(highImage);
         else wrap?.prepend(highImage);
       }
+      const oldLowUrl = lowObjectUrl || replaced.dataset.lowResObjectUrl || '';
+      if (oldLowUrl) releaseLowResObjectUrl(oldLowUrl);
+      delete replaced.dataset.lowResObjectUrl;
+      const highObjectUrl = highPreload.getObjectUrl?.() || '';
+      if (highObjectUrl) {
+        viewerBlobUrls.add(highObjectUrl);
+        highImage.dataset.lowResObjectUrl = highObjectUrl;
+      }
       currentImage = highImage;
       highShown = true;
       void highImage.offsetWidth;
       highImage.classList.add('fade-in');
+      notifyDisplayed();
     };
-    highImage.addEventListener('load', onHighLoad, { signal });
-    highImage.addEventListener('error', onHighError, { signal });
-    highImage.src = highUrl;
+
+    const handleHighReady = (state) => {
+      if (!active()) return;
+      if (state === 'loaded') {
+        highState = 'loaded';
+        void showHigh();
+      } else if (state === 'failed') {
+        handleHighFailure();
+      }
+    };
+
+    if (highPreload.state() === 'loaded' || highPreload.state() === 'failed') {
+      handleHighReady(highPreload.state());
+    } else {
+      highPreload.ready.then(handleHighReady);
+    }
+    void prepareLow();
 
     signal.addEventListener('abort', () => {
       if (loadingActive) finishLoading();
+      const displayedUrl = currentImage.dataset.lowResObjectUrl || '';
+      if (lowObjectUrl && lowObjectUrl !== displayedUrl) releaseLowResObjectUrl(lowObjectUrl);
+      if (!highShown) highPreload.releaseObjectUrl?.();
     }, { once: true });
   };
-  function updatePageTargetUI(idx) {
-    if (pageIndicatorEl) pageIndicatorEl.textContent = `${idx + 1} / ${total}`;
-    if (pageInputEl) pageInputEl.value = String(idx + 1);
+  function updateNavButtons(idx) {
     if (prevBtnEl) prevBtnEl.disabled = idx <= 0;
     if (nextBtnEl) nextBtnEl.disabled = idx >= total - 1;
-    outlinePageButtons.forEach((btn) => btn.classList.toggle('active', Number(btn.getAttribute('data-page')) === idx));
   }
-  const mountPage = (idx, data, usedCache) => {
+  function commitDisplayedPage(idx) {
     currentPage = idx;
-    targetPage = idx;
+    if (loadingTargetPage === idx) loadingTargetPage = null;
+    if (viewerShell && viewerShell.bookId === bookId) viewerShell.page = idx;
+    if (pageIndicatorEl) pageIndicatorEl.textContent = `${idx + 1} / ${total}`;
+    if (pageInputEl) pageInputEl.value = String(idx + 1);
+    outlinePageButtons.forEach((btn) => btn.classList.toggle('active', Number(btn.getAttribute('data-page')) === idx));
+    const hash = `#/doc/${encodeURIComponent(bookId)}/${idx}`;
+    if (location.hash !== hash) location.hash = hash;
+  }
+  const mountPage = (idx, data, usedCache, preload = {}) => {
     currentPageData = data;
-    if (viewerShell) viewerShell.page = idx;
     const elements = data.elements || [];
-    updatePageTargetUI(idx);
     pageWidthPt = Number(data?.width_pt) > 0 ? Number(data.width_pt) : 595;
     pageHeightPt = Number(data?.height_pt) > 0 ? Number(data.height_pt) : 842;
     applyLayout();
@@ -2031,45 +3369,67 @@ async function renderViewer(bookId, page) {
     const signal = pageAbort.signal;
     setupPageImage(idx, signal, () => {
       if (signal.aborted || viewerUiSignal.aborted) return;
+      void ensureBookLowResCached(bookId, book.title, total);
       pagePrefetchAbort.abort();
       pagePrefetchAbort = new AbortController();
-      prefetchAdjacentPages(bookId, idx, total, readDirection, pagePrefetchAbort.signal);
+      prefetchAdjacentPages(bookId, idx, total, readDirection, pagePrefetchAbort.signal, book.title);
+    }, {
+      lowPromise: preload.lowPromise,
+      highPreload: preload.highPreload,
+      onDisplayed: (shownIdx) => commitDisplayedPage(shownIdx),
     });
   };
   async function loadViewerPage(nextPage) {
     if (nextPage < 0 || nextPage >= total) return;
+    const bounded = Math.max(0, Math.min(total - 1, nextPage));
+    if (bounded === targetPage && (bounded === currentPage || loadingTargetPage === bounded)) return;
     const prevTarget = targetPage;
-    if (nextPage !== prevTarget) readDirection = nextPage > prevTarget ? 1 : -1;
-    targetPage = nextPage;
-    loadingTargetPage = nextPage;
-    updatePageTargetUI(nextPage);
+    if (bounded !== prevTarget) readDirection = bounded > prevTarget ? 1 : -1;
+    targetPage = bounded;
+    loadingTargetPage = bounded;
+    updateNavButtons(bounded);
     const seq = ++pageLoadSeq;
     pageAbort.abort();
     pagePrefetchAbort.abort();
     pageAbort = new AbortController();
     pagePrefetchAbort = new AbortController();
+    const signal = pageAbort.signal;
     beginLoading();
-    let result;
+    let highPreload = null;
+    let mounted = false;
+    const onLoadAbort = () => {
+      if (!mounted) highPreload?.releaseObjectUrl?.();
+    };
+    signal.addEventListener('abort', onLoadAbort, { once: true });
     try {
-      result = await takePageData(bookId, nextPage, pageAbort.signal);
+      const lowPromise = getLowResPageResource(bookId, bounded, { title: book.title, totalPages: total, signal });
+      lowPromise.catch(() => {});
+      highPreload = startHighResPreload(bookId, bounded, signal);
+      const dataPromise = takePageData(bookId, bounded, signal);
+      const [result, first] = await Promise.all([dataPromise, waitForFirstPageImage(lowPromise, highPreload, signal)]);
+      if (seq !== pageLoadSeq || viewerUiSignal.aborted || first.kind === 'aborted') {
+        highPreload.releaseObjectUrl?.();
+        return;
+      }
+      mountPage(bounded, result.data, result.cached, { lowPromise, highPreload });
+      mounted = true;
+      signal.removeEventListener('abort', onLoadAbort);
     } catch (e) {
-      endLoading();
+      if (!mounted) highPreload?.releaseObjectUrl?.();
       if (seq === pageLoadSeq) loadingTargetPage = null;
-      if (seq === pageLoadSeq && !viewerUiSignal.aborted && pageErrorEl) {
+      if (seq === pageLoadSeq && !viewerUiSignal.aborted && e?.name !== 'AbortError' && pageErrorEl) {
         pageErrorEl.textContent = 'ページを読み込めませんでした';
         pageErrorEl.classList.remove('hidden');
       }
-      return;
+    } finally {
+      endLoading();
     }
-    endLoading();
-    if (seq !== pageLoadSeq || viewerUiSignal.aborted) return;
-    loadingTargetPage = null;
-    mountPage(nextPage, result.data, result.cached);
   }
   const updateViewerPage = async (nextPage) => {
     if (nextPage < 0 || nextPage >= total) return;
-    if (nextPage === targetPage && (nextPage === currentPage || loadingTargetPage === nextPage)) return;
-    await loadViewerPage(nextPage);
+    const bounded = Math.max(0, Math.min(total - 1, nextPage));
+    if (bounded === targetPage && (bounded === currentPage || loadingTargetPage === bounded)) return;
+    await loadViewerPage(bounded);
   };
   viewerShell = { bookId, page, updatePage: updateViewerPage, tool: 'hand' };
   mountPage(page, currentPageData, false);
@@ -2096,3 +3456,4 @@ if ('serviceWorker' in navigator) {
 }
 boot();
 startVersionWatcher();
+void reconcileLowResCache();

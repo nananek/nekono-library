@@ -457,8 +457,10 @@ test.describe('viewer desktop regressions', () => {
     await expect(page.locator('button[data-tool="hand"]')).toHaveAttribute('aria-pressed', 'true');
     await expect(page.locator('#annot-palette-group')).toBeHidden();
 
+
     await deleteBookFromUrl(page);
   });
+
 });
 
 test.describe('viewer mobile layout and touch', () => {
@@ -622,7 +624,9 @@ test.describe('viewer mobile layout and touch', () => {
     await page.locator('#zoom-fit-btn').tap();
     await expect(page.locator('#zoom-indicator')).toHaveText('100%');
 
-    // Two-finger pinch zooms instead of panning/swiping the page.
+    // Two-finger pinch+pan works even with the pen tool selected and never draws.
+    await page.locator('button[data-tool="pen"]').tap();
+    await expect(page.locator('[data-tool="pen"]')).toHaveAttribute('aria-pressed', 'true');
     const pinchBox = (await canvas.boundingBox())!;
     const pxc = pinchBox.x + pinchBox.width / 2;
     const pyc = pinchBox.y + pinchBox.height / 2;
@@ -631,21 +635,111 @@ test.describe('viewer mobile layout and touch', () => {
       type: 'touchStart',
       touchPoints: [{ x: pxc - 30, y: pyc, id: 1 }, { x: pxc + 30, y: pyc, id: 2 }],
     });
-    for (let i = 1; i <= 5; i++) {
-      const offset = 30 + i * 12;
+    for (let i = 1; i <= 6; i++) {
+      const offset = 30 + i * 9;
+      const shiftX = -i * 8;
+      const shiftY = -i * 7;
       await cdp.send('Input.dispatchTouchEvent', {
         type: 'touchMove',
-        touchPoints: [{ x: pxc - offset, y: pyc, id: 1 }, { x: pxc + offset, y: pyc, id: 2 }],
+        touchPoints: [
+          { x: pxc - offset + shiftX, y: pyc + shiftY, id: 1 },
+          { x: pxc + offset + shiftX, y: pyc + shiftY, id: 2 },
+        ],
+      });
+      await page.waitForTimeout(16);
+    }
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await expect.poll(async () => Number((await page.locator('#zoom-indicator').textContent())?.replace('%', '') || 0)).toBeGreaterThan(100);
+    const pinchPanScroll = await page.locator('#page-stage').evaluate((el) => ({ left: el.scrollLeft, top: el.scrollTop }));
+    expect(pinchPanScroll.left).toBeGreaterThan(0);
+    expect(pinchPanScroll.top).toBeGreaterThan(0);
+    await expect(page.locator('#page-input')).toHaveValue('1');
+    await expect(page.locator('#annot-count')).toHaveAttribute('data-count', '1');
+
+    // Two fingers translating together pan while keeping the zoom level.
+    await page.locator('#zoom-fit-btn').tap();
+    await expect(page.locator('#zoom-indicator')).toHaveText('100%');
+    await page.locator('#zoom-in-btn').tap();
+    await page.locator('#zoom-in-btn').tap();
+    await expect(page.locator('#zoom-indicator')).toHaveText('156%');
+    await page.waitForTimeout(150);
+    const panBefore = await page.locator('#page-stage').evaluate((el) => ({ left: el.scrollLeft, top: el.scrollTop }));
+    await cdp.send('Input.dispatchTouchEvent', {
+      type: 'touchStart',
+      touchPoints: [{ x: pxc - 40, y: pyc, id: 1 }, { x: pxc + 40, y: pyc, id: 2 }],
+    });
+    for (let i = 1; i <= 5; i++) {
+      const shift = i * 6;
+      await cdp.send('Input.dispatchTouchEvent', {
+        type: 'touchMove',
+        touchPoints: [
+          { x: pxc - 40 - shift, y: pyc - shift, id: 1 },
+          { x: pxc + 40 - shift, y: pyc - shift, id: 2 },
+        ],
       });
       await page.waitForTimeout(16);
     }
     await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
     await cdp.detach();
-    await expect.poll(async () => Number((await page.locator('#zoom-indicator').textContent())?.replace('%', '') || 0)).toBeGreaterThan(100);
+    await expect(page.locator('#zoom-indicator')).toHaveText('156%');
+    const panAfter = await page.locator('#page-stage').evaluate((el) => ({ left: el.scrollLeft, top: el.scrollTop }));
+    expect(panAfter.left).toBeGreaterThan(panBefore.left);
+    expect(panAfter.top).toBeGreaterThan(panBefore.top);
     await expect(page.locator('#page-input')).toHaveValue('1');
+    await expect(page.locator('#annot-count')).toHaveAttribute('data-count', '1');
     await page.locator('#zoom-fit-btn').tap();
     await expect(page.locator('#zoom-indicator')).toHaveText('100%');
 
     await deleteBookFromUrl(page);
   });
+
+  test('settings tabs stay on one row and scroll the selected tab into view on narrow mobile', async ({ page }) => {
+    await login(page, true);
+    await page.locator('#settings-button').tap();
+    await expect(page.locator('#settings-panel-general')).toBeVisible();
+    for (const width of [390, 320]) {
+      await page.setViewportSize({ width, height: 844 });
+      await page.waitForTimeout(100);
+      const layout = await page.evaluate(() => {
+        const list = document.querySelector('.settings-tabs') as HTMLElement;
+        const tabs = Array.from(list.querySelectorAll('[role="tab"]'));
+        const tops = tabs.map((tab) => Math.round(tab.getBoundingClientRect().top));
+        const style = getComputedStyle(list);
+        return {
+          uniqueTops: new Set(tops).size,
+          flexWrap: style.flexWrap,
+          overflowX: style.overflowX,
+          docScrollWidth: document.documentElement.scrollWidth,
+          viewportWidth: window.innerWidth,
+        };
+      });
+      expect(layout.uniqueTops).toBe(1);
+      expect(layout.flexWrap).toBe('nowrap');
+      expect(layout.overflowX).toBe('auto');
+      expect(layout.docScrollWidth).toBeLessThanOrEqual(layout.viewportWidth);
+      await page.locator('#settings-tab-general').focus();
+      await page.keyboard.press('End');
+      await expect(page.locator('#settings-tab-license')).toHaveAttribute('aria-selected', 'true');
+      await page.waitForTimeout(100);
+      const visible = await page.evaluate(() => {
+        const list = document.querySelector('.settings-tabs') as HTMLElement;
+        const tab = document.getElementById('settings-tab-license')!;
+        const lr = list.getBoundingClientRect();
+        const tr = tab.getBoundingClientRect();
+        return {
+          tabLeft: tr.left,
+          tabRight: tr.right,
+          listLeft: lr.left,
+          listRight: lr.right,
+          listScrollLeft: list.scrollLeft,
+        };
+      });
+      expect(visible.tabLeft).toBeGreaterThanOrEqual(visible.listLeft - 1);
+      expect(visible.tabRight).toBeLessThanOrEqual(visible.listRight + 1);
+      if (width === 320) expect(visible.listScrollLeft).toBeGreaterThan(0);
+      await page.keyboard.press('Home');
+      await expect(page.locator('#settings-tab-general')).toHaveAttribute('aria-selected', 'true');
+    }
+  });
+
 });

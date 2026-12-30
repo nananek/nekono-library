@@ -192,8 +192,8 @@ test.describe('M1 browser E2E', () => {
     await expect(page).toHaveURL(/#\/settings$/);
     await expect(page.locator('#settings-back')).toBeVisible();
     const settingsTabs = page.locator('[role="tab"]');
-    await expect(settingsTabs).toHaveCount(3);
-    await expect(settingsTabs).toHaveText(['一般', 'パスキー', 'ライセンス表記']);
+    await expect(settingsTabs).toHaveCount(4);
+    await expect(settingsTabs).toHaveText(['一般', 'パスキー', 'キャッシュ', 'ライセンス表記']);
     await expect(page.locator('#settings-panel-general')).toBeVisible();
     await expect(page.locator('#settings-panel-passkeys')).toBeHidden();
     await expect(page.locator('#settings-panel-license')).toBeHidden();
@@ -207,6 +207,9 @@ test.describe('M1 browser E2E', () => {
     await expect(page.locator('#settings-tab-passkeys')).toHaveAttribute('aria-selected', 'true');
     await expect(page.locator('#settings-panel-passkeys')).toBeVisible();
     await expect(page.locator('#settings-username')).toHaveText(USERNAME);
+    await page.keyboard.press('ArrowRight');
+    await expect(page.locator('#settings-tab-cache')).toHaveAttribute('aria-selected', 'true');
+    await expect(page.locator('#settings-panel-cache')).toBeVisible();
     await page.keyboard.press('ArrowRight');
     await expect(page.locator('#settings-tab-license')).toHaveAttribute('aria-selected', 'true');
     await expect(page.locator('#settings-panel-license')).toBeVisible();
@@ -349,7 +352,7 @@ test.describe('M1 browser E2E', () => {
     await expect(rowMenuBtn).toHaveAttribute('aria-haspopup', 'menu');
     await rowMenuBtn.click();
     await expect(page.locator('#book-context-menu')).toBeVisible();
-    await expect(page.locator('#book-context-menu [role="menuitem"]')).toHaveCount(4);
+    await expect(page.locator('#book-context-menu [role="menuitem"]')).toHaveCount(6);
     await page.keyboard.press('ArrowDown');
     expect(await page.evaluate(() => document.activeElement?.getAttribute('data-action'))).toBe('edit');
     await page.keyboard.press('Escape');
@@ -384,10 +387,6 @@ test.describe('M1 browser E2E', () => {
       await route.continue();
     };
     await page.route(highImagePattern, holdHighImage);
-    const prefetchLowPromise = page.waitForResponse(
-      (resp) => /\/api\/v1\/books\/[^/]+\/pages\/1\/image\?w=450$/.test(resp.url()) && resp.status() === 200,
-      { timeout: 20_000 },
-    );
     const prefetchPageDataPromise = page.waitForResponse(
       (resp) => /\/api\/v1\/books\/[^/]+\/pages\/1$/.test(resp.url()) && resp.request().method() === 'GET' && resp.status() === 200,
       { timeout: 20_000 },
@@ -400,15 +399,17 @@ test.describe('M1 browser E2E', () => {
     const pageImage = page.locator('#page-image');
     await expect(pageImage).toHaveAttribute('decoding', 'async');
     await expect(pageImage).toHaveAttribute('data-quality', 'low');
-    await expect(pageImage).toHaveAttribute('src', /\/pages\/0\/image\?w=450$/);
+    expect(await pageImage.getAttribute('src')).toMatch(/^(blob:|.*\/pages\/0\/image\?w=450$)/);
     const lowNaturalWidth = await pageImage.evaluate((el: HTMLImageElement) => el.naturalWidth);
     expect(lowNaturalWidth).toBeGreaterThan(0);
     expect(lowNaturalWidth).toBeLessThan(1600);
     await expect.poll(() => highImageRequested).toBe(true);
-    const prefetchLowResponse = await prefetchLowPromise;
-    expect(prefetchLowResponse.status()).toBe(200);
     const prefetchPageDataResponse = await prefetchPageDataPromise;
     expect(prefetchPageDataResponse.status()).toBe(200);
+    await expect.poll(async () => page.evaluate(() => {
+      const meta = JSON.parse(localStorage.getItem('nekono-lowres-cache-meta-v1') || '{"books":{}}');
+      return Object.values(meta.books).some((book: any) => Object.keys(book?.qualities?.low?.pages || {}).includes('1'));
+    })).toBe(true);
     const layoutBeforeHigh = await fitMetrics(page);
     releaseHighImage();
     await expect(pageImage).toHaveAttribute('data-quality', 'high', { timeout: 15_000 });
@@ -1024,6 +1025,13 @@ test.describe('M1 browser E2E', () => {
     await expect(page.locator('#book-grid')).toBeVisible();
     const pdfCardOpen = page.locator('.book-card').filter({ hasText: 'E2E PDF 本' });
     // Regression: high-res resolving before low-res must win and not be overwritten later.
+    // Clear the local low-res cache so page 1 must go through the delayed network path.
+    await page.evaluate(async () => {
+      await caches.delete('nekono-lowres-pages-v1');
+      localStorage.removeItem('nekono-lowres-cache-meta-v1');
+    });
+    await page.reload();
+    await expect(page.locator('#book-grid')).toBeVisible();
     let releaseSlowLow!: () => void;
     const slowLowGate = new Promise<void>((resolve) => { releaseSlowLow = resolve; });
     let slowLowRequests = 0;

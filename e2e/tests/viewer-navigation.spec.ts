@@ -141,6 +141,42 @@ test('parallel prefetch, hand tool lifecycle, rapid next/prev navigation with an
   await expect(toolbar).toHaveAttribute('data-active-tool', 'hand');
   await expect(page.locator('button[data-tool="hand"]')).toHaveAttribute('aria-pressed', 'true');
 
+  // While the next page image is still loading, keep the old page counter/input/URL.
+  await page.evaluate(async (id) => {
+    const cache = await caches.open('nekono-lowres-pages-v1');
+    for (const width of [450, 1600]) {
+      const key = new URL(`/__page-cache/${encodeURIComponent(id)}/w=${width}/1`, location.origin).toString();
+      await cache.delete(key);
+    }
+  }, bookId);
+  let releaseNavLow!: () => void;
+  let releaseNavHigh!: () => void;
+  const navLowGate = new Promise<void>((resolve) => { releaseNavLow = resolve; });
+  const navHighGate = new Promise<void>((resolve) => { releaseNavHigh = resolve; });
+  const navImagePattern = /\/api\/v1\/books\/[^/]+\/pages\/1\/image\?w=(450|1600)$/;
+  const holdNavImages = async (route: Route) => {
+    if (route.request().url().endsWith('w=450')) await navLowGate;
+    else await navHighGate;
+    await route.continue();
+  };
+  await page.route(navImagePattern, holdNavImages);
+  await page.click('#next-btn');
+  await expect(page.locator('#page-loading')).toBeVisible({ timeout: 5_000 });
+  await expect(page.locator('#page-input')).toHaveValue('1');
+  await expect(page.locator('#page-indicator')).toHaveText('1 / 8');
+  await expect.poll(() => new URL(page.url()).hash).toBe(`#/doc/${bookId}/0`);
+  releaseNavLow();
+  releaseNavHigh();
+  await expect(page.locator('#page-input')).toHaveValue('2');
+  await expect(page.locator('#page-indicator')).toHaveText('2 / 8');
+  await expect.poll(() => new URL(page.url()).hash).toBe(`#/doc/${bookId}/1`);
+  await waitPageHigh(page, 1);
+  await page.unroute(navImagePattern, holdNavImages);
+  await page.click('#prev-btn');
+  await expect(page.locator('#page-input')).toHaveValue('1');
+  await expect(page.locator('#page-indicator')).toHaveText('1 / 8');
+  await waitPageHigh(page, 0);
+
   // Rapid next clicks must not drop any click: page 1 -> page 8 with 7 clicks.
   await page.evaluate(() => {
     const btn = document.getElementById('next-btn') as HTMLButtonElement;
