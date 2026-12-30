@@ -314,31 +314,41 @@ func ParseGoodNotes(ctx context.Context, zipPath string, sink AssetSink) (*Parse
 		return key, w, h, err
 	}
 
-	pdfCache := map[string]*pdfpkg.Doc{}
-	assetKeyCache := map[string]string{}
-	processPDF := func(att *gnAttachment) (*pdfpkg.Doc, string, error) {
+	type cachedPDF struct {
+		doc    *pdfpkg.Doc
+		raster *pdfpkg.Rasterizer
+	}
+	pdfCache := map[string]*cachedPDF{}
+	defer func() {
+		for _, c := range pdfCache {
+			if c != nil && c.raster != nil {
+				c.raster.Close()
+			}
+		}
+	}()
+	processPDF := func(att *gnAttachment) (*cachedPDF, error) {
 		fpath := attachmentPath(att.FileUUID)
-		if d, ok := pdfCache[fpath]; ok {
-			return d, assetKeyCache[fpath], nil
+		if c, ok := pdfCache[fpath]; ok {
+			return c, nil
 		}
 		data, found, err := attachmentBytes(fpath)
 		if err != nil {
-			return nil, "", err
+			return nil, err
 		}
 		if !found {
-			return nil, "", fmt.Errorf("attachment %s missing", fpath)
+			return nil, fmt.Errorf("attachment %s missing", fpath)
 		}
 		d, err := pdfpkg.Parse(data)
 		if err != nil {
-			return nil, "", err
+			return nil, err
 		}
-		key, err := sink.PutBytes(ctx, data, "application/pdf")
+		raster, err := pdfpkg.NewRasterizer(ctx, data)
 		if err != nil {
-			return nil, "", err
+			return nil, err
 		}
-		pdfCache[fpath] = d
-		assetKeyCache[fpath] = key
-		return d, key, nil
+		c := &cachedPDF{doc: d, raster: raster}
+		pdfCache[fpath] = c
+		return c, nil
 	}
 
 	var built []*gnBuiltPage
@@ -366,11 +376,12 @@ func ParseGoodNotes(ctx context.Context, zipPath string, sink AssetSink) (*Parse
 		pp := ParsedPage{Idx: idx}
 		builtPage := &gnBuiltPage{entry: e, pageObj: po, att: att, idx: idx, origPage: po.OrigPage, notesPath: notesPathForEntry(e.EntryUUID)}
 		if bytes.HasPrefix(data, []byte("%PDF-")) {
-			doc, key, err := processPDF(att)
+			pdfRes, err := processPDF(att)
 			if err != nil {
 				book.Warnings = append(book.Warnings, fmt.Sprintf("page %d (%s): %v", idx+1, fpath, err))
 				continue
 			}
+			doc := pdfRes.doc
 			local := po.OrigPage - 1
 			if local < 0 {
 				local = 0
@@ -382,12 +393,22 @@ func ParseGoodNotes(ctx context.Context, zipPath string, sink AssetSink) (*Parse
 				book.Warnings = append(book.Warnings, fmt.Sprintf("page %d: original PDF page %d out of range (pdf pages=%d, start=%d)", idx+1, po.OrigPage, len(doc.Pages), att.StartPage))
 				continue
 			}
+			img, err := pdfRes.raster.RenderPage(ctx, local)
+			if err != nil {
+				book.Warnings = append(book.Warnings, fmt.Sprintf("page %d (%s): render pdf page: %v", idx+1, fpath, err))
+				continue
+			}
+			key, err := sink.PutBytes(ctx, img.Data, img.ContentType)
+			if err != nil {
+				book.Warnings = append(book.Warnings, fmt.Sprintf("page %d (%s): store image: %v", idx+1, fpath, err))
+				continue
+			}
 			pdfPage := doc.Pages[local]
-			pp.WidthPt, pp.HeightPt = pdfPage.WidthPt, pdfPage.HeightPt
+			pp.WidthPt, pp.HeightPt = img.WidthPt, img.HeightPt
 			if po.HasDims {
 				pp.WidthPt, pp.HeightPt = po.WidthPt, po.HeightPt
 			}
-			pp.BgRef = map[string]any{"kind": "pdf", "object_key": key, "page": local}
+			pp.BgRef = imageBackgroundRef(key, img)
 			pp.Text = pdfPage.Text
 			pp.Words = pdfPage.Words
 			builtPage.widthPt, builtPage.heightPt = pp.WidthPt, pp.HeightPt
@@ -403,7 +424,7 @@ func ParseGoodNotes(ctx context.Context, zipPath string, sink AssetSink) (*Parse
 				pp.WidthPt = float64(wpx) * 72.0 / 150.0
 				pp.HeightPt = float64(hpx) * 72.0 / 150.0
 			}
-			pp.BgRef = map[string]any{"kind": "image", "object_key": key}
+			pp.BgRef = map[string]any{"kind": "image", "object_key": key, "width_px": wpx, "height_px": hpx}
 			builtPage.widthPt, builtPage.heightPt = pp.WidthPt, pp.HeightPt
 		}
 		book.Pages = append(book.Pages, pp)

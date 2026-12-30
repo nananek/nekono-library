@@ -26,7 +26,6 @@ import (
 	"github.com/nananek/nekono-library/server/internal/db"
 	"github.com/nananek/nekono-library/server/internal/events"
 	"github.com/nananek/nekono-library/server/internal/model"
-	"github.com/nananek/nekono-library/server/internal/pdf"
 	"github.com/nananek/nekono-library/server/internal/search"
 	"github.com/nananek/nekono-library/server/internal/storage"
 	"github.com/nananek/nekono-library/server/internal/web"
@@ -63,6 +62,7 @@ type Store interface {
 	CreateJob(ctx context.Context, kind string, args any) (string, error)
 	GetJob(ctx context.Context, id string) (model.Job, error)
 	ListPages(ctx context.Context, bookID string) ([]model.Page, error)
+	CountAssetReferences(ctx context.Context, key string) (int, error)
 	RegisterDevice(ctx context.Context, id, name string) (model.Device, bool, error)
 	ListDevices(ctx context.Context) ([]model.Device, error)
 	AppendOps(ctx context.Context, bookID string, ops []model.OpInput) ([]model.OpResult, error)
@@ -537,13 +537,36 @@ func (s *Server) handleUpdateBook(w http.ResponseWriter, r *http.Request, _ mode
 }
 
 func (s *Server) handleDeleteBook(w http.ResponseWriter, r *http.Request, _ model.Session) {
-	if err := s.store.DeleteBook(r.Context(), r.PathValue("id")); err != nil {
+	id := r.PathValue("id")
+	keys := map[string]struct{}{}
+	if book, err := s.store.GetBook(r.Context(), id); err == nil && book.CoverPath != "" {
+		keys[book.CoverPath] = struct{}{}
+	}
+	if pages, err := s.store.ListPages(r.Context(), id); err == nil {
+		for _, p := range pages {
+			var ref map[string]any
+			if json.Unmarshal(p.BgRef, &ref) == nil {
+				if key, _ := ref["object_key"].(string); key != "" {
+					keys[key] = struct{}{}
+				}
+			}
+		}
+	}
+	if err := s.store.DeleteBook(r.Context(), id); err != nil {
 		if errors.Is(err, db.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "not_found", "book not found")
 			return
 		}
 		writeError(w, http.StatusInternalServerError, "internal", err.Error())
 		return
+	}
+	if s.blobs != nil {
+		for key := range keys {
+			refs, err := s.store.CountAssetReferences(r.Context(), key)
+			if err == nil && refs == 0 {
+				_ = s.blobs.Delete(r.Context(), key)
+			}
+		}
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -561,6 +584,14 @@ func (s *Server) handleGetPage(w http.ResponseWriter, r *http.Request, _ model.S
 			return
 		}
 		writeError(w, http.StatusInternalServerError, "internal", err.Error())
+		return
+	}
+	var pageRef struct {
+		Kind string `json:"kind"`
+	}
+	_ = json.Unmarshal(p.BgRef, &pageRef)
+	if pageRef.Kind == "pdf" {
+		writeError(w, http.StatusConflict, "legacy_pdf_background", "旧形式の本です。削除して取り込み直してください")
 		return
 	}
 	// Read the cursor before the element state so the snapshot can only be
@@ -1309,6 +1340,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request, _ model.Se
 // ---- page image ----
 
 func (s *Server) handlePageImage(w http.ResponseWriter, r *http.Request, _ model.Session) {
+	started := time.Now()
 	bookID := r.PathValue("id")
 	idx, err := strconv.Atoi(r.PathValue("n"))
 	if err != nil || idx < 0 {
@@ -1327,6 +1359,7 @@ func (s *Server) handlePageImage(w http.ResponseWriter, r *http.Request, _ model
 	if wPx > 4000 {
 		wPx = 4000
 	}
+	dbStart := time.Now()
 	p, err := s.store.GetPage(r.Context(), bookID, idx)
 	if err != nil {
 		if errors.Is(err, db.ErrNotFound) {
@@ -1345,11 +1378,12 @@ func (s *Server) handlePageImage(w http.ResponseWriter, r *http.Request, _ model
 		writeError(w, http.StatusNotFound, "no_background", "page has no background")
 		return
 	}
-	base := filepath.Base(ref.ObjectKey)
-	pdfPage := ref.Page
-	if pdfPage < 0 {
-		pdfPage = 0
+	if ref.Kind == "pdf" {
+		writeError(w, http.StatusConflict, "legacy_pdf_background", "旧形式の本です。削除して取り込み直してください")
+		return
 	}
+	dbDur := time.Since(dbStart)
+	base := filepath.Base(ref.ObjectKey)
 	cacheControl := "private, max-age=31536000, immutable"
 	var cacheDir, cacheKey, etag string
 	if idx == 0 && (wPx == 120 || wPx == 400) {
@@ -1375,10 +1409,6 @@ func (s *Server) handlePageImage(w http.ResponseWriter, r *http.Request, _ model
 			cacheDir = filepath.Join(s.cfg.CacheDir, "pages")
 			cacheKey = fmt.Sprintf("%s_img_w%d.jpg", base, wPx)
 			etag = fmt.Sprintf(`"%s_img_w%d"`, base, wPx)
-		case "pdf":
-			cacheDir = filepath.Join(s.cfg.CacheDir, "pages")
-			cacheKey = fmt.Sprintf("%s_p%d_w%d.jpg", base, pdfPage, wPx)
-			etag = fmt.Sprintf(`"%s_p%d_w%d"`, base, pdfPage, wPx)
 		default:
 			writeError(w, http.StatusNotFound, "no_background", "unsupported background kind")
 			return
@@ -1387,18 +1417,24 @@ func (s *Server) handlePageImage(w http.ResponseWriter, r *http.Request, _ model
 	if r.Header.Get("If-None-Match") == etag || r.URL.Query().Get("v") == strings.Trim(etag, `"`) {
 		w.Header().Set("ETag", etag)
 		w.Header().Set("Cache-Control", cacheControl)
+		w.Header().Set("Server-Timing", fmt.Sprintf("total;dur=%.2f, db;dur=%.2f, cache;dur=0.00", float64(time.Since(started).Microseconds())/1000, float64(dbDur.Microseconds())/1000))
 		if r.Header.Get("If-None-Match") == etag {
 			w.WriteHeader(http.StatusNotModified)
 			return
 		}
 	}
 	_ = os.MkdirAll(cacheDir, 0o755)
+	cacheStart := time.Now()
 	cachePath := filepath.Join(cacheDir, cacheKey)
 	data, err := os.ReadFile(cachePath)
+	cacheDur := time.Since(cacheStart)
+	var readDur, renderDur time.Duration
 	if err != nil || len(data) == 0 {
 		switch ref.Kind {
 		case "image":
+			readStart := time.Now()
 			src, err := s.readBlob(r.Context(), ref.ObjectKey)
+			readDur = time.Since(readStart)
 			if err != nil {
 				if errors.Is(err, storage.ErrNotFound) {
 					writeError(w, http.StatusNotFound, "not_found", "background image not found")
@@ -1407,24 +1443,17 @@ func (s *Server) handlePageImage(w http.ResponseWriter, r *http.Request, _ model
 				writeError(w, http.StatusInternalServerError, "internal", err.Error())
 				return
 			}
+			renderStart := time.Now()
 			data, err = renderImageJPEG(src, wPx)
+			renderDur = time.Since(renderStart)
 			if err != nil {
 				log.Printf("render scan image %s/%d: %v", bookID, idx, err)
 				writeError(w, http.StatusInternalServerError, "render_failed", "failed to render page")
 				return
 			}
-		case "pdf":
-			pdfBytes, err := s.readBlob(r.Context(), ref.ObjectKey)
-			if err != nil {
-				writeError(w, http.StatusNotFound, "not_found", "background PDF not found")
-				return
-			}
-			data, err = pdf.RenderJPEG(pdfBytes, pdfPage, wPx)
-			if err != nil {
-				log.Printf("render page %s/%d: %v", bookID, idx, err)
-				writeError(w, http.StatusInternalServerError, "render_failed", "failed to render page")
-				return
-			}
+		default:
+			writeError(w, http.StatusNotFound, "no_background", "unsupported background kind")
+			return
 		}
 		tmp := cachePath + ".tmp-" + uuid.NewString()
 		if err := os.WriteFile(tmp, data, 0o644); err == nil {
@@ -1434,6 +1463,12 @@ func (s *Server) handlePageImage(w http.ResponseWriter, r *http.Request, _ model
 	w.Header().Set("Content-Type", "image/jpeg")
 	w.Header().Set("ETag", etag)
 	w.Header().Set("Cache-Control", cacheControl)
+	w.Header().Set("Server-Timing", fmt.Sprintf("total;dur=%.2f, db;dur=%.2f, cache;dur=%.2f, read;dur=%.2f, render;dur=%.2f",
+		float64(time.Since(started).Microseconds())/1000,
+		float64(dbDur.Microseconds())/1000,
+		float64(cacheDur.Microseconds())/1000,
+		float64(readDur.Microseconds())/1000,
+		float64(renderDur.Microseconds())/1000))
 	if r.Header.Get("If-None-Match") == etag {
 		w.WriteHeader(http.StatusNotModified)
 		return

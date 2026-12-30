@@ -103,13 +103,26 @@ test('context menu low cache shows progress for an already-running background jo
   await closeViewer(page);
 
   // The viewer started background low-res caching before closing; context menu must attach to it.
+  const badge = page.locator('#notification-button [data-notification-badge]');
+  await expect(badge).toBeVisible({ timeout: 2_000 });
+  await expect(badge).toHaveText('1');
   const card = page.locator(`.book-card[data-book-id="${bookId}"]`);
   await card.click({ button: 'right', position: { x: 40, y: 40 } });
   await page.locator('#book-context-menu [data-action="cache-low"]').click();
-  const banner = page.locator('[data-cache-progress]');
-  await expect(banner).toBeVisible({ timeout: 2_000 });
-  await expect(banner).toContainText(/低画質キャッシュ(中|完了)/);
-  await expect(banner).toContainText('低画質キャッシュ完了: 8/8 ページ', { timeout: 20_000 });
+  await expect(page.locator('#notification-button')).toHaveAttribute('aria-expanded', 'false');
+  await page.click('#notification-button');
+  const panel = page.locator('#notification-panel');
+  await expect(panel).toBeVisible();
+  const item = panel.locator('.notification-item[data-notification-type="cache-job"]').filter({ hasText: 'Background Progress Book' });
+  await expect(item).toBeVisible({ timeout: 2_000 });
+  await expect(item).toContainText('低画質');
+  await expect(item.locator('[data-notification-pages]')).toContainText(/\d+\/8 ページ/);
+  await expect(item).toHaveAttribute('data-status', 'done', { timeout: 20_000 });
+  await expect(item.locator('[data-notification-pages]')).toHaveText('8/8 ページ');
+  await expect(item.locator('[data-notification-percent]')).toHaveText('100%');
+  await expect(item.locator('[data-notification-failed]')).toHaveText('失敗 0');
+  await expect(item.locator('[data-notification-status]')).toHaveText('完了');
+  await expect(page.locator('[data-cache-progress]')).toHaveCount(0);
   await waitCachedCount(page, bookId, 'low', 8);
   const consistency = await cacheConsistency(page);
   expect(consistency.match).toBe(true);
@@ -297,7 +310,12 @@ test('settings benchmark measures API RTT and page image speed', async ({ page }
 
   await page.click('#settings-button');
   await expect(page.locator('#settings-panel-general')).toBeVisible();
-  const runBtn = page.locator('#benchmark-run');
+  await expect(page.locator('#settings-panel-general #benchmark-run')).toHaveCount(0);
+  await page.click('#settings-tab-cache');
+  await expect(page.locator('#settings-panel-cache')).toBeVisible();
+  const benchmarkSections = page.locator('#settings-panel-cache > .settings-section');
+  await expect(benchmarkSections.last()).toHaveAttribute('aria-labelledby', 'benchmark-heading');
+  const runBtn = page.locator('#settings-panel-cache #benchmark-run');
   await runBtn.click();
   await expect(page.locator('#benchmark-results')).toBeVisible({ timeout: 20_000 });
   await expect(runBtn).toBeEnabled();
@@ -308,6 +326,8 @@ test('settings benchmark measures API RTT and page image speed', async ({ page }
   await expect(page.locator('#bench-api-max')).toHaveText(/\d+(\.\d+)? ms/);
   await expect(page.locator('#bench-api-jitter')).toHaveText(/\d+(\.\d+)? ms/);
   await expect(page.locator('#bench-image-status')).toHaveText('取得成功');
+  await expect(page.locator('#bench-image-ttfb')).toHaveText(/\d+(\.\d+)? ms/);
+  await expect(page.locator('#bench-image-transfer')).toHaveText(/\d+(\.\d+)? ms/);
   await expect(page.locator('#bench-image-time')).toHaveText(/\d+(\.\d+)? ms/);
   await expect(page.locator('#bench-image-size')).toHaveText(/\d+(\.\d+)? KB/);
   await expect(page.locator('#bench-image-speed')).toHaveText(/\d+(\.\d+)? KB\/s/);
@@ -404,9 +424,19 @@ test('low/high local cache, offline reload, cache tab actions, and logout persis
   await expect(confirm).toContainText('高画質');
   await expect(confirm).toContainText('全 2 ページ');
   await page.click('#confirm-ok');
-  await expect(page.locator('[data-cache-progress]')).toBeVisible();
+  const highBadge = page.locator('#notification-button [data-notification-badge]');
+  await expect(highBadge).toBeVisible();
+  await page.click('#notification-button');
+  const highPanel = page.locator('#notification-panel');
+  await expect(highPanel).toBeVisible();
+  const highItem = highPanel.locator('.notification-item[data-notification-type="cache-job"]').filter({ hasText: 'Cache Lifecycle Book' }).filter({ hasText: '高画質' });
+  await expect(highItem).toBeVisible();
   await waitCachedCount(page, bookId, 'high', 2);
-  await expect(page.locator('[data-cache-progress]')).toContainText('高画質キャッシュ完了: 2/2 ページ');
+  await expect(highItem).toHaveAttribute('data-status', 'done');
+  await expect(highItem.locator('[data-notification-pages]')).toHaveText('2/2 ページ');
+  await expect(highItem.locator('[data-notification-status]')).toHaveText('完了');
+  await page.keyboard.press('Escape');
+  await expect(highPanel).toBeHidden();
   expect(highRequests.some((url) => url.includes('/pages/0/image?w=1600'))).toBe(true);
   expect(highRequests.some((url) => url.includes('/pages/1/image?w=1600'))).toBe(true);
   page.off('request', trackHighRequests);
@@ -526,13 +556,18 @@ test('LRU eviction removes old qualities/books and keeps metadata and Cache Stor
 
   const padSize = 600 * 1024;
   const padPageImage = async (route: Route) => {
-    const res = await route.fetch();
-    const body = await res.body();
-    const padded = body.length >= padSize ? body : Buffer.concat([body, Buffer.alloc(padSize - body.length)]);
-    const headers = { ...res.headers() };
-    delete headers['content-length'];
-    delete headers['content-encoding'];
-    await route.fulfill({ response: res, body: padded, headers });
+    try {
+      const res = await route.fetch();
+      const body = await res.body();
+      const padded = body.length >= padSize ? body : Buffer.concat([body, Buffer.alloc(padSize - body.length)]);
+      const headers = { ...res.headers() };
+      delete headers['content-length'];
+      delete headers['content-encoding'];
+      await route.fulfill({ response: res, body: padded, headers });
+    } catch {
+      // The viewer may abort a prefetch while the test closes; ignore that route.
+      await route.continue().catch(() => {});
+    }
   };
   const imagePattern = /\/api\/v1\/books\/[^/]+\/pages\/\d+\/image\?w=(450|1600)$/;
   await page.route(imagePattern, padPageImage);
@@ -586,4 +621,176 @@ test('LRU eviction removes old qualities/books and keeps metadata and Cache Stor
 
   await page.unroute(imagePattern, padPageImage);
   await deleteBookViaApi(page, bookB);
+});
+
+
+test('notification center tracks cache progress across navigation and dismisses with Escape, outside click, and button', async ({ page }) => {
+  await login(page);
+  const bookId = (await uploadBook(page, path.join(FIXTURES, 'many-pages.pdf'), 'Notification Progress Book', 'notif-progress'))!;
+  await expect(page.locator('#page-image')).toHaveAttribute('data-quality', 'high', { timeout: 15_000 });
+  await closeViewer(page);
+
+  const highPattern = /\/api\/v1\/books\/[^/]+\/pages\/\d+\/image\?w=1600$/;
+  const delayHigh = async (route: Route) => {
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    await route.continue();
+  };
+  await page.route(highPattern, delayHigh);
+
+  const card = page.locator(`.book-card[data-book-id="${bookId}"]`);
+  await card.click({ button: 'right', position: { x: 40, y: 40 } });
+  await page.locator('#book-context-menu [data-action="cache-high"]').click();
+  await page.click('#confirm-ok');
+
+  const notifBtn = page.locator('#notification-button');
+  const badge = page.locator('#notification-button [data-notification-badge]');
+  await expect(notifBtn).toBeVisible();
+  await expect(badge).toBeVisible({ timeout: 2_000 });
+  await expect(badge).toHaveText('1');
+
+  await notifBtn.click();
+  const panel = page.locator('#notification-panel');
+  await expect(panel).toBeVisible();
+  await expect(notifBtn).toHaveAttribute('aria-expanded', 'true');
+  await expect(page.locator('#notification-panel-title')).toBeFocused();
+  const item = panel.locator('.notification-item[data-notification-type="cache-job"]').filter({ hasText: 'Notification Progress Book' }).filter({ hasText: '高画質' });
+  await expect(item).toBeVisible();
+  await expect(item).toContainText('高画質');
+  await expect(item.locator('[data-notification-pages]')).toContainText(/[0-7]\/8 ページ/);
+  await expect(item.locator('[data-notification-percent]')).toContainText('%');
+  await expect(item.locator('.notification-progress-bar')).toBeVisible();
+  await expect(item.locator('[data-notification-failed]')).toContainText('失敗 0');
+  await expect(item.locator('[data-notification-status]')).toHaveText('実行中');
+
+  // Navigate from library to viewer while the job is running; the viewer header keeps the notification entry.
+  await card.locator('.book-card-link').click();
+  await page.waitForURL(new RegExp(`#/doc/${bookId}/0$`));
+  await expect(page.locator('#notification-button')).toBeVisible();
+  await expect(page.locator('#page-image')).toHaveAttribute('data-quality', 'high', { timeout: 15_000 });
+  await expect(page.locator('#notification-button [data-notification-badge]')).toBeVisible({ timeout: 2_000 });
+  await page.click('#notification-button');
+  await expect(panel).toBeVisible();
+  await expect(item).toBeVisible();
+  await expect(item).toHaveAttribute('data-status', 'done', { timeout: 20_000 });
+  await expect(item.locator('[data-notification-pages]')).toHaveText('8/8 ページ');
+  await expect(item.locator('[data-notification-percent]')).toHaveText('100%');
+  await expect(item.locator('[data-notification-status]')).toHaveText('完了');
+
+  // Escape closes and returns focus to the notification button.
+  await page.keyboard.press('Escape');
+  await expect(panel).toBeHidden();
+  await expect(page.locator('#notification-button')).toBeFocused();
+  await page.click('#notification-button');
+  await expect(panel).toBeVisible();
+  await page.mouse.click(8, 220);
+  await expect(panel).toBeHidden();
+  await page.click('#notification-button');
+  await expect(panel).toBeVisible();
+  await page.click('#notification-button');
+  await expect(panel).toBeHidden();
+
+  // Back to library: completed notification is still available and can be dismissed individually.
+  await closeViewer(page);
+  await page.click('#notification-button');
+  await expect(panel).toBeVisible();
+  await expect(item).toBeVisible();
+  await expect(item.locator('[data-notification-status]')).toHaveText('完了');
+  await item.locator('[data-notification-dismiss]').click();
+  await expect(item).toHaveCount(0);
+  await panel.locator('[data-clear-finished-notifications]').click();
+  await expect(panel).toContainText('通知はありません');
+
+  await page.unroute(highPattern, delayHigh);
+  await deleteBookViaApi(page, bookId);
+});
+
+test('notification panel fits within narrow mobile viewport', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 640 });
+  await login(page);
+  const bookId = (await uploadBook(page, path.join(FIXTURES, 'sample.pdf'), 'Mobile Notif Book', 'mobile-notif'))!;
+  await expect(page.locator('#page-image')).toHaveAttribute('data-quality', 'high', { timeout: 15_000 });
+  await closeViewer(page);
+  await page.click('#notification-button');
+  const panel = page.locator('#notification-panel');
+  await expect(panel).toBeVisible();
+  const rect = await panel.evaluate((el) => {
+    const r = el.getBoundingClientRect();
+    return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, viewportW: window.innerWidth, viewportH: window.innerHeight, scrollWidth: document.documentElement.scrollWidth };
+  });
+  expect(rect.left).toBeGreaterThanOrEqual(0);
+  expect(rect.right).toBeLessThanOrEqual(rect.viewportW + 1);
+  expect(rect.top).toBeGreaterThanOrEqual(0);
+  expect(rect.bottom).toBeLessThanOrEqual(rect.viewportH + 1);
+  expect(rect.scrollWidth).toBeLessThanOrEqual(rect.viewportW);
+  await page.keyboard.press('Escape');
+  await deleteBookViaApi(page, bookId);
+});
+
+
+test('already cached books do not accumulate duplicate cache notifications on reopen, page turn, or manual cache', async ({ page }) => {
+  await login(page);
+  const bookId = (await uploadBook(page, path.join(FIXTURES, 'sample.pdf'), 'No Duplicate Notification Book', 'no-dup-notif'))!;
+  await waitCachedCount(page, bookId, 'low', 2);
+  await expect(page.locator('#notification-button [data-notification-badge]')).toBeHidden({ timeout: 5_000 });
+  await closeViewer(page);
+
+  const card = page.locator(`.book-card[data-book-id="${bookId}"]`);
+  await card.locator('.book-card-link').click();
+  await page.waitForURL(new RegExp(`#/doc/${bookId}/0$`));
+  await expect(page.locator('#page-image')).toHaveAttribute('data-quality', /^(low|high|low-fallback)$/);
+  await page.click('#next-btn');
+  await expect(page.locator('#page-input')).toHaveValue('2');
+  await expect(page.locator('#page-image')).toHaveAttribute('data-quality', /^(low|high|low-fallback)$/);
+  await page.waitForTimeout(300);
+  await closeViewer(page);
+
+  // Manual cache action for an already fully cached book reuses the existing notification.
+  await card.click({ button: 'right', position: { x: 40, y: 40 } });
+  await page.locator('#book-context-menu [data-action="cache-low"]').click();
+  await page.waitForTimeout(200);
+
+  await page.click('#notification-button');
+  const panel = page.locator('#notification-panel');
+  await expect(panel).toBeVisible();
+  const items = panel.locator('.notification-item[data-notification-type="cache-job"]')
+    .filter({ hasText: 'No Duplicate Notification Book' })
+    .filter({ hasText: '低画質' });
+  await expect(items).toHaveCount(1);
+  await expect(items.first().locator('[data-notification-status]')).toHaveText('キャッシュ済み');
+  await expect(items.first().locator('[data-notification-pages]')).toHaveText('2/2 ページ');
+  await page.keyboard.press('Escape');
+  await deleteBookViaApi(page, bookId);
+});
+
+test('legacy PDF error screen delete also clears local page cache', async ({ page }) => {
+  await login(page);
+  const bookId = (await uploadBook(page, path.join(FIXTURES, 'sample.pdf'), 'Legacy Delete Cleanup Book', 'legacy-delete-cleanup'))!;
+  await waitCachedCount(page, bookId, 'low', 2);
+  await closeViewer(page);
+
+  const pagePattern = new RegExp(`/api/v1/books/${bookId}/pages/0$`);
+  const fulfillLegacy = async (route: Route) => {
+    if (route.request().method() === 'GET') {
+      await route.fulfill({
+        status: 409,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: { code: 'legacy_pdf_background', message: '旧形式の本です。削除して取り込み直してください' } }),
+      });
+      return;
+    }
+    await route.continue();
+  };
+  await page.route(pagePattern, fulfillLegacy);
+  await page.locator(`.book-card[data-book-id="${bookId}"] .book-card-link`).click();
+  await page.waitForURL(new RegExp(`#/doc/${bookId}/0$`));
+  await expect(page.locator('#legacy-delete-book')).toBeVisible();
+  await expect(page.locator('.legacy-viewer-message')).toContainText('旧形式の本です。削除して取り込み直してください');
+  await page.click('#legacy-delete-book');
+  await expect(page.locator('#upload-button')).toBeVisible();
+  await expect(page.locator(`.book-card[data-book-id="${bookId}"]`)).toHaveCount(0);
+  const consistency = await cacheConsistency(page);
+  expect(consistency.match).toBe(true);
+  expect(consistency.metaPages).toBe(0);
+  expect(consistency.actualKeys).toEqual([]);
+  await page.unroute(pagePattern, fulfillLegacy);
 });

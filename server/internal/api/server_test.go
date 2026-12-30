@@ -204,11 +204,28 @@ func newFakeStore() *fakeStore {
 	}
 }
 
+func (f *fakeStore) bookHasLegacyPDF(id string) bool {
+	for _, p := range f.pages[id] {
+		var ref struct {
+			Kind string `json:"kind"`
+		}
+		if json.Unmarshal(p.BgRef, &ref) == nil && ref.Kind == "pdf" {
+			return true
+		}
+	}
+	return false
+}
 func (f *fakeStore) ListBooks(_ context.Context, folder, tag, q, sortBy string, limit, offset int) ([]model.Book, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.lastList = map[string]string{"folder": folder, "tag": tag, "q": q, "sort": sortBy, "limit": fmt.Sprint(limit), "offset": fmt.Sprint(offset)}
-	return append([]model.Book(nil), f.books...), nil
+	out := append([]model.Book(nil), f.books...)
+	for i := range out {
+		if f.bookHasLegacyPDF(out[i].ID) {
+			out[i].LegacyPDFBackground = true
+		}
+	}
+	return out, nil
 }
 func (f *fakeStore) GetBook(_ context.Context, id string) (model.Book, error) {
 	f.mu.Lock()
@@ -216,6 +233,9 @@ func (f *fakeStore) GetBook(_ context.Context, id string) (model.Book, error) {
 	b, ok := f.bookByID[id]
 	if !ok {
 		return b, db.ErrNotFound
+	}
+	if f.bookHasLegacyPDF(id) {
+		b.LegacyPDFBackground = true
 	}
 	return b, nil
 }
@@ -601,6 +621,29 @@ func (f *fakeStore) GetJob(_ context.Context, id string) (model.Job, error) {
 	}
 	return j, nil
 }
+func (f *fakeStore) CountAssetReferences(_ context.Context, key string) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for id, pages := range f.pages {
+		if _, active := f.bookByID[id]; !active {
+			continue
+		}
+		for _, p := range pages {
+			var ref map[string]any
+			if json.Unmarshal(p.BgRef, &ref) == nil && ref["object_key"] == key {
+				n++
+			}
+		}
+	}
+	for _, b := range f.bookByID {
+		if b.CoverPath == key {
+			n++
+		}
+	}
+	return n, nil
+}
+
 func (f *fakeStore) ListPages(_ context.Context, bookID string) ([]model.Page, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -962,6 +1005,9 @@ func TestLibraryEndpoints(t *testing.T) {
 	}
 	if ct := rr.Header().Get("Content-Type"); ct != "image/jpeg" {
 		t.Fatalf("content-type=%q", ct)
+	}
+	if timing := rr.Header().Get("Server-Timing"); !strings.Contains(timing, "db;dur=") || !strings.Contains(timing, "cache;dur=") || !strings.Contains(timing, "read;dur=") || !strings.Contains(timing, "render;dur=") {
+		t.Fatalf("missing Server-Timing components: %q", timing)
 	}
 	img, format, err := image.Decode(bytes.NewReader(rr.Body.Bytes()))
 	if err != nil || format != "jpeg" || img.Bounds().Dx() != 80 || img.Bounds().Dy() != 40 {
@@ -1344,3 +1390,76 @@ var _ = multipart.NewWriter
 var _ = sha256.Sum256
 var _ = filepath.Join
 var _ = os.TempDir
+
+func TestLegacyPDFBackgroundRejectedAndDeletedWithAssets(t *testing.T) {
+	e := newTestEnv(t)
+	cookie := e.login(t)
+	ctx := context.Background()
+	legacyKey := "assets/legacy-pdf"
+	pdfData := []byte("%PDF-1.4 fake legacy pdf")
+	if err := e.blobs.Put(ctx, legacyKey, bytes.NewReader(pdfData), int64(len(pdfData)), "application/pdf"); err != nil {
+		t.Fatal(err)
+	}
+	bookID := uuid.NewString()
+	otherID := uuid.NewString()
+	e.store.bookByID[bookID] = model.Book{
+		ID: bookID, Title: "Legacy PDF", SourceKind: "pdf", PageCount: 1,
+		CoverPath: legacyKey, LegacyPDFBackground: true,
+	}
+	e.store.bookByID[otherID] = model.Book{
+		ID: otherID, Title: "Other", SourceKind: "pdf", PageCount: 1, CoverPath: legacyKey,
+	}
+	legacyBg := json.RawMessage(`{"kind":"pdf","object_key":"assets/legacy-pdf","page":0}`)
+	e.store.pages[bookID] = map[int]model.Page{0: {BookID: bookID, Idx: 0, WidthPt: 200, HeightPt: 300, BgRef: legacyBg}}
+	e.store.pages[otherID] = map[int]model.Page{0: {BookID: otherID, Idx: 0, WidthPt: 200, HeightPt: 300, BgRef: legacyBg}}
+	e.store.books = []model.Book{e.store.bookByID[bookID], e.store.bookByID[otherID]}
+
+	rr := e.request(t, "GET", "/api/v1/books/"+bookID, nil, cookie)
+	if rr.Code != 200 || decodeBody(t, rr)["legacy_pdf_background"] != true {
+		t.Fatalf("get book status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	rr = e.request(t, "GET", "/api/v1/books", nil, cookie)
+	listBody := decodeBody(t, rr)
+	foundLegacy := false
+	for _, raw := range listBody["books"].([]any) {
+		b := raw.(map[string]any)
+		if b["id"] == bookID && b["legacy_pdf_background"] == true {
+			foundLegacy = true
+		}
+	}
+	if !foundLegacy {
+		t.Fatalf("legacy book flag missing from list: %s", rr.Body.String())
+	}
+	for _, path := range []string{
+		"/api/v1/books/" + bookID + "/pages/0",
+		"/api/v1/books/" + bookID + "/pages/0/image?w=450",
+	} {
+		rr = e.request(t, "GET", path, nil, cookie)
+		if rr.Code != http.StatusConflict {
+			t.Fatalf("%s status=%d want 409 body=%s", path, rr.Code, rr.Body.String())
+		}
+		errBody := decodeBody(t, rr)["error"].(map[string]any)
+		if errBody["code"] != "legacy_pdf_background" || !strings.Contains(errBody["message"].(string), "旧形式の本です。削除して取り込み直してください") {
+			t.Fatalf("%s error=%v", path, errBody)
+		}
+	}
+
+	// Deleting one of two books sharing the asset keeps it; deleting the last removes it.
+	rr = e.request(t, "DELETE", "/api/v1/books/"+bookID, nil, cookie)
+	if rr.Code != http.StatusNoContent {
+		t.Fatalf("delete status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	rc, err := e.blobs.Get(ctx, legacyKey)
+	if err != nil {
+		t.Fatalf("shared asset should remain: %v", err)
+	}
+	rc.Close()
+	rr = e.request(t, "DELETE", "/api/v1/books/"+otherID, nil, cookie)
+	if rr.Code != http.StatusNoContent {
+		t.Fatalf("delete status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	if rc, err := e.blobs.Get(ctx, legacyKey); err == nil {
+		rc.Close()
+		t.Fatal("legacy PDF asset should be deleted with the last referencing book")
+	}
+}

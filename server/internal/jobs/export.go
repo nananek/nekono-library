@@ -171,122 +171,27 @@ func (r *exportRunner) run(ctx context.Context, jobID string, bookID string, sou
 	if len(pages) == 0 {
 		return "", errors.New("book has no pages")
 	}
-	var out []byte
-	switch sourceKind {
-	case "pdf":
-		key, _ := bgInfo(pages[0].BgRef)
+	ip := make([]imagePage, 0, len(pages))
+	for _, p := range pages {
+		kind, _ := bgKind(p.BgRef)
+		if kind == "pdf" {
+			return "", errors.New("legacy_pdf_background: 旧形式の本です。削除して取り込み直してください")
+		}
+		key, _ := bgInfo(p.BgRef)
 		if key == "" {
-			return "", errors.New("book has no background PDF")
+			return "", fmt.Errorf("page %d has no image", p.Idx)
 		}
 		data, err := r.readBlob(ctx, key)
 		if err != nil {
-			return "", err
+			return "", fmt.Errorf("page %d image: %w", p.Idx, err)
 		}
-		out = data
-	case "images":
-		ip := make([]imagePage, 0, len(pages))
-		for _, p := range pages {
-			key, _ := bgInfo(p.BgRef)
-			if key == "" {
-				return "", fmt.Errorf("page %d has no image", p.Idx)
-			}
-			data, err := r.readBlob(ctx, key)
-			if err != nil {
-				return "", fmt.Errorf("page %d image: %w", p.Idx, err)
-			}
-			ip = append(ip, imagePage{Data: data, WidthPt: p.WidthPt, HeightPt: p.HeightPt})
-		}
-		var err error
-		out, err = buildImagePDF(ip)
-		if err != nil {
-			return "", err
-		}
-	case "goodnotes":
-		sources := map[string]*pcmodel.Context{}
-		pageCache := map[string][]byte{}
-		loadSource := func(key string) (*pcmodel.Context, error) {
-			if c, ok := sources[key]; ok {
-				return c, nil
-			}
-			data, err := r.readBlob(ctx, key)
-			if err != nil {
-				return nil, err
-			}
-			srcCtx, err := api.ReadAndValidate(ctx, bytes.NewReader(data), pcmodel.NewDefaultConfiguration())
-			if err != nil {
-				return nil, fmt.Errorf("read background pdf %s: %w", key, err)
-			}
-			sources[key] = srcCtx
-			return srcCtx, nil
-		}
-		extractPDFPage := func(key string, pageIdx int) ([]byte, error) {
-			cacheKey := fmt.Sprintf("%s#%d", key, pageIdx)
-			if b, ok := pageCache[cacheKey]; ok {
-				return b, nil
-			}
-			srcCtx, err := loadSource(key)
-			if err != nil {
-				return nil, err
-			}
-			if pageIdx < 0 {
-				return nil, fmt.Errorf("invalid background page %d", pageIdx)
-			}
-			pageCtx, err := pdfcpu.ExtractPages(ctx, srcCtx, []int{pageIdx + 1}, false)
-			if err != nil {
-				return nil, fmt.Errorf("extract %s page %d: %w", key, pageIdx, err)
-			}
-			var buf bytes.Buffer
-			if err := api.WriteContext(ctx, pageCtx, &buf); err != nil {
-				return nil, fmt.Errorf("write extracted page: %w", err)
-			}
-			pageCache[cacheKey] = buf.Bytes()
-			return buf.Bytes(), nil
-		}
-		streams := make([][]byte, 0, len(pages))
-		for _, p := range pages {
-			kind, pageIdx := bgKind(p.BgRef)
-			key, _ := bgInfo(p.BgRef)
-			if key == "" {
-				return "", fmt.Errorf("page %d has no background reference", p.Idx)
-			}
-			switch kind {
-			case "pdf":
-				b, err := extractPDFPage(key, pageIdx)
-				if err != nil {
-					return "", err
-				}
-				streams = append(streams, b)
-			case "image":
-				data, err := r.readBlob(ctx, key)
-				if err != nil {
-					return "", fmt.Errorf("page %d image: %w", p.Idx, err)
-				}
-				b, err := buildImagePDF([]imagePage{{Data: data, WidthPt: p.WidthPt, HeightPt: p.HeightPt}})
-				if err != nil {
-					return "", fmt.Errorf("page %d image pdf: %w", p.Idx, err)
-				}
-				streams = append(streams, b)
-			default:
-				return "", fmt.Errorf("page %d has unsupported background kind %q", p.Idx, kind)
-			}
-		}
-		if len(streams) == 1 {
-			out = streams[0]
-		} else {
-			rs := make([]io.ReadSeeker, 0, len(streams))
-			for _, st := range streams {
-				rs = append(rs, bytes.NewReader(st))
-			}
-			var merged bytes.Buffer
-			if err := api.MergeRaw(ctx, rs, &merged, false, pcmodel.NewDefaultConfiguration()); err != nil {
-				return "", fmt.Errorf("merge pdf: %w", err)
-			}
-			out = merged.Bytes()
-		}
-	default:
-		return "", fmt.Errorf("unsupported source kind %q", sourceKind)
+		ip = append(ip, imagePage{Data: data, WidthPt: p.WidthPt, HeightPt: p.HeightPt})
 	}
-	out, err := applyOutlines(ctx, out, outlines, len(pages))
+	out, err := buildImagePDF(ip)
+	if err != nil {
+		return "", err
+	}
+	out, err = applyOutlines(ctx, out, outlines, len(pages))
 	if err != nil {
 		return "", fmt.Errorf("write outlines: %w", err)
 	}

@@ -1,4 +1,5 @@
 import { defineConfig, devices } from '@playwright/test';
+import { PIXEL_10A } from './pixel10a.device';
 
 const baseURL = process.env.E2E_BASE_URL || 'http://localhost:8080';
 
@@ -23,7 +24,13 @@ export default defineConfig({
   projects: [
     {
       name: 'chromium',
+      testIgnore: /pixel10a\.spec\.ts/,
       use: { ...devices['Desktop Chrome'] },
+    },
+    {
+      name: 'pixel-10a',
+      testMatch: /pixel10a\.spec\.ts/,
+      use: { ...PIXEL_10A },
     },
   ],
   outputDir: 'test-results',

@@ -1,0 +1,70 @@
+# 取り込み形式の詳細
+
+本書は `docs/design.md` の補足として、GoodNotes 6 の `.goodnotes` とスキャン本 ZIP の取り込み仕様をまとめます。ここにない方針は設計書を参照してください。
+
+## 1. GoodNotes 6（`.goodnotes`）
+
+- ファイルは ZIP コンテナです。`index.events.pb` は varint 区切りのストリームで、各レコードは `{1: objectUUID, N: payload}` のエンベロープを持ちます。
+- 主なイベントは次のとおりです。
+  - type 30: 元ファイル名、type 31: タイトル、type 60: 言語
+  - type 2: ページオブジェクト（ページ UUID、背景オブジェクト UUID、元 PDF ページ番号、ページ寸法）
+  - type 6: 添付オブジェクト（PDF または画像のチャンク情報、開始ページ、ページ数）
+  - type 54: ページ順のエントリ（順序キーは文字列昇順）、type 55: 削除エントリ
+  - type 65: 目次項目（LWW で最新のタイトル・対象を採用）
+- 背景は type 2 → type 6 → `attachments/` のファイルを解決します。PDF 添付はチャンク分割を考慮し、元 PDF のページ番号からチャンク内のページを特定します。ページごとに画像化して `assets/<sha256>` へ保存し、PDF チャンク自体は保存しません。
+- 画像添付は元の画素寸法・形式を尊重し、`assets/<sha256>` へ保存します。EXIF の向きと JPEG の向き情報は取り込み時に反映します。
+- 本文は埋め込み PDF のテキスト層から取り、`search/` の手書き認識結果とテキストボックスの RTF を加えます。手書き認識の行は `✍` を付けます。
+- 注釈は `notes/<entryUUID の最終バイト + 1>` のレコードから取り込みます。対象はストローク（field 7、`bv41` とパック形式の近似）、画像（field 1）、テキストボックス（field 8）です。
+- 形式解析で例外が出たページは警告を残してスキップし、取り込み全体は継続します。共有される添付ファイルは展開バジェットを共有し、1回だけ読み込みます。
+
+## 2. スキャン本 ZIP
+
+`source_kind=images` として取り込みます。ZIP ルートの `meta.json` に `"format": "nekono-library-scan/1"` が必要です。
+
+```
+book.zip
+  meta.json
+  pages/0001.jpg
+  pages/0002.png
+  ocr/0001.txt
+  ocr/0002.txt
+```
+
+`meta.json` の例を次に示します。
+
+```json
+{
+  "format": "nekono-library-scan/1",
+  "title": "書名",
+  "author": "著者",
+  "language": "ja",
+  "dpi": 300,
+  "tags": ["民事法"],
+  "folder": "演習/民事",
+  "cover": "pages/0001.jpg",
+  "pages": [
+    {
+      "file": "pages/0001.jpg",
+      "text_file": "ocr/0001.txt",
+      "width_pt": 432.0,
+      "height_pt": 576.0
+    },
+    {
+      "file": "pages/0002.png",
+      "text": "OCR テキストを直接書いてもよい",
+      "words": [[0, 4, 40.0, 60.0, 120.0, 18.0]]
+    }
+  ],
+  "outline": [
+    {"title": "第1章", "page": 1, "children": []}
+  ]
+}
+```
+
+- `format`、`title`、`pages` は必須で、`pages` は1件以上必要です。
+- 各ページは `file` が必須で、`text` または `text_file` のどちらか、任意で `words` と `width_pt`/`height_pt` を持ちます。`words` は `[文字オフセット, 文字数, x, y, w, h]`（PDF pt）です。
+- `width_pt`/`height_pt` がないページは、画素数と `dpi`（既定 72）から pt を計算します。宣言寸法と実画像寸法の差は警告に留めます。
+- `outline` は入れ子で持ち、`page` は 1 始まりです。`tags`、`folder`、`cover` は任意で、`cover` がなければ1ページ目を表紙にします。未知のフィールドは `books.meta` に残します。
+- ページ画像は JPEG または PNG に限定し、元の画素寸法と形式のまま `assets/<sha256>` へ保存します。画素数には上限を設けます。
+- ZIP はエントリ数、展開後の合計サイズ、1ファイルのサイズに上限を設け、`..`、絶対パス、シンボリックリンク、重複エントリ、不正なパスを拒否します。画像が存在しない、デコードできない、画素数が上限を超える場合は取り込みを失敗させます。
+- OCR テキストと単語 bbox は `pages.text`、`pages.search_text`、`pages.words` に保存し、PGroonga で検索します。テキストのないページは検索対象外です。

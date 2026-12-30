@@ -58,6 +58,27 @@ async function deleteBookFromUrl(page: Page) {
   await page.request.delete(`${process.env.E2E_BASE_URL || 'http://localhost:8080'}/api/v1/books/${encodeURIComponent(id)}`);
 }
 
+
+async function waitSettingsTabSettled(page: Page, tabName: string) {
+  await page.waitForFunction((name) => new Promise<boolean>((resolve) => {
+    const sample = () => {
+      const list = document.querySelector('.settings-tabs') as HTMLElement | null;
+      const tab = document.getElementById(`settings-tab-${name}`);
+      if (!list || !tab) return { ok: false, scrollLeft: -1 };
+      const lr = list.getBoundingClientRect();
+      const tr = tab.getBoundingClientRect();
+      const margin = 4;
+      const ok = tr.left >= lr.left + margin && tr.right <= lr.right - margin && tr.right <= window.innerWidth && tr.left >= 0;
+      return { ok, scrollLeft: list.scrollLeft };
+    };
+    const first = sample();
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      const second = sample();
+      resolve(first.ok && second.ok && first.scrollLeft === second.scrollLeft);
+    }));
+  }), tabName, { timeout: 5_000 });
+}
+
 async function buttonRects(page: Page) {
   return page.evaluate(() => Array.from(document.querySelectorAll('#annot-toolbar button, .viewer-pagebar button, #page-input'))
     .map((el) => {
@@ -720,7 +741,7 @@ test.describe('viewer mobile layout and touch', () => {
       await page.locator('#settings-tab-general').focus();
       await page.keyboard.press('End');
       await expect(page.locator('#settings-tab-license')).toHaveAttribute('aria-selected', 'true');
-      await page.waitForTimeout(100);
+      await waitSettingsTabSettled(page, 'license');
       const visible = await page.evaluate(() => {
         const list = document.querySelector('.settings-tabs') as HTMLElement;
         const tab = document.getElementById('settings-tab-license')!;
@@ -734,11 +755,21 @@ test.describe('viewer mobile layout and touch', () => {
           listScrollLeft: list.scrollLeft,
         };
       });
-      expect(visible.tabLeft).toBeGreaterThanOrEqual(visible.listLeft - 1);
-      expect(visible.tabRight).toBeLessThanOrEqual(visible.listRight + 1);
+      expect(visible.tabLeft).toBeGreaterThanOrEqual(visible.listLeft + 4);
+      expect(visible.tabRight).toBeLessThanOrEqual(visible.listRight - 4);
       if (width === 320) expect(visible.listScrollLeft).toBeGreaterThan(0);
       await page.keyboard.press('Home');
       await expect(page.locator('#settings-tab-general')).toHaveAttribute('aria-selected', 'true');
+      await waitSettingsTabSettled(page, 'general');
+      const generalVisible = await page.evaluate(() => {
+        const list = document.querySelector('.settings-tabs') as HTMLElement;
+        const tab = document.getElementById('settings-tab-general')!;
+        const lr = list.getBoundingClientRect();
+        const tr = tab.getBoundingClientRect();
+        return { tabLeft: tr.left, tabRight: tr.right, listLeft: lr.left, listRight: lr.right, listScrollLeft: list.scrollLeft };
+      });
+      expect(generalVisible.tabLeft).toBeGreaterThanOrEqual(generalVisible.listLeft + 4);
+      expect(generalVisible.tabRight).toBeLessThanOrEqual(generalVisible.listRight - 4);
     }
   });
 

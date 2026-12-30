@@ -31,19 +31,20 @@ func (w *Word) UnmarshalJSON(b []byte) error {
 }
 
 type Book struct {
-	ID         string    `json:"id"`
-	Title      string    `json:"title"`
-	Author     string    `json:"author"`
-	FolderID   *string   `json:"folder_id"`
-	SourceKind string    `json:"source_kind"`
-	SHA256     string    `json:"sha256"`
-	PageCount  int       `json:"page_count"`
-	CoverPath  string    `json:"cover_path"`
-	Lang       string    `json:"lang"`
-	Meta       any       `json:"meta"`
-	Tags       []string  `json:"tags,omitempty"`
-	CreatedAt  time.Time `json:"created_at"`
-	UpdatedAt  time.Time `json:"updated_at"`
+	ID                  string    `json:"id"`
+	Title               string    `json:"title"`
+	Author              string    `json:"author"`
+	FolderID            *string   `json:"folder_id"`
+	SourceKind          string    `json:"source_kind"`
+	SHA256              string    `json:"sha256"`
+	PageCount           int       `json:"page_count"`
+	CoverPath           string    `json:"cover_path"`
+	Lang                string    `json:"lang"`
+	Meta                any       `json:"meta"`
+	LegacyPDFBackground bool      `json:"legacy_pdf_background,omitempty"`
+	Tags                []string  `json:"tags,omitempty"`
+	CreatedAt           time.Time `json:"created_at"`
+	UpdatedAt           time.Time `json:"updated_at"`
 }
 
 type Page struct {
