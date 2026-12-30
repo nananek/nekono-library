@@ -917,24 +917,38 @@ func parseGNNotes(data []byte, pageIdx int, resolveAttachment func(string) (stri
 			if !ok {
 				continue
 			}
-			color := colorFromFields(sub, 4)
 			rtf := stringFieldValue(sub, 6)
 			if rtf == "" {
 				if f := firstField(sub, 6); f != nil && f.Wire == 2 {
 					rtf = string(f.Bytes)
 				}
 			}
-			text := strings.TrimSpace(rtfToText(rtf))
-			fontSize, _ := firstNum(sub, 10)
-			if fontSize <= 0 {
-				fontSize = 10
+			decodedText, rtfStyle := decodeRTFText(rtf)
+			text := strings.TrimSpace(decodedText)
+			fontSize := 12.0 * gnCoordScale
+			if rtfStyle.HasFontSize && rtfStyle.FontSizeHalf > 0 {
+				fontSize = (float64(rtfStyle.FontSizeHalf) / 2.0) * gnCoordScale
+			} else if field27, ok := firstNum(sub, 27); ok && field27 > 0 {
+				// Field 10 is padding in the real samples; field 27 is the
+				// half-point size when RTF has no s.
+				fontSize = (field27 / 2.0) * gnCoordScale
 			}
+			align := rtfStyle.Align
+			if align != "center" && align != "right" {
+				align = "left"
+			}
+			fontFamily := rtfStyle.FontFamily
+			if fontFamily != "serif" {
+				fontFamily = "sans"
+			}
+			color := rtfStyle.Color
 			elems = append(elems, ParsedElement{
 				PageIdx: pageIdx, ElemID: elemID, Kind: "text",
 				Data: map[string]any{
 					"id": elemID, "type": "text", "frame": frame, "text": text,
-					"font_size": fontSize, "color": []float64{color[0], color[1], color[2], color[3]},
-					"align": "left",
+					"font": fontFamily, "font_size": fontSize,
+					"color": []float64{color[0], color[1], color[2], color[3]},
+					"align": align,
 				},
 				LWWCounter: counter, LWWHash: lwwHash,
 			})
@@ -1286,14 +1300,24 @@ func extractBalancedRTF(b []byte) string {
 }
 
 type rtfTextPiece struct {
-	font int
-	raw  []byte
-	text string
+	font         int
+	raw          []byte
+	text         string
+	fontSizeHalf int
+	hasFontSize  bool
+	colorIndex   int
+	hasColor     bool
+	align        string
 }
 
 type rtfParseState struct {
-	font int
-	uc   int
+	font         int
+	uc           int
+	fontSizeHalf int
+	hasFontSize  bool
+	colorIndex   int
+	hasColor     bool
+	align        string
 }
 
 type rtfFallbackCandidate struct {
@@ -1372,8 +1396,20 @@ func findMatchingRTFBrace(s string, start int) int {
 	return -1
 }
 
-func parseRTFFontCharsets(rtf string) map[int]int {
-	out := make(map[int]int)
+type rtfFontDef struct {
+	Name       string
+	Charset    int
+	HasCharset bool
+}
+
+type rtfColor struct {
+	R uint8
+	G uint8
+	B uint8
+}
+
+func parseRTFFonts(rtf string) map[int]rtfFontDef {
+	out := make(map[int]rtfFontDef)
 	search := 0
 	for {
 		idx := strings.Index(rtf[search:], `\fonttbl`)
@@ -1399,51 +1435,205 @@ func parseRTFFontCharsets(rtf string) map[int]int {
 	return out
 }
 
-func scanRTFFontTable(s string, out map[int]int) {
+func parseRTFFontCharsets(rtf string) map[int]int {
+	out := make(map[int]int)
+	for id, def := range parseRTFFonts(rtf) {
+		if def.HasCharset {
+			out[id] = def.Charset
+		}
+	}
+	return out
+}
+
+func scanRTFFontTable(s string, out map[int]rtfFontDef) {
 	current := -1
+	var name strings.Builder
+	flush := func() {
+		if current >= 0 {
+			def := out[current]
+			if trimmed := strings.TrimSpace(name.String()); trimmed != "" {
+				def.Name = trimmed
+			}
+			out[current] = def
+		}
+		current = -1
+		name.Reset()
+	}
 	for i := 0; i < len(s); {
-		if s[i] != '\\' {
+		c := s[i]
+		if c == '\\' {
 			i++
+			if i >= len(s) {
+				break
+			}
+			if s[i] == '\'' && i+3 < len(s) {
+				i += 4
+				continue
+			}
+			if !isRTFAlpha(s[i]) {
+				i++
+				continue
+			}
+			start := i
+			for i < len(s) && isRTFAlpha(s[i]) {
+				i++
+			}
+			word := s[start:i]
+			sign := 1
+			if i < len(s) && s[i] == '-' {
+				sign = -1
+				i++
+			}
+			digitStart := i
+			value := 0
+			for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+				value = value*10 + int(s[i]-'0')
+				i++
+			}
+			hasValue := i > digitStart
+			if hasValue {
+				value *= sign
+			}
+			if i < len(s) && s[i] == ' ' {
+				i++
+			}
+			switch {
+			case word == "f" && hasValue:
+				if current >= 0 {
+					flush()
+				}
+				current = value
+				if _, ok := out[current]; !ok {
+					out[current] = rtfFontDef{}
+				}
+			case word == "fcharset" && hasValue && current >= 0:
+				def := out[current]
+				def.Charset = value
+				def.HasCharset = true
+				out[current] = def
+			}
 			continue
 		}
 		i++
-		if i >= len(s) {
-			break
-		}
-		if !isRTFAlpha(s[i]) {
-			i++
+		if c == ';' {
+			flush()
 			continue
 		}
-		start := i
-		for i < len(s) && isRTFAlpha(s[i]) {
-			i++
+		if c == '{' || c == '}' || c == '\r' || c == '\n' {
+			continue
 		}
-		word := s[start:i]
-		sign := 1
-		if i < len(s) && s[i] == '-' {
-			sign = -1
-			i++
-		}
-		digitStart := i
-		value := 0
-		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
-			value = value*10 + int(s[i]-'0')
-			i++
-		}
-		hasValue := i > digitStart
-		if hasValue {
-			value *= sign
-		}
-		if i < len(s) && s[i] == ' ' {
-			i++
-		}
-		switch {
-		case word == "f" && hasValue:
-			current = value
-		case word == "fcharset" && hasValue && current >= 0:
-			out[current] = value
+		if current >= 0 {
+			name.WriteByte(c)
 		}
 	}
+	flush()
+}
+
+func parseRTFColorTable(rtf string) []rtfColor {
+	idx := strings.Index(rtf, `\colortbl`)
+	if idx < 0 {
+		return nil
+	}
+	open := strings.LastIndex(rtf[:idx], "{")
+	if open < 0 {
+		return nil
+	}
+	close := findMatchingRTFBrace(rtf, open)
+	if close < 0 {
+		close = len(rtf)
+	}
+	body := rtf[idx+len(`\colortbl`) : close]
+	var out []rtfColor
+	r, g, b := 0, 0, 0
+	for i := 0; i < len(body); {
+		if body[i] == '\\' {
+			i++
+			if i >= len(body) {
+				break
+			}
+			if !isRTFAlpha(body[i]) {
+				i++
+				continue
+			}
+			start := i
+			for i < len(body) && isRTFAlpha(body[i]) {
+				i++
+			}
+			word := body[start:i]
+			sign := 1
+			if i < len(body) && body[i] == '-' {
+				sign = -1
+				i++
+			}
+			digitStart := i
+			value := 0
+			for i < len(body) && body[i] >= '0' && body[i] <= '9' {
+				value = value*10 + int(body[i]-'0')
+				i++
+			}
+			hasValue := i > digitStart
+			if hasValue {
+				value *= sign
+			}
+			if i < len(body) && body[i] == ' ' {
+				i++
+			}
+			if hasValue {
+				switch word {
+				case "red":
+					r = value
+				case "green":
+					g = value
+				case "blue":
+					b = value
+				}
+			}
+			continue
+		}
+		if body[i] == ';' {
+			out = append(out, rtfColor{R: clampRTFColor(r), G: clampRTFColor(g), B: clampRTFColor(b)})
+			r, g, b = 0, 0, 0
+		}
+		i++
+	}
+	return out
+}
+
+func clampRTFColor(v int) uint8 {
+	if v < 0 {
+		return 0
+	}
+	if v > 255 {
+		return 255
+	}
+	return uint8(v)
+}
+
+func resolveRTFColor(colors []rtfColor, index int) [4]float64 {
+	if index <= 0 || index >= len(colors) {
+		return [4]float64{0, 0, 0, 1}
+	}
+	c := colors[index]
+	return [4]float64{float64(c.R) / 255.0, float64(c.G) / 255.0, float64(c.B) / 255.0, 1}
+}
+
+func rtfFontFamily(name string) string {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" {
+		return "sans"
+	}
+	serifMarkers := []string{
+		"mincho", "hiramin", "hiragino min", "yu min", "yumin", "ms mincho",
+		"ms pmincho", "serif", "times", "georgia", "cambria", "garamond",
+		"palatino", "book antiqua", "bookman", "century schoolbook", "batang",
+		"simsun", "songti", "source han serif", "noto serif", "roman", "明朝",
+	}
+	for _, marker := range serifMarkers {
+		if strings.Contains(lower, marker) {
+			return "serif"
+		}
+	}
+	return "sans"
 }
 
 func parseRTFPieces(rtf string) []rtfTextPiece {
@@ -1453,15 +1643,27 @@ func parseRTFPieces(rtf string) []rtfTextPiece {
 	depth := 0
 	skipDepth := -1
 	var raw []byte
-	rawFont := 0
+	var rawStyle rtfTextPiece
 	var pendingHigh uint16
 	hasPendingHigh := false
 
+	styled := func() rtfTextPiece {
+		return rtfTextPiece{
+			font:         state.font,
+			fontSizeHalf: state.fontSizeHalf,
+			hasFontSize:  state.hasFontSize,
+			colorIndex:   state.colorIndex,
+			hasColor:     state.hasColor,
+			align:        state.align,
+		}
+	}
 	flushRaw := func() {
 		if len(raw) == 0 {
 			return
 		}
-		pieces = append(pieces, rtfTextPiece{font: rawFont, raw: append([]byte(nil), raw...)})
+		piece := rawStyle
+		piece.raw = append([]byte(nil), raw...)
+		pieces = append(pieces, piece)
 		raw = nil
 	}
 	flushPendingHigh := func() {
@@ -1470,16 +1672,20 @@ func parseRTFPieces(rtf string) []rtfTextPiece {
 		}
 		hasPendingHigh = false
 		flushRaw()
-		pieces = append(pieces, rtfTextPiece{text: "\uFFFD"})
+		piece := styled()
+		piece.text = "\uFFFD"
+		pieces = append(pieces, piece)
 	}
 	appendText := func(text string) {
 		flushRaw()
-		pieces = append(pieces, rtfTextPiece{text: text})
+		piece := styled()
+		piece.text = text
+		pieces = append(pieces, piece)
 	}
 	appendRaw := func(b byte) {
 		flushPendingHigh()
 		if len(raw) == 0 {
-			rawFont = state.font
+			rawStyle = styled()
 		}
 		raw = append(raw, b)
 	}
@@ -1500,15 +1706,21 @@ func parseRTFPieces(rtf string) []rtfTextPiece {
 				high := pendingHigh
 				hasPendingHigh = false
 				r := rune(0x10000 + (int32(high)-0xD800)<<10 + (int32(unit) - 0xDC00))
-				pieces = append(pieces, rtfTextPiece{text: string(r)})
+				piece := styled()
+				piece.text = string(r)
+				pieces = append(pieces, piece)
 			} else {
-				pieces = append(pieces, rtfTextPiece{text: "\uFFFD"})
+				piece := styled()
+				piece.text = "\uFFFD"
+				pieces = append(pieces, piece)
 			}
 			return
 		}
 		flushPendingHigh()
 		flushRaw()
-		pieces = append(pieces, rtfTextPiece{text: string(rune(unit))})
+		piece := styled()
+		piece.text = string(rune(unit))
+		pieces = append(pieces, piece)
 	}
 
 	for i := 0; i < len(rtf); {
@@ -1684,6 +1896,38 @@ func parseRTFPieces(rtf string) []rtfTextPiece {
 					flushRaw()
 					state.font = param
 				}
+			case "fs":
+				if hasParam && param > 0 && (!state.hasFontSize || state.fontSizeHalf != param) {
+					flushPendingHigh()
+					flushRaw()
+					state.fontSizeHalf = param
+					state.hasFontSize = true
+				}
+			case "cf":
+				if hasParam && param >= 0 && (!state.hasColor || state.colorIndex != param) {
+					flushPendingHigh()
+					flushRaw()
+					state.colorIndex = param
+					state.hasColor = true
+				}
+			case "ql", "qc", "qr", "qj":
+				target := "left"
+				if word == "qc" {
+					target = "center"
+				} else if word == "qr" {
+					target = "right"
+				}
+				if state.align != target {
+					flushPendingHigh()
+					flushRaw()
+					state.align = target
+				}
+			case "pard":
+				if state.align != "" {
+					flushPendingHigh()
+					flushRaw()
+					state.align = ""
+				}
 			case "uc":
 				if hasParam && param >= 0 {
 					state.uc = param
@@ -1814,19 +2058,42 @@ func detectRTFEncoding(raw []byte) (encoding.Encoding, bool) {
 	return best.candidate.enc, true
 }
 
-func rtfToText(rtf string) string {
+type rtfStyleInfo struct {
+	FontSizeHalf int
+	HasFontSize  bool
+	Color        [4]float64
+	HasColor     bool
+	Align        string
+	FontName     string
+	FontFamily   string
+}
+
+func sameRTFStyle(a, b rtfTextPiece) bool {
+	return a.font == b.font &&
+		a.hasFontSize == b.hasFontSize && a.fontSizeHalf == b.fontSizeHalf &&
+		a.hasColor == b.hasColor && a.colorIndex == b.colorIndex &&
+		a.align == b.align
+}
+
+func decodeRTFText(rtf string) (string, rtfStyleInfo) {
+	style := rtfStyleInfo{
+		Color:      [4]float64{0, 0, 0, 1},
+		Align:      "left",
+		FontFamily: "sans",
+	}
 	if !strings.Contains(rtf, `\rtf`) {
 		if idx := strings.Index(rtf, "{\\rtf"); idx >= 0 {
 			rtf = rtf[idx:]
 		} else {
-			return strings.TrimSpace(textsanitize.String(rtf))
+			return strings.TrimSpace(textsanitize.String(rtf)), style
 		}
 	}
-	fontCharsets := parseRTFFontCharsets(rtf)
+	fonts := parseRTFFonts(rtf)
+	colors := parseRTFColorTable(rtf)
 	pieces := parseRTFPieces(rtf)
 	merged := make([]rtfTextPiece, 0, len(pieces))
 	for _, piece := range pieces {
-		if len(piece.raw) > 0 && len(merged) > 0 && len(merged[len(merged)-1].raw) > 0 && merged[len(merged)-1].font == piece.font {
+		if len(piece.raw) > 0 && len(merged) > 0 && len(merged[len(merged)-1].raw) > 0 && sameRTFStyle(merged[len(merged)-1], piece) {
 			merged[len(merged)-1].raw = append(merged[len(merged)-1].raw, piece.raw...)
 			continue
 		}
@@ -1842,8 +2109,8 @@ func rtfToText(rtf string) string {
 	encByFont := make(map[int]encoding.Encoding)
 	preserveBytes := make(map[int]bool)
 	for font, raw := range rawByFont {
-		if charset, ok := fontCharsets[font]; ok {
-			if enc, ok := rtfCharsetEncoding(charset); ok {
+		if def, ok := fonts[font]; ok && def.HasCharset {
+			if enc, ok := rtfCharsetEncoding(def.Charset); ok {
 				encByFont[font] = enc
 				continue
 			}
@@ -1856,18 +2123,93 @@ func rtfToText(rtf string) string {
 		}
 		encByFont[font] = enc
 	}
+	// A GoodNotes text element has a single style while RTF can contain
+	// multiple runs. Pick the style with the most visible non-space runes;
+	// ties keep the earliest run. This keeps the main body style and falls
+	// back to the leading run for short or mixed boxes.
+	type styleAccum struct {
+		key    string
+		style  rtfStyleInfo
+		weight int
+		order  int
+	}
+	var accum []styleAccum
+	byKey := make(map[string]int)
 	var b strings.Builder
 	for _, piece := range pieces {
+		var decoded string
 		if len(piece.raw) == 0 {
-			b.WriteString(piece.text)
+			decoded = piece.text
+		} else {
+			enc := encByFont[piece.font]
+			if preserveBytes[piece.font] {
+				enc = nil
+			}
+			decoded = decodeRTFEncoding(enc, piece.raw)
+		}
+		b.WriteString(decoded)
+		weight := 0
+		for _, r := range decoded {
+			if !unicode.IsSpace(r) {
+				weight++
+			}
+		}
+		if weight == 0 {
 			continue
 		}
-		enc := encByFont[piece.font]
-		if preserveBytes[piece.font] {
-			enc = nil
+		pieceAlign := piece.align
+		if pieceAlign != "center" && pieceAlign != "right" {
+			pieceAlign = "left"
 		}
-		b.WriteString(decodeRTFEncoding(enc, piece.raw))
+		pieceColor := [4]float64{0, 0, 0, 1}
+		if piece.hasColor {
+			pieceColor = resolveRTFColor(colors, piece.colorIndex)
+		}
+		fontName := ""
+		fontFamily := "sans"
+		if def, ok := fonts[piece.font]; ok {
+			fontName = def.Name
+			fontFamily = rtfFontFamily(fontName)
+		}
+		key := strconv.Itoa(piece.fontSizeHalf) + "|" +
+			strconv.FormatBool(piece.hasFontSize) + "|" +
+			strconv.Itoa(piece.colorIndex) + "|" +
+			strconv.FormatBool(piece.hasColor) + "|" +
+			pieceAlign + "|" + strconv.Itoa(piece.font) + "|" + fontFamily
+		idx, ok := byKey[key]
+		if !ok {
+			idx = len(accum)
+			byKey[key] = idx
+			accum = append(accum, styleAccum{
+				key: key,
+				style: rtfStyleInfo{
+					FontSizeHalf: piece.fontSizeHalf,
+					HasFontSize:  piece.hasFontSize,
+					Color:        pieceColor,
+					HasColor:     piece.hasColor,
+					Align:        pieceAlign,
+					FontName:     fontName,
+					FontFamily:   fontFamily,
+				},
+				order: idx,
+			})
+		}
+		accum[idx].weight += weight
+	}
+	if len(accum) > 0 {
+		best := accum[0]
+		for _, candidate := range accum[1:] {
+			if candidate.weight > best.weight || (candidate.weight == best.weight && candidate.order < best.order) {
+				best = candidate
+			}
+		}
+		style = best.style
 	}
 	txt := strings.TrimSpace(b.String())
-	return textsanitize.String(txt)
+	return textsanitize.String(txt), style
+}
+
+func rtfToText(rtf string) string {
+	txt, _ := decodeRTFText(rtf)
+	return txt
 }

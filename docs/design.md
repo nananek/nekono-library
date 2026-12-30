@@ -82,7 +82,7 @@ ID は UUID、時刻は `timestamptz`、構造化データは `jsonb` です。
 | `users` / `passkeys` / `sessions` / `auth_challenges` / `agent_tokens` | 認証情報。パスワード平文は持たない |
 | `approvals` / `audit_log` | 承認依頼と実行・監査履歴 |
 
-注釈は PDF pt 座標（原点左上、y 下向き）で表します。GoodNotes 内部座標は 11/6 倍なので、ストローク点と frame は `pt = gn * 6 / 11` で変換し、y 反転は行いません。frame は field 2 の左上座標を優先し、field 2 が無い場合だけ field 3 の中心座標を `x - w/2, y - h/2` で左上へ補正します。型は `stroke`（ペン・マーカー）、`text`、`image` で、`image` は添付画像の blob を参照します。点は `[x, y, pressure?, tiltX?, tiltY?]` を持てます。
+注釈は PDF pt 座標（原点左上、y 下向き）で表します。GoodNotes 内部座標は 11/6 倍なので、ストローク点と frame は `pt = gn * 6 / 11` で変換し、y 反転は行いません。frame は field 2 の左上座標を優先し、field 2 が無い場合だけ field 3 の中心座標を `x - w/2, y - h/2` で左上へ補正します。型は `stroke`（ペン・マーカー）、`text`、`image` で、`image` は添付画像の blob を参照します。点は `[x, y, pressure?, tiltX?, tiltY?]` を持てます。`text` は `text`・`frame`・`font`（`sans` または `serif`）・`font_size`（PDF pt）・`color`（RGBA 0〜1）・`align`（`left`・`center`・`right`）を持ちます。
 
 - 編集は `POST /books/{id}/ops` へ `{op_id, page_idx, elem_id, kind: upsert|delete, element?, lww: {counter, hash}, device_id}` を送ります。
 - 競合は要素単位の LWW で、`(counter, hash, device_id)` の順に勝者を決めます。同じ `op_id` の再送は重複として扱い、内容が違えば409です。
@@ -132,7 +132,7 @@ Web/PWA はファイル選択・ドラッグ＆ドロップからメタデータ
 
 ### 6.3 `.goodnotes`
 
-`index.events.pb` からタイトル、ページ順、ページ寸法、背景参照、目次を読み、背景の PDF チャンクはページごとに画像化して `assets/<sha256>` へ保存します。元の PDF チャンクは保存しません。添付画像は元の画素寸法と形式のまま保存します。本文は PDF のテキスト層、`search/` の手書き認識、テキストボックスの RTF を合わせて作ります。RTF は `fonttbl` の `fcharset` を読み、現在の `\fN` を追跡して、連続する `\'HH` を charset 128 なら cp932（Shift_JIS）、0/1 なら cp1252、77 なら MacRoman などとしてデコードします。charset が欠落・未知の場合は同じ font の本文を文書全体でまとめ、UTF-8 妥当性、cp932・EUC-JP・cp1252・GBK・Big5 などのデコード結果を文字種と置換・制御文字でスコアリングします。低確信度なら警告ログを残してバイト値を置換で潰さず保持します。`\uN` は 16 ビットの UTF-16 コード単位として扱い、サロゲートペアを結合し、孤児は置換文字にします。`\*` の無視対象グループや色テーブルなどの destination は本文へ出しません。注釈は `notes/` のストローク・画像・テキストボックスを取り込みます。
+`index.events.pb` からタイトル、ページ順、ページ寸法、背景参照、目次を読み、背景の PDF チャンクはページごとに画像化して `assets/<sha256>` へ保存します。元の PDF チャンクは保存しません。添付画像は元の画素寸法と形式のまま保存します。本文は PDF のテキスト層、`search/` の手書き認識、テキストボックスの RTF を合わせて作ります。RTF は `fonttbl` の `fcharset` とフォント名を読み、現在の `\fN` を追跡して、連続する `\'HH` を charset 128 なら cp932（Shift_JIS）、0/1 なら cp1252、77 なら MacRoman などとしてデコードします。charset が欠落・未知の場合は同じ font の本文を文書全体でまとめ、UTF-8 妥当性、cp932・EUC-JP・cp1252・GBK・Big5 などのデコード結果を文字種と置換・制御文字でスコアリングします。低確信度なら警告ログを残してバイト値を置換で潰さず保持します。`\uN` は 16 ビットの UTF-16 コード単位として扱い、サロゲートペアを結合し、孤児は置換文字にします。`\*` の無視対象グループや色テーブルなどの destination は本文へ出しません。テキストボックスのスタイルは `\fsN` を N/2 pt の GoodNotes 寸法として 6/11 を掛けた値を `font_size` にし、field 10 は余白値なので使いません。`\fs` が無い場合だけ field 27 を半ポイント値として使い、それも無ければ GoodNotes の既定 12pt を使います。前景色は `\colortbl` と現在の `\cfN` から RGB 0〜255 を 0〜1 に変換し alpha 1 で読み、色指定が無ければ黒にします。field 4 はテキスト色に使いません。配置は `\ql`・`\qc`・`\qr` を left/center/right にし、`\qj` は left にします。フォント名が Mincho・HiraMin・Serif・Times などの明朝系なら `serif`、それ以外は `sans` にします。RTF に複数 run がある単一スタイル要素では、空白を除いた表示文字数が最も多い run のスタイルを採用し、同数なら先頭の run を採用します。注釈は `notes/` のストローク・画像・テキストボックスを取り込みます。
 
 ### 6.4 スキャン本 ZIP
 
