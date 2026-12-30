@@ -1686,8 +1686,12 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
       }
       editor.lastPenAt = performance.now();
     } else if (ev.pointerType === 'touch') {
-      if (editor.penDown || editor.active?.pointerType === 'pen') return;
-      if (editor.tool !== 'hand' && performance.now() - editor.lastPenAt < 300) return;
+      if (editor.tool === 'hand') {
+        if (editor.penDown || editor.active?.pointerType === 'pen') abortActivePointer();
+      } else {
+        if (editor.penDown || editor.active?.pointerType === 'pen') return;
+        if (performance.now() - editor.lastPenAt < 300) return;
+      }
     }
     if (editor.active && editor.active.pointerId !== ev.pointerId) return;
 
@@ -2231,6 +2235,9 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
     refresh: () => syncChanges(),
     cancelActive() {
       if (editor.active) abortActivePointer();
+    },
+    isPenActivityActive() {
+      return Boolean(editor.penDown || editor.active?.pointerType === 'pen' || performance.now() - editor.lastPenAt < 300);
     },
   };
 }

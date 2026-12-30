@@ -1014,7 +1014,7 @@ func TestLibraryEndpoints(t *testing.T) {
 	if ct := rr.Header().Get("Content-Type"); ct != "image/jpeg" {
 		t.Fatalf("content-type=%q", ct)
 	}
-	if timing := rr.Header().Get("Server-Timing"); !strings.Contains(timing, "db;dur=") || !strings.Contains(timing, "cache;dur=") || !strings.Contains(timing, "read;dur=") || !strings.Contains(timing, "render;dur=") {
+	if timing := rr.Header().Get("Server-Timing"); !strings.Contains(timing, "db;dur=") || !strings.Contains(timing, "cache;dur=") || !strings.Contains(timing, "read;dur=") || !strings.Contains(timing, "queue;dur=") || !strings.Contains(timing, "render;dur=") {
 		t.Fatalf("missing Server-Timing components: %q", timing)
 	}
 	img, format, err := image.Decode(bytes.NewReader(rr.Body.Bytes()))

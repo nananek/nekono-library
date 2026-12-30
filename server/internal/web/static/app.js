@@ -384,7 +384,6 @@ async function route() {
     viewerShell = null;
   }
   if (r.name !== 'viewer') {
-    clearPagePrefetch();
     clearPageDataCache();
   }
   if (r.name === 'settings') {
@@ -2320,10 +2319,15 @@ const MAX_LOWRES_MAX_MIB = 20480;
 const MIN_LOWRES_STALE_DAYS = 1;
 const MAX_LOWRES_STALE_DAYS = 3650;
 const LOWRES_CACHE_CONCURRENCY = 3;
+const BACKGROUND_LOWRES_CACHE_CONCURRENCY = 1;
+const BACKGROUND_CACHE_RESUME_DELAY_MS = 500;
 const CACHE_QUALITIES = ['low', 'high'];
 const CACHE_QUALITY_LABEL = { low: '低画質', high: '高画質' };
 const CACHE_QUALITY_WIDTH = { low: 450, high: 1600 };
-const lowResFetchPromises = new Map();
+const pageImageFetches = new Map();
+let backgroundCacheHoldCount = 0;
+let backgroundCacheActivity = new AbortController();
+const backgroundCacheWaiters = new Set();
 const lowResJobs = new Map();
 const lowResObjectUrls = new Set();
 const CACHE_SYNC_LOCK_NAME = 'nekono-page-cache-sync-v1';
@@ -2580,9 +2584,11 @@ function ensureQualityState(book, quality) {
   return book.qualities[quality];
 }
 
-async function recordCacheUsage(bookId, title, totalPages, quality = 'low') {
+async function recordCacheUsage(bookId, title, totalPages, quality = 'low', { signal } = {}) {
   if (!bookId) return;
+  throwIfAborted(signal);
   await withCacheTransaction(bookId, async () => {
+    throwIfAborted(signal);
     invalidateLowResMetaCache();
     const meta = loadLowResMeta();
     const book = meta.books[bookId];
@@ -2755,12 +2761,15 @@ async function evictLowResCache(protectedBookId = '', protectedQuality = '') {
   });
 }
 
-async function writeLowResPageToCache(bookId, quality, page, blob, { title = '', totalPages = 0, token = '' } = {}) {
+async function writeLowResPageToCache(bookId, quality, page, blob, { title = '', totalPages = 0, token = '', signal } = {}) {
+  throwIfAborted(signal);
   return withCacheTransaction(bookId, async () => {
+    throwIfAborted(signal);
     invalidateLowResMetaCache();
     if (token && token !== pageCacheToken(bookId, quality)) return false;
     const cache = await openLowResCache();
     if (!cache) return false;
+    throwIfAborted(signal);
     const key = lowResCacheKey(bookId, quality, page);
     try {
       const headers = { 'Content-Type': blob.type || 'image/jpeg' };
@@ -2768,6 +2777,11 @@ async function writeLowResPageToCache(bookId, quality, page, blob, { title = '',
     } catch {
       return false;
     }
+    if (signal?.aborted) {
+      try { await cache.delete(key); } catch { /* ignore */ }
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    throwIfAborted(signal);
     const meta = loadLowResMeta();
     const nextMeta = JSON.parse(JSON.stringify(meta));
     const nextBook = nextMeta.books[bookId] || normalizeLowResBook(bookId, {});
@@ -2909,50 +2923,125 @@ function delayWithSignal(ms, signal) {
   });
 }
 
-function waitPromiseWithSignal(promise, signal) {
-  if (!signal) return promise;
-  if (signal.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'));
+function throwIfAborted(signal) {
+  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+}
+
+function acquireBackgroundCacheHold() {
+  if (backgroundCacheHoldCount === 0) backgroundCacheActivity.abort();
+  backgroundCacheHoldCount++;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    backgroundCacheHoldCount = Math.max(0, backgroundCacheHoldCount - 1);
+    if (backgroundCacheHoldCount === 0) {
+      backgroundCacheActivity = new AbortController();
+      wakeBackgroundCacheWaiters();
+    }
+  };
+}
+
+function wakeBackgroundCacheWaiters() {
+  const waiters = [...backgroundCacheWaiters];
+  backgroundCacheWaiters.clear();
+  for (const wake of waiters) wake();
+}
+
+function waitForBackgroundCacheIdle(signal) {
+  if (backgroundCacheHoldCount === 0) return Promise.resolve();
+  if (signal?.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'));
   return new Promise((resolve, reject) => {
-    const onAbort = () => reject(new DOMException('Aborted', 'AbortError'));
-    signal.addEventListener('abort', onAbort, { once: true });
-    promise.then(
-      (value) => { signal.removeEventListener('abort', onAbort); resolve(value); },
-      (error) => { signal.removeEventListener('abort', onAbort); reject(error); },
+    const cleanup = () => {
+      backgroundCacheWaiters.delete(onResume);
+      signal?.removeEventListener('abort', onAbort);
+    };
+    const onResume = () => {
+      cleanup();
+      resolve();
+    };
+    const onAbort = () => {
+      cleanup();
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    backgroundCacheWaiters.add(onResume);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function fetchPageImageBlob(bookId, quality, page, signal) {
+  throwIfAborted(signal);
+  const key = `${bookId}:${quality}:${page}`;
+  let entry = pageImageFetches.get(key);
+  if (!entry) {
+    const controller = new AbortController();
+    const width = CACHE_QUALITY_WIDTH[quality] || 450;
+    const url = `/api/v1/books/${encodeURIComponent(bookId)}/pages/${page}/image?w=${width}`;
+    const options = { credentials: 'same-origin', signal: controller.signal };
+    if (quality === 'low') options.priority = 'low';
+    entry = { controller, waiters: 0, promise: null };
+    entry.promise = (async () => {
+      const res = await fetch(url, options);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const blob = await res.blob();
+      if (!blob.size) throw new Error('empty page image');
+      return blob;
+    })().finally(() => {
+      if (pageImageFetches.get(key) === entry) pageImageFetches.delete(key);
+    });
+    entry.promise.catch(() => {});
+    pageImageFetches.set(key, entry);
+  }
+  entry.waiters++;
+  return new Promise((resolve, reject) => {
+    let done = false;
+    const onAbort = () => {
+      if (done) return;
+      done = true;
+      entry.waiters = Math.max(0, entry.waiters - 1);
+      if (entry.waiters === 0) {
+        if (pageImageFetches.get(key) === entry) pageImageFetches.delete(key);
+        entry.controller.abort();
+      }
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    const finish = () => {
+      if (done) return;
+      done = true;
+      signal?.removeEventListener('abort', onAbort);
+      entry.waiters = Math.max(0, entry.waiters - 1);
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    entry.promise.then(
+      (blob) => {
+        if (done) return;
+        finish();
+        resolve(blob);
+      },
+      (error) => {
+        if (done) return;
+        finish();
+        reject(error);
+      },
     );
   });
 }
 
-function fetchPageImageBlob(bookId, quality, page) {
-  const key = `${bookId}:${quality}:${page}`;
-  const existing = lowResFetchPromises.get(key);
-  if (existing) return existing;
-  const width = CACHE_QUALITY_WIDTH[quality] || 450;
-  const url = `/api/v1/books/${encodeURIComponent(bookId)}/pages/${page}/image?w=${width}`;
-  const options = { credentials: 'same-origin' };
-  if (quality === 'low') options.priority = 'low';
-  const promise = (async () => {
-    const res = await fetch(url, options);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const blob = await res.blob();
-    if (!blob.size) throw new Error('empty page image');
-    return blob;
-  })().finally(() => {
-    if (lowResFetchPromises.get(key) === promise) lowResFetchPromises.delete(key);
-  });
-  lowResFetchPromises.set(key, promise);
-  return promise;
-}
-
 async function getPageCacheResource(bookId, quality, page, { title = '', totalPages = 0, signal } = {}) {
+  throwIfAborted(signal);
   let blob = null;
   try { blob = await readLowResBlobFromCache(bookId, quality, page); } catch { blob = null; }
+  throwIfAborted(signal);
   if (blob) {
-    await recordCacheUsage(bookId, title, totalPages, quality);
+    await recordCacheUsage(bookId, title, totalPages, quality, { signal });
+    throwIfAborted(signal);
     return { blob, fromCache: true };
   }
   const token = pageCacheToken(bookId, quality);
-  const fetched = await waitPromiseWithSignal(fetchPageImageBlob(bookId, quality, page), signal);
-  const written = await writeLowResPageToCache(bookId, quality, page, fetched, { title, totalPages, token });
+  const fetched = await fetchPageImageBlob(bookId, quality, page, signal);
+  throwIfAborted(signal);
+  const written = await writeLowResPageToCache(bookId, quality, page, fetched, { title, totalPages, token, signal });
+  throwIfAborted(signal);
   if (written) await evictLowResCache(bookId, quality);
   return { blob: fetched, fromCache: false };
 }
@@ -2962,18 +3051,24 @@ function getLowResPageResource(bookId, page, options = {}) {
 }
 
 async function ensurePageCached(bookId, quality, page, { title = '', totalPages = 0, signal, retries = 2 } = {}) {
+  throwIfAborted(signal);
   if (isPageInCacheMeta(bookId, quality, page)) return true;
   const token = pageCacheToken(bookId, quality);
   const attempt = async () => {
+    throwIfAborted(signal);
     if (token !== pageCacheToken(bookId, quality)) throw new DOMException('Aborted', 'AbortError');
     const cached = await readLowResBlobFromCache(bookId, quality, page);
+    throwIfAborted(signal);
     if (cached) {
-      await recordCacheUsage(bookId, title, totalPages, quality);
+      await recordCacheUsage(bookId, title, totalPages, quality, { signal });
+      throwIfAborted(signal);
       return true;
     }
-    const blob = await waitPromiseWithSignal(fetchPageImageBlob(bookId, quality, page), signal);
+    const blob = await fetchPageImageBlob(bookId, quality, page, signal);
+    throwIfAborted(signal);
     if (token !== pageCacheToken(bookId, quality)) throw new DOMException('Aborted', 'AbortError');
-    const written = await writeLowResPageToCache(bookId, quality, page, blob, { title, totalPages, token });
+    const written = await writeLowResPageToCache(bookId, quality, page, blob, { title, totalPages, token, signal });
+    throwIfAborted(signal);
     if (!written) {
       if (token !== pageCacheToken(bookId, quality)) throw new DOMException('Aborted', 'AbortError');
       throw new Error('failed to persist page cache');
@@ -3006,11 +3101,15 @@ function cancelPageCacheJob(bookId, quality = 'low') {
 }
 
 let cacheJobSeq = 0;
-function ensureBookPageCache(bookId, title = '', totalPages = 0, quality = 'low', { onProgress, notifyCached = false } = {}) {
+function ensureBookPageCache(bookId, title = '', totalPages = 0, quality = 'low', { onProgress, notifyCached = false, background = false } = {}) {
   if (!bookId || !(totalPages > 0)) return Promise.resolve();
   const jobKey = `${bookId}:${quality}`;
   const existing = lowResJobs.get(jobKey);
   if (existing) {
+    if (!background && existing.background) {
+      existing.background = false;
+      wakeBackgroundCacheWaiters();
+    }
     existing.listeners.add(updateCacheJobNotification);
     try { updateCacheJobNotification(existing.snapshot(existing.done)); } catch { /* ignore progress callback errors */ }
     if (onProgress) {
@@ -3050,6 +3149,7 @@ function ensureBookPageCache(bookId, title = '', totalPages = 0, quality = 'low'
     promise: null,
     cancelled: false,
     done: false,
+    background: !!background,
     listeners: new Set(),
     jobId: `${jobKey}:${Date.now()}:${++cacheJobSeq}`,
     bookId,
@@ -3095,23 +3195,57 @@ function ensureBookPageCache(bookId, title = '', totalPages = 0, quality = 'low'
     let cursor = 0;
     const worker = async () => {
       while (!controller.signal.aborted && navigator.onLine !== false) {
+        if (job.background) {
+          try {
+            while (job.background && backgroundCacheHoldCount > 0) {
+              await waitForBackgroundCacheIdle(controller.signal);
+            }
+          } catch {
+            return;
+          }
+        }
+        if (controller.signal.aborted || navigator.onLine === false) return;
         const page = queue[cursor++];
         if (page === undefined) return;
+        const activitySignal = job.background ? backgroundCacheActivity.signal : null;
+        const attemptController = new AbortController();
+        let pausedAttempt = false;
+        const onJobAbort = () => attemptController.abort();
+        const onActivityAbort = () => {
+          if (job.background) {
+            pausedAttempt = true;
+            attemptController.abort();
+          }
+        };
+        controller.signal.addEventListener('abort', onJobAbort, { once: true });
+        activitySignal?.addEventListener('abort', onActivityAbort, { once: true });
         try {
-          await ensurePageCached(bookId, quality, page, { title, totalPages, signal: controller.signal });
+          await ensurePageCached(bookId, quality, page, { title, totalPages, signal: attemptController.signal });
+          if (controller.signal.aborted) return;
           job.cachedCount++;
           job.broadcast(false);
         } catch (error) {
-          if (controller.signal.aborted || navigator.onLine === false || error?.name === 'AbortError') {
+          if (controller.signal.aborted || navigator.onLine === false) {
+            controller.abort();
+            return;
+          }
+          if (pausedAttempt) {
+            queue.splice(cursor, 0, page);
+            continue;
+          }
+          if (error?.name === 'AbortError') {
             controller.abort();
             return;
           }
           job.failedCount++;
           job.broadcast(false);
+        } finally {
+          controller.signal.removeEventListener('abort', onJobAbort);
+          activitySignal?.removeEventListener('abort', onActivityAbort);
         }
       }
     };
-    const workerCount = Math.min(LOWRES_CACHE_CONCURRENCY, queue.length);
+    const workerCount = Math.min(job.background ? BACKGROUND_LOWRES_CACHE_CONCURRENCY : LOWRES_CACHE_CONCURRENCY, queue.length);
     await Promise.all(Array.from({ length: workerCount }, () => worker()));
   };
   job.promise = run().catch(() => {}).finally(() => {
@@ -3123,7 +3257,7 @@ function ensureBookPageCache(bookId, title = '', totalPages = 0, quality = 'low'
 }
 
 function ensureBookLowResCached(bookId, title = '', totalPages = 0) {
-  return ensureBookPageCache(bookId, title, totalPages, 'low');
+  return ensureBookPageCache(bookId, title, totalPages, 'low', { background: true });
 }
 
 const HIGH_RES_PRELOAD_DELAY_MS = 180;
@@ -3345,7 +3479,7 @@ function waitForFirstPageImage(lowPromise, highPreload, signal) {
 window.addEventListener('online', () => {
   if (!viewerShell?.bookId) return;
   const book = loadLowResMeta().books[viewerShell.bookId];
-  if (book) void ensureBookPageCache(viewerShell.bookId, book.title, book.totalPages, 'low');
+  if (book) void ensureBookLowResCached(viewerShell.bookId, book.title, book.totalPages);
 });
 
 window.addEventListener('storage', (event) => {
@@ -3355,15 +3489,9 @@ window.addEventListener('storage', (event) => {
   notifyLowResCacheChanged();
 });
 
-const pagePrefetchCache = new Map();
-const MAX_PREFETCH_IMAGES = 8;
 const pageDataCache = new Map();
 const MAX_PAGE_DATA_CACHE = 6;
 let viewerShell = null;
-
-function clearPagePrefetch() {
-  pagePrefetchCache.clear();
-}
 
 function clearPageDataCache() {
   pageDataCache.clear();
@@ -3409,41 +3537,12 @@ function prefetchPageData(bookId, page, total) {
   }).catch(() => { /* prefetch failures are harmless */ });
 }
 
-function canPrefetchHighRes() {
-  const connection = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
-  if (!connection || connection.saveData) return false;
-  if (connection.effectiveType !== '4g') return false;
-  const downlink = Number(connection.downlink);
-  return Number.isFinite(downlink) && downlink >= 5;
-}
-
-function prefetchImage(url, meta) {
-  const existing = pagePrefetchCache.get(url);
-  if (existing) return existing;
-  const img = new Image();
-  img.decoding = 'async';
-  img.fetchPriority = meta.fetchPriority || 'low';
-  img.src = url;
-  const entry = { ...meta, img };
-  pagePrefetchCache.set(url, entry);
-  while (pagePrefetchCache.size > MAX_PREFETCH_IMAGES) {
-    const oldest = pagePrefetchCache.keys().next().value;
-    pagePrefetchCache.delete(oldest);
-  }
-  return entry;
-}
-
 function prefetchAdjacentPages(bookId, page, total, direction, signal, bookTitle = '') {
   if (!bookId || !(total > 1)) return;
-  for (const [url, entry] of pagePrefetchCache) {
-    if (entry.bookId !== bookId || Math.abs(entry.page - page) > 2) pagePrefetchCache.delete(url);
-  }
   const dir = direction < 0 ? -1 : 1;
   const nearDirs = [page + dir, page - dir].filter((idx, i, arr) => idx >= 0 && idx < total && arr.indexOf(idx) === i);
   const farDirs = [page + 2 * dir, page - 2 * dir].filter((idx, i, arr) => idx >= 0 && idx < total && arr.indexOf(idx) === i && !nearDirs.includes(idx));
   const lowOrder = [...nearDirs, ...farDirs];
-  const highOrder = canPrefetchHighRes() ? nearDirs : [];
-  const base = `/api/v1/books/${encodeURIComponent(bookId)}/pages`;
   if (signal?.aborted) return;
   for (const idx of lowOrder) {
     if (signal?.aborted) return;
@@ -3452,11 +3551,6 @@ function prefetchAdjacentPages(bookId, page, total, direction, signal, bookTitle
   for (const idx of lowOrder) {
     if (signal?.aborted) return;
     prefetchPageData(bookId, idx, total);
-  }
-  for (const idx of highOrder) {
-    if (signal?.aborted) return;
-    if (isPageInCacheMeta(bookId, 'high', idx)) continue;
-    prefetchImage(`${base}/${idx}/image?w=1600`, { bookId, page: idx, quality: 'high', fetchPriority: 'low' });
   }
 }
 
@@ -3828,6 +3922,10 @@ async function renderViewer(bookId, page) {
   window.addEventListener('resize', applyLayout, { signal: viewerUiSignal });
   const activeTouches = new Map();
   let pinchState = null;
+  const clearActiveTouches = () => {
+    activeTouches.clear();
+    pinchState = null;
+  };
   const touchDistance = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
   const touchCentroid = (a, b) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
   const beginPinchState = () => {
@@ -3846,13 +3944,19 @@ async function renderViewer(bookId, page) {
   };
   stage?.addEventListener('pointerdown', (ev) => {
     if (ev.pointerType !== 'touch') return;
-    activeTouches.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
-    if (activeTouches.size >= 2) {
-      currentAnnotationEditor?.cancelActive?.();
-      if (activeTouches.size === 2) pinchState = beginPinchState();
-      ev.preventDefault();
-      ev.stopPropagation();
+    if (currentAnnotationEditor?.isPenActivityActive?.()) {
+      clearActiveTouches();
+      return;
     }
+    activeTouches.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+    if (activeTouches.size < 2) {
+      pinchState = null;
+      return;
+    }
+    currentAnnotationEditor?.cancelActive?.();
+    if (activeTouches.size === 2) pinchState = beginPinchState();
+    ev.preventDefault();
+    ev.stopPropagation();
   }, { capture: true, signal: viewerUiSignal });
   stage?.addEventListener('pointermove', (ev) => {
     if (!activeTouches.has(ev.pointerId)) return;
@@ -3867,12 +3971,16 @@ async function renderViewer(bookId, page) {
     }
   }, { capture: true, signal: viewerUiSignal });
   const endTouch = (ev) => {
-    if (!activeTouches.has(ev.pointerId)) return;
-    activeTouches.delete(ev.pointerId);
+    if (!activeTouches.delete(ev.pointerId)) return;
     if (activeTouches.size < 2) pinchState = null;
   };
-  stage?.addEventListener('pointerup', endTouch, { capture: true, signal: viewerUiSignal });
-  stage?.addEventListener('pointercancel', endTouch, { capture: true, signal: viewerUiSignal });
+  window.addEventListener('pointerup', endTouch, { capture: true, signal: viewerUiSignal });
+  window.addEventListener('pointercancel', endTouch, { capture: true, signal: viewerUiSignal });
+  window.addEventListener('lostpointercapture', endTouch, { capture: true, signal: viewerUiSignal });
+  window.addEventListener('blur', clearActiveTouches, { signal: viewerUiSignal });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') clearActiveTouches();
+  }, { signal: viewerUiSignal });
   const pageLoadingEl = document.getElementById('page-loading');
   const pageErrorEl = document.getElementById('page-error');
   const pageIndicatorEl = document.getElementById('page-indicator');
@@ -3888,6 +3996,7 @@ async function renderViewer(bookId, page) {
   let loadingCount = 0;
   let loadingTimer = 0;
   viewerUiSignal.addEventListener('abort', () => {
+    clearActiveTouches();
     pageAbort.abort();
     pagePrefetchAbort.abort();
     if (loadingTimer) {
@@ -3925,6 +4034,7 @@ async function renderViewer(bookId, page) {
       onLowReady?.();
       return;
     }
+    const releaseBackgroundHold = signal.aborted ? () => {} : acquireBackgroundCacheHold();
     const highUrl = `/api/v1/books/${encodeURIComponent(bookId)}/pages/${idx}/image?w=1600`;
     let lowState = 'pending';
     let highState = 'pending';
@@ -3933,6 +4043,30 @@ async function renderViewer(bookId, page) {
     let readySignaled = false;
     let loadingActive = true;
     let lowObjectUrl = null;
+    let backgroundHoldReleased = false;
+    let backgroundResumeTimer = 0;
+    const releasePageBackgroundHold = () => {
+      if (backgroundHoldReleased) return;
+      backgroundHoldReleased = true;
+      if (backgroundResumeTimer) {
+        clearTimeout(backgroundResumeTimer);
+        backgroundResumeTimer = 0;
+      }
+      releaseBackgroundHold();
+    };
+    const maybeReleaseBackgroundHold = () => {
+      if (backgroundHoldReleased) return;
+      if (signal.aborted) {
+        releasePageBackgroundHold();
+        return;
+      }
+      if (!highShown && (lowState === 'pending' || highState === 'pending')) return;
+      if (backgroundResumeTimer) clearTimeout(backgroundResumeTimer);
+      backgroundResumeTimer = window.setTimeout(() => {
+        backgroundResumeTimer = 0;
+        releasePageBackgroundHold();
+      }, BACKGROUND_CACHE_RESUME_DELAY_MS);
+    };
     const active = () => !signal.aborted;
     const lowPromise = options.lowPromise || getLowResPageResource(bookId, idx, { title: book.title, totalPages: total, signal });
     const highPreload = options.highPreload || startHighResPreload(bookId, idx, signal);
@@ -3957,6 +4091,7 @@ async function renderViewer(bookId, page) {
       try { options.onDisplayed?.(idx); } catch { /* ignore callback errors */ }
       finishLoading();
       signalReady();
+      maybeReleaseBackgroundHold();
     };
     currentImage.dataset.quality = 'low';
     currentImage.dataset.highSrc = highUrl;
@@ -3978,20 +4113,24 @@ async function renderViewer(bookId, page) {
     };
 
     const markLow = (ok) => {
-      if (!active() || highShown) return;
-      if (ok) {
-        lowState = 'loaded';
-        if (currentImage.dataset.quality !== 'high') {
-          currentImage.dataset.quality = highState === 'failed' ? 'low-fallback' : 'low';
-          if (highState === 'failed') currentImage.title = '高画質画像を読み込めませんでした';
+      try {
+        if (!active() || highShown) return;
+        if (ok) {
+          lowState = 'loaded';
+          if (currentImage.dataset.quality !== 'high') {
+            currentImage.dataset.quality = highState === 'failed' ? 'low-fallback' : 'low';
+            if (highState === 'failed') currentImage.title = '高画質画像を読み込めませんでした';
+          }
+          notifyDisplayed();
+          return;
         }
-        notifyDisplayed();
-        return;
+        lowState = 'failed';
+        if (highState === 'pending') return;
+        if (highState === 'loaded' || highShown) return;
+        maybeShowError();
+      } finally {
+        maybeReleaseBackgroundHold();
       }
-      lowState = 'failed';
-      if (highState === 'pending') return;
-      if (highState === 'loaded' || highShown) return;
-      maybeShowError();
     };
 
     const prepareLow = async () => {
@@ -4000,9 +4139,13 @@ async function renderViewer(bookId, page) {
         resource = await lowPromise;
       } catch {
         if (active() && !highShown) markLow(false);
+        maybeReleaseBackgroundHold();
         return;
       }
-      if (!active() || highShown || displayed || !resource?.blob) return;
+      if (!active() || highShown || displayed || !resource?.blob) {
+        maybeReleaseBackgroundHold();
+        return;
+      }
       const previousUrl = currentImage.dataset.lowResObjectUrl || '';
       lowObjectUrl = createLowResObjectUrl(resource.blob);
       viewerBlobUrls.add(lowObjectUrl);
@@ -4026,13 +4169,15 @@ async function renderViewer(bookId, page) {
 
     const handleHighFailure = () => {
       highState = 'failed';
-      if (!active() || highShown) return;
-      if (lowState === 'loaded') {
-        currentImage.dataset.quality = 'low-fallback';
-        currentImage.title = '高画質画像を読み込めませんでした';
-      } else if (lowState === 'failed') {
-        maybeShowError();
+      if (active() && !highShown) {
+        if (lowState === 'loaded') {
+          currentImage.dataset.quality = 'low-fallback';
+          currentImage.title = '高画質画像を読み込めませんでした';
+        } else if (lowState === 'failed') {
+          maybeShowError();
+        }
       }
+      maybeReleaseBackgroundHold();
     };
 
     const showHigh = async () => {
@@ -4077,13 +4222,17 @@ async function renderViewer(bookId, page) {
     };
 
     const handleHighReady = (state) => {
-      if (!active()) return;
+      if (!active()) {
+        maybeReleaseBackgroundHold();
+        return;
+      }
       if (state === 'loaded') {
         highState = 'loaded';
         void showHigh();
       } else if (state === 'failed') {
         handleHighFailure();
       }
+      maybeReleaseBackgroundHold();
     };
 
     if (highPreload.state() === 'loaded' || highPreload.state() === 'failed') {
@@ -4094,6 +4243,7 @@ async function renderViewer(bookId, page) {
     void prepareLow();
 
     signal.addEventListener('abort', () => {
+      releasePageBackgroundHold();
       if (loadingActive) finishLoading();
       const displayedUrl = currentImage.dataset.lowResObjectUrl || '';
       if (lowObjectUrl && lowObjectUrl !== displayedUrl) releaseLowResObjectUrl(lowObjectUrl);
@@ -4135,6 +4285,7 @@ async function renderViewer(bookId, page) {
       initialTool,
       onDataChanged: () => invalidatePageData(bookId, idx),
       onToolChange: (tool) => {
+        clearActiveTouches();
         if (viewerShell?.bookId === bookId) viewerShell.tool = tool;
       },
       onSwipePage: (direction) => {
@@ -4160,6 +4311,8 @@ async function renderViewer(bookId, page) {
     if (nextPage < 0 || nextPage >= total) return;
     const bounded = Math.max(0, Math.min(total - 1, nextPage));
     if (bounded === targetPage && (bounded === currentPage || loadingTargetPage === bounded)) return;
+    clearActiveTouches();
+    const releaseBackgroundHold = acquireBackgroundCacheHold();
     const prevTarget = targetPage;
     if (bounded !== prevTarget) readDirection = bounded > prevTarget ? 1 : -1;
     targetPage = bounded;
@@ -4186,6 +4339,7 @@ async function renderViewer(bookId, page) {
       const [result, first] = await Promise.all([dataPromise, waitForFirstPageImage(lowPromise, highPreload, signal)]);
       if (seq !== pageLoadSeq || viewerUiSignal.aborted || first.kind === 'aborted') {
         highPreload.releaseObjectUrl?.();
+        if (seq === pageLoadSeq) loadingTargetPage = null;
         return;
       }
       mountPage(bounded, result.data, result.cached, { lowPromise, highPreload });
@@ -4199,6 +4353,7 @@ async function renderViewer(bookId, page) {
         pageErrorEl.classList.remove('hidden');
       }
     } finally {
+      releaseBackgroundHold();
       endLoading();
     }
   }
