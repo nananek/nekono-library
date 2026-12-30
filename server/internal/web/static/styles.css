@@ -655,3 +655,33 @@ a { color: var(--accent); }
   .annot-text-options { flex-wrap: wrap; max-width: 100%; }
   .annot-text-options select { max-width: 100%; }
 }
+
+.benchmark-results { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; margin-top: 14px; }
+.benchmark-card { padding: 12px; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; }
+.benchmark-card h4 { margin: 0 0 6px; font-size: 13px; }
+.cache-settings-form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; }
+.cache-settings-form label { margin: 0; display: flex; flex-direction: column; gap: 4px; font-size: 13px; min-width: 160px; }
+.cache-settings-form input[type="number"] { width: 160px; max-width: 100%; }
+.cache-persist-row { margin-top: 10px; }
+.cache-actions { margin: 10px 0 14px; }
+.cache-book-list { display: flex; flex-direction: column; gap: 10px; margin-top: 8px; }
+.cache-book-row { padding: 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); }
+.cache-book-main { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.cache-book-title { font-weight: 600; overflow-wrap: anywhere; }
+.cache-book-meta { font-size: 12px; }
+.cache-book-qualities { display: flex; flex-direction: column; gap: 4px; }
+.cache-quality-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; font-size: 13px; }
+.cache-quality-row button { padding: 4px 10px; font-size: 13px; }
+.cache-progress-banner {
+  position: fixed; right: 16px; bottom: calc(96px + env(safe-area-inset-bottom, 0px)); z-index: 1001;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px;
+  max-width: calc(100vw - 32px); padding: 10px 12px;
+  background: var(--surface); border: 1px solid var(--line); border-radius: 10px;
+  box-shadow: 0 6px 20px rgba(36, 34, 31, 0.2); font-size: 13px;
+}
+.cache-progress-banner button { padding: 4px 10px; }
+@media (max-width: 600px) {
+  .cache-settings-form { align-items: stretch; }
+  .cache-settings-form label, .cache-settings-form input[type="number"] { width: 100%; min-width: 0; }
+  .cache-progress-banner { left: 12px; right: 12px; bottom: calc(92px + env(safe-area-inset-bottom, 0px)); }
+}
