@@ -1,11 +1,22 @@
 {
   "name": "nekono-library",
-  "short_name": "nekono",
+  "short_name": "nekono-library",
+  "description": "PDF・GoodNotes 6・スキャン本を閲覧・注釈・検索できる個人向け電子書籍ライブラリ",
+  "lang": "ja",
   "start_url": "/",
+  "scope": "/",
   "display": "standalone",
   "background_color": "#f7f4ee",
   "theme_color": "#f7f4ee",
+  "categories": ["books", "productivity"],
   "icons": [
-    {"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any"}
+    {"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any"},
+    {"src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+    {"src": "/icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"},
+    {"src": "/icons/icon-maskable-192.png", "sizes": "192x192", "type": "image/png", "purpose": "maskable"},
+    {"src": "/icons/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable"},
+    {"src": "/icons/apple-touch-icon.png", "sizes": "180x180", "type": "image/png", "purpose": "any"},
+    {"src": "/icons/favicon-32.png", "sizes": "32x32", "type": "image/png", "purpose": "any"},
+    {"src": "/icons/favicon-16.png", "sizes": "16x16", "type": "image/png", "purpose": "any"}
   ]
 }

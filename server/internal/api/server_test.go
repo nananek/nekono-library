@@ -777,8 +777,8 @@ func TestStaticServesPWA(t *testing.T) {
 		t.Fatalf("sw.js status=%d", rr.Code)
 	}
 	sw := rr.Body.String()
-	if !strings.Contains(sw, "nekono-shell-v7") {
-		t.Errorf("sw.js should bump shell cache to v7")
+	if !strings.Contains(sw, "nekono-shell-v8") {
+		t.Errorf("sw.js should bump shell cache to v8")
 	}
 	if strings.Contains(sw, "/pages/") || strings.Contains(sw, "PAGE_IMAGE") {
 		t.Errorf("sw.js must not cache authenticated page images")
