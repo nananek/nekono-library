@@ -7,6 +7,10 @@ const FIXTURES = path.resolve(__dirname, '..', 'fixtures');
 
 test.use({ serviceWorkers: 'block' });
 
+test.afterEach(async ({ page }) => {
+  await deleteBookFromUrl(page);
+});
+
 async function login(page: Page, touch = false) {
   await page.goto('/');
   await page.fill('input[name="username"]', USERNAME);
@@ -670,6 +674,7 @@ test.describe('viewer mobile layout and touch', () => {
       await page.waitForTimeout(16);
     }
     await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await page.waitForTimeout(80);
     await expect.poll(async () => Number((await page.locator('#zoom-indicator').textContent())?.replace('%', '') || 0)).toBeGreaterThan(100);
     const pinchPanScroll = await page.locator('#page-stage').evaluate((el) => ({ left: el.scrollLeft, top: el.scrollTop }));
     expect(pinchPanScroll.left).toBeGreaterThan(0);
@@ -702,6 +707,7 @@ test.describe('viewer mobile layout and touch', () => {
     }
     await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
     await cdp.detach();
+    await page.waitForTimeout(80);
     await expect(page.locator('#zoom-indicator')).toHaveText('156%');
     const panAfter = await page.locator('#page-stage').evaluate((el) => ({ left: el.scrollLeft, top: el.scrollTop }));
     expect(panAfter.left).toBeGreaterThan(panBefore.left);

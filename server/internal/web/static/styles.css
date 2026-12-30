@@ -333,6 +333,15 @@ a { color: var(--accent); }
 .settings-panel > .settings-section:first-child { margin-top: 0; }
 .settings-panel > .license-sections { margin-top: 4px; }
 .settings-section h3 { font-size: 16px; margin: 0 0 12px; }
+.checkbox-row {
+  display: flex; align-items: flex-start; gap: 8px; margin: 16px 0 0;
+  color: var(--ink); font-size: 15px; line-height: 1.45; cursor: pointer;
+}
+.checkbox-row input[type="checkbox"] {
+  width: 18px; height: 18px; margin: 2px 0 0; flex: 0 0 auto;
+  accent-color: var(--accent);
+}
+.settings-hint { margin: 6px 0 0; font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
 .license-sections { display: flex; flex-direction: column; gap: 0; }
 .license-section { padding: 18px 0; border-top: 1px solid var(--line); }
 .license-section:first-child { border-top: 0; padding-top: 6px; }
@@ -515,7 +524,7 @@ a { color: var(--accent); }
   flex-wrap: wrap;
   align-items: center;
   gap: 2px 4px;
-  padding: 3px 5px;
+  padding: 4px 5px;
   background: var(--surface);
   border: 1px solid var(--line);
   border-radius: 10px;
@@ -541,7 +550,8 @@ a { color: var(--accent); }
 .annot-toolbar svg line.width-medium { stroke-width: 2.5; }
 .annot-toolbar svg line.width-thick { stroke-width: 4.5; }
 .annot-divider { width: 1px; align-self: stretch; min-height: 22px; background: var(--line); margin: 4px 2px; }
-.annot-palette { display: inline-flex; align-items: center; gap: 4px; }
+.annot-palette { display: inline-flex; align-items: center; gap: 6px; padding: 0 4px; }
+.annot-width-presets { gap: 6px; padding: 0 4px; }
 .annot-palette-btn {
   width: 22px; height: 22px; padding: 0; border-radius: 50%;
   border: 1px solid rgba(36, 34, 31, 0.25); flex: 0 0 auto;
@@ -686,7 +696,8 @@ a { color: var(--accent); }
 @media (max-width: 600px) {
   .annot-toolbar { gap: 3px 4px; padding: 4px; }
   .annot-toolbar .annot-tool, .annot-toolbar .annot-icon-btn, .annot-toolbar .annot-width-btn { width: 32px; height: 32px; }
-  .annot-palette { gap: 3px; }
+  .annot-palette { gap: 6px; padding: 0 4px; }
+  .annot-width-presets { gap: 6px; padding: 0 4px; }
   .annot-text-options { flex-wrap: wrap; max-width: 100%; }
   .annot-text-options select { max-width: 100%; }
 }
