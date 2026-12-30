@@ -90,6 +90,193 @@ async function cacheConsistency(page: Page) {
   }, { cacheName: CACHE_NAME, metaKey: META_KEY });
 }
 
+test('context menu low cache shows progress for an already-running background job', async ({ page }) => {
+  await login(page);
+  const delayLow = async (route: Route) => {
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    await route.continue();
+  };
+  const lowPattern = /\/api\/v1\/books\/[^/]+\/pages\/\d+\/image\?w=450$/;
+  await page.route(lowPattern, delayLow);
+  const bookId = (await uploadBook(page, path.join(FIXTURES, 'many-pages.pdf'), 'Background Progress Book', 'bg-progress'))!;
+  await expect(page.locator('#page-image')).toHaveAttribute('data-quality', 'high', { timeout: 15_000 });
+  await closeViewer(page);
+
+  // The viewer started background low-res caching before closing; context menu must attach to it.
+  const card = page.locator(`.book-card[data-book-id="${bookId}"]`);
+  await card.click({ button: 'right', position: { x: 40, y: 40 } });
+  await page.locator('#book-context-menu [data-action="cache-low"]').click();
+  const banner = page.locator('[data-cache-progress]');
+  await expect(banner).toBeVisible({ timeout: 2_000 });
+  await expect(banner).toContainText(/低画質キャッシュ(中|完了)/);
+  await expect(banner).toContainText('低画質キャッシュ完了: 8/8 ページ', { timeout: 20_000 });
+  await waitCachedCount(page, bookId, 'low', 8);
+  const consistency = await cacheConsistency(page);
+  expect(consistency.match).toBe(true);
+  expect(consistency.metaPages).toBe(8);
+  await page.unroute(lowPattern, delayLow);
+  await deleteBookViaApi(page, bookId);
+});
+
+test('viewer releases Blob object URLs when closing', async ({ page }) => {
+  await page.addInitScript(() => {
+    const active = new Set();
+    const originalCreate = URL.createObjectURL.bind(URL);
+    const originalRevoke = URL.revokeObjectURL.bind(URL);
+    URL.createObjectURL = (obj: Blob | MediaSource) => {
+      const url = originalCreate(obj);
+      active.add(url);
+      return url;
+    };
+    URL.revokeObjectURL = (url: string) => {
+      active.delete(url);
+      return originalRevoke(url);
+    };
+    (window as any).__activeBlobUrls = active;
+  });
+  await login(page);
+  const bookId = (await uploadBook(page, path.join(FIXTURES, 'sample.pdf'), 'Blob Cleanup Book', 'blob-cleanup'))!;
+  await waitCachedCount(page, bookId, 'low', 2);
+  const highPattern = /\/api\/v1\/books\/[^/]+\/pages\/\d+\/image\?w=1600$/;
+  const abortHigh = (route: Route) => route.abort();
+  await page.route(highPattern, abortHigh);
+  await closeViewer(page);
+  await expect.poll(() => page.evaluate(() => (window as any).__activeBlobUrls.size)).toBe(0);
+
+  await page.reload();
+  await expect(page.locator('#upload-button')).toBeVisible();
+  await page.locator(`.book-card[data-book-id="${bookId}"] .book-card-link`).click();
+  await page.waitForURL(new RegExp(`#/doc/${bookId}/0$`));
+  await expect(page.locator('#page-image')).toHaveAttribute('data-quality', /^(low|low-fallback)$/);
+  await expect.poll(() => page.locator('#page-image').evaluate((el: HTMLImageElement) => el.naturalWidth)).toBe(450);
+  await expect.poll(() => page.evaluate(() => (window as any).__activeBlobUrls.size)).toBeGreaterThan(0);
+  await closeViewer(page);
+  await expect.poll(() => page.evaluate(() => (window as any).__activeBlobUrls.size)).toBe(0);
+  await page.unroute(highPattern, abortHigh);
+  await deleteBookViaApi(page, bookId);
+});
+
+test('startup reconcile removes orphan cache keys and repairs metadata', async ({ page }) => {
+  await login(page);
+  const bookId = (await uploadBook(page, path.join(FIXTURES, 'sample.pdf'), 'Reconcile Book', 'reconcile'))!;
+  await waitCachedCount(page, bookId, 'low', 2);
+  await closeViewer(page);
+  await page.evaluate(async ({ id }) => {
+    const cache = await caches.open('nekono-lowres-pages-v1');
+    const orphanUrl = new URL('/__page-cache/orphan-book/w=450/0', location.origin).toString();
+    await cache.put(orphanUrl, new Response(new Blob(['orphan'], { type: 'image/jpeg' }), { headers: { 'Content-Type': 'image/jpeg' } }));
+    const missingUrl = new URL(`/__page-cache/${encodeURIComponent(id)}/w=450/1`, location.origin).toString();
+    await cache.delete(missingUrl);
+  }, { id: bookId });
+  await page.reload();
+  await expect(page.locator('#upload-button')).toBeVisible();
+  await expect.poll(async () => {
+    const result = await cacheConsistency(page);
+    return result.match && result.metaPages === 1 && !result.actualKeys.some((key) => key.includes('orphan-book'));
+  }).toBe(true);
+  const consistency = await cacheConsistency(page);
+  expect(consistency.actualKeys.some((key) => key.includes('orphan-book'))).toBe(false);
+  expect(consistency.metaPages).toBe(1);
+  expect(consistency.actualKeys).toHaveLength(1);
+  await deleteBookViaApi(page, bookId);
+});
+
+test('concurrent cache writes in two tabs keep metadata and Cache Storage consistent', async ({ page, context }) => {
+  await login(page);
+  const bookA = (await uploadBook(page, path.join(FIXTURES, 'sample.pdf'), 'Concurrent Tab A', 'tab-a'))!;
+  await closeViewer(page);
+  const bookB = (await uploadBook(page, path.join(FIXTURES, 'evict-b.pdf'), 'Concurrent Tab B', 'tab-b'))!;
+  await closeViewer(page);
+  await page.evaluate(async () => {
+    await caches.delete('nekono-lowres-pages-v1');
+    localStorage.removeItem('nekono-lowres-cache-meta-v1');
+    localStorage.removeItem('nekono-page-cache-generation-v1');
+    localStorage.removeItem('nekono-page-cache-lock-v1');
+  });
+  await page.reload();
+  await expect(page.locator('#upload-button')).toBeVisible();
+
+  const page2 = await context.newPage();
+  await page2.goto('/');
+  await expect(page2.locator('#upload-button')).toBeVisible();
+  const imagePattern = /\/api\/v1\/books\/[^/]+\/pages\/\d+\/image\?w=(450|1600)$/;
+  const delayedImage = async (route: Route) => {
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    await route.continue();
+  };
+  await context.route(imagePattern, delayedImage);
+
+  const cardA = page.locator(`.book-card[data-book-id="${bookA}"]`);
+  await cardA.click({ button: 'right', position: { x: 40, y: 40 } });
+  await page.locator('#book-context-menu [data-action="cache-high"]').click();
+  await page.click('#confirm-ok');
+
+  const cardB = page2.locator(`.book-card[data-book-id="${bookB}"]`);
+  await cardB.click({ button: 'right', position: { x: 40, y: 40 } });
+  await page2.locator('#book-context-menu [data-action="cache-low"]').click();
+
+  await expect.poll(() => metaCounts(page, bookA, 'high'), { timeout: 20_000 }).toBe(2);
+  await expect.poll(() => metaCounts(page2, bookB, 'low'), { timeout: 20_000 }).toBe(2);
+  await page2.reload();
+  await expect(page2.locator('#upload-button')).toBeVisible();
+  const consistency = await page2.evaluate(async ({ cacheName, metaKey }) => {
+    const meta = JSON.parse(localStorage.getItem(metaKey) || '{"books":{}}');
+    const expected = [];
+    let metaTotalBytes = 0;
+    for (const [bookId, book] of Object.entries<any>(meta.books || {})) {
+      metaTotalBytes += Number(book.totalBytes || 0);
+      for (const quality of ['low', 'high']) {
+        for (const page of Object.keys(book?.qualities?.[quality]?.pages || {})) {
+          const width = quality === 'high' ? 1600 : 450;
+          expected.push(new URL(`/__page-cache/${encodeURIComponent(bookId)}/w=${width}/${page}`, location.origin).toString());
+        }
+      }
+    }
+    expected.sort();
+    const cache = await caches.open(cacheName);
+    const requests = await cache.keys();
+    const actual = requests.map((req) => req.url).sort();
+    let actualTotalBytes = 0;
+    for (const req of requests) {
+      const res = await cache.match(req);
+      const blob = await res!.blob();
+      actualTotalBytes += blob.size;
+    }
+    return {
+      metaPages: expected.length,
+      actualCount: actual.length,
+      actual,
+      expected,
+      metaTotalBytes,
+      actualTotalBytes,
+      match: expected.length === actual.length && expected.every((value, i) => value === actual[i]),
+    };
+  }, { cacheName: CACHE_NAME, metaKey: META_KEY });
+  expect(consistency.match).toBe(true);
+  expect(consistency.metaPages).toBe(4);
+  expect(consistency.actualCount).toBe(4);
+  expect(consistency.metaTotalBytes).toBe(consistency.actualTotalBytes);
+  expect(consistency.metaTotalBytes).toBeGreaterThan(0);
+  expect(consistency.actual.some((key) => key.includes(encodeURIComponent(bookA)) && key.includes('/w=1600/'))).toBe(true);
+  expect(consistency.actual.some((key) => key.includes(encodeURIComponent(bookB)) && key.includes('/w=450/'))).toBe(true);
+
+  // The other tab's cache tab updates through the storage event without reload.
+  await openCacheTab(page2);
+  await expect(page2.locator('.cache-book-row')).toHaveCount(2);
+  await openCacheTab(page);
+  const rowB = page.locator(`.cache-book-row[data-book-id="${bookB}"]`);
+  await rowB.locator('.cache-quality-row[data-cache-quality="low"] button[data-delete-book-cache]').click();
+  await page.click('#confirm-ok');
+  await expect(page.locator('.cache-book-row')).toHaveCount(1);
+  await expect(page2.locator('.cache-book-row')).toHaveCount(1);
+  await expect(page2.locator(`.cache-book-row[data-book-id="${bookA}"]`)).toBeVisible();
+
+  await page2.close();
+  await context.unroute(imagePattern, delayedImage);
+  await deleteBookViaApi(page, bookA);
+  await deleteBookViaApi(page, bookB);
+});
+
 test('settings benchmark measures API RTT and page image speed', async ({ page }) => {
   await login(page);
   const bookId = (await uploadBook(page, path.join(FIXTURES, 'sample.pdf'), 'Benchmark Book', 'benchmark-e2e'))!;

@@ -457,8 +457,10 @@ test.describe('viewer desktop regressions', () => {
     await expect(page.locator('button[data-tool="hand"]')).toHaveAttribute('aria-pressed', 'true');
     await expect(page.locator('#annot-palette-group')).toBeHidden();
 
+
     await deleteBookFromUrl(page);
   });
+
 });
 
 test.describe('viewer mobile layout and touch', () => {
@@ -690,4 +692,54 @@ test.describe('viewer mobile layout and touch', () => {
 
     await deleteBookFromUrl(page);
   });
+
+  test('settings tabs stay on one row and scroll the selected tab into view on narrow mobile', async ({ page }) => {
+    await login(page, true);
+    await page.locator('#settings-button').tap();
+    await expect(page.locator('#settings-panel-general')).toBeVisible();
+    for (const width of [390, 320]) {
+      await page.setViewportSize({ width, height: 844 });
+      await page.waitForTimeout(100);
+      const layout = await page.evaluate(() => {
+        const list = document.querySelector('.settings-tabs') as HTMLElement;
+        const tabs = Array.from(list.querySelectorAll('[role="tab"]'));
+        const tops = tabs.map((tab) => Math.round(tab.getBoundingClientRect().top));
+        const style = getComputedStyle(list);
+        return {
+          uniqueTops: new Set(tops).size,
+          flexWrap: style.flexWrap,
+          overflowX: style.overflowX,
+          docScrollWidth: document.documentElement.scrollWidth,
+          viewportWidth: window.innerWidth,
+        };
+      });
+      expect(layout.uniqueTops).toBe(1);
+      expect(layout.flexWrap).toBe('nowrap');
+      expect(layout.overflowX).toBe('auto');
+      expect(layout.docScrollWidth).toBeLessThanOrEqual(layout.viewportWidth);
+      await page.locator('#settings-tab-general').focus();
+      await page.keyboard.press('End');
+      await expect(page.locator('#settings-tab-license')).toHaveAttribute('aria-selected', 'true');
+      await page.waitForTimeout(100);
+      const visible = await page.evaluate(() => {
+        const list = document.querySelector('.settings-tabs') as HTMLElement;
+        const tab = document.getElementById('settings-tab-license')!;
+        const lr = list.getBoundingClientRect();
+        const tr = tab.getBoundingClientRect();
+        return {
+          tabLeft: tr.left,
+          tabRight: tr.right,
+          listLeft: lr.left,
+          listRight: lr.right,
+          listScrollLeft: list.scrollLeft,
+        };
+      });
+      expect(visible.tabLeft).toBeGreaterThanOrEqual(visible.listLeft - 1);
+      expect(visible.tabRight).toBeLessThanOrEqual(visible.listRight + 1);
+      if (width === 320) expect(visible.listScrollLeft).toBeGreaterThan(0);
+      await page.keyboard.press('Home');
+      await expect(page.locator('#settings-tab-general')).toHaveAttribute('aria-selected', 'true');
+    }
+  });
+
 });

@@ -900,8 +900,12 @@ async function renderSettings() {
       if (panel) panel.hidden = !selected;
     }
     if (focus) selectedTab.focus();
+    selectedTab.scrollIntoView?.({ block: 'nearest', inline: 'nearest', container: 'nearest' });
     if (selectedTab.dataset.settingsTab === 'license' && !licenseLoaded) void loadLicenseTexts();
-    if (selectedTab.dataset.settingsTab === 'cache') refreshCachePanel();
+    if (selectedTab.dataset.settingsTab === 'cache') {
+      refreshCachePanel();
+      void reconcileLowResCache().then(() => refreshCachePanel()).catch(() => {});
+    }
   };
   settingsTabs.forEach((tab, index) => {
     tab.addEventListener('click', () => selectSettingsTab(tab.dataset.settingsTab));
@@ -1702,31 +1706,55 @@ const CACHE_QUALITY_WIDTH = { low: 450, high: 1600 };
 const lowResFetchPromises = new Map();
 const lowResJobs = new Map();
 const lowResObjectUrls = new Set();
+const CACHE_SYNC_LOCK_NAME = 'nekono-page-cache-sync-v1';
+const CACHE_GENERATION_KEY = 'nekono-page-cache-generation-v1';
+const CACHE_FALLBACK_LOCK_KEY = 'nekono-page-cache-lock-v1';
 const pageCacheLocks = new Map();
-const pageCacheGenerations = new Map();
-let pageCacheEpoch = 0;
 let lowResMetaCache = null;
 let lowResSettingsCache = null;
 
-function pageCacheToken(bookId, quality) {
-  return `${pageCacheEpoch}:${pageCacheGenerations.get(bookId) || 0}:${pageCacheGenerations.get(`${bookId}:${quality}`) || 0}`;
+function invalidateLowResMetaCache() {
+  lowResMetaCache = null;
 }
 
-function bumpPageCacheGeneration(bookId, quality = '') {
+function loadPageCacheGeneration() {
+  try {
+    const raw = localStorage.getItem(CACHE_GENERATION_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        return {
+          epoch: Number(parsed.epoch) || 0,
+          books: parsed.books && typeof parsed.books === 'object' ? parsed.books : {},
+        };
+      }
+    }
+  } catch { /* storage can be unavailable */ }
+  return { epoch: 0, books: {} };
+}
+
+function savePageCacheGeneration(gen) {
+  try { localStorage.setItem(CACHE_GENERATION_KEY, JSON.stringify(gen)); } catch { /* ignore */ }
+}
+
+function pageCacheToken(bookId, quality) {
+  const gen = loadPageCacheGeneration();
+  return `${gen.epoch}:${Number(gen.books[bookId]) || 0}:${Number(gen.books[`${bookId}:${quality}`]) || 0}`;
+}
+
+function bumpPageCacheGenerationLocked(bookId, quality = '') {
+  const gen = loadPageCacheGeneration();
   if (!bookId) {
-    pageCacheEpoch++;
-    return;
-  }
-  pageCacheGenerations.set(bookId, (pageCacheGenerations.get(bookId) || 0) + 1);
-  if (quality) {
-    const key = `${bookId}:${quality}`;
-    pageCacheGenerations.set(key, (pageCacheGenerations.get(key) || 0) + 1);
+    gen.epoch += 1;
   } else {
-    for (const q of CACHE_QUALITIES) {
+    gen.books[bookId] = (Number(gen.books[bookId]) || 0) + 1;
+    const qualities = quality ? [quality] : CACHE_QUALITIES;
+    for (const q of qualities) {
       const key = `${bookId}:${q}`;
-      pageCacheGenerations.set(key, (pageCacheGenerations.get(key) || 0) + 1);
+      gen.books[key] = (Number(gen.books[key]) || 0) + 1;
     }
   }
+  savePageCacheGeneration(gen);
 }
 
 function withPageCacheLock(bookId, fn) {
@@ -1739,6 +1767,52 @@ function withPageCacheLock(bookId, fn) {
   });
   pageCacheLocks.set(key, tracked);
   return run;
+}
+
+async function withFallbackCacheLock(fn) {
+  const token = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const tryAcquire = () => {
+    try {
+      const raw = localStorage.getItem(CACHE_FALLBACK_LOCK_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && Number(parsed.expires) > Date.now() && parsed.token !== token) return false;
+      }
+      localStorage.setItem(CACHE_FALLBACK_LOCK_KEY, JSON.stringify({ token, expires: Date.now() + 5000 }));
+      return true;
+    } catch {
+      return true;
+    }
+  };
+  for (let i = 0; i < 200; i++) {
+    if (tryAcquire()) {
+      try {
+        return await fn();
+      } finally {
+        try {
+          const raw = localStorage.getItem(CACHE_FALLBACK_LOCK_KEY);
+          if (raw && JSON.parse(raw).token === token) localStorage.removeItem(CACHE_FALLBACK_LOCK_KEY);
+        } catch { /* ignore */ }
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  return fn();
+}
+
+function withCrossTabCacheLock(fn) {
+  if (typeof navigator !== 'undefined' && navigator.locks?.request) {
+    return navigator.locks.request(CACHE_SYNC_LOCK_NAME, fn);
+  }
+  return withFallbackCacheLock(fn);
+}
+
+function withCacheTransaction(bookId, fn) {
+  return withPageCacheLock(bookId || '*', () => withCrossTabCacheLock(fn));
+}
+
+function withCacheGlobalTransaction(fn) {
+  return withPageCacheLock('*', () => withCrossTabCacheLock(fn));
 }
 
 async function removeCacheKeysByPrefix(prefix) {
@@ -1886,17 +1960,20 @@ function ensureQualityState(book, quality) {
   return book.qualities[quality];
 }
 
-function touchLowResBook(bookId, title, totalPages, { quality = null, save = true, notify = false } = {}) {
-  const meta = loadLowResMeta();
-  const book = meta.books[bookId] || normalizeLowResBook(bookId, {});
-  if (title) book.title = String(title);
-  if (Number(totalPages) > 0) book.totalPages = Number(totalPages);
-  const now = Date.now();
-  book.lastUsedAt = now;
-  if (quality) ensureQualityState(book, quality).lastUsedAt = now;
-  meta.books[bookId] = book;
-  if (save) saveLowResMeta(meta, { notify });
-  return book;
+async function recordCacheUsage(bookId, title, totalPages, quality = 'low') {
+  if (!bookId) return;
+  await withCacheTransaction(bookId, async () => {
+    invalidateLowResMetaCache();
+    const meta = loadLowResMeta();
+    const book = meta.books[bookId];
+    if (!book) return;
+    if (title) book.title = String(title);
+    if (Number(totalPages) > 0) book.totalPages = Number(totalPages);
+    const now = Date.now();
+    book.lastUsedAt = now;
+    ensureQualityState(book, quality).lastUsedAt = now;
+    saveLowResMeta(meta, { notify: false });
+  });
 }
 
 function cachedQualityCount(book, quality) {
@@ -1944,42 +2021,10 @@ function isLowResPageInMeta(bookId, page) {
   return isPageInCacheMeta(bookId, 'low', page);
 }
 
-async function deleteQualityLowResCache(bookId, quality, { notify = true } = {}) {
-  bumpPageCacheGeneration(bookId, quality);
-  const jobKey = `${bookId}:${quality}`;
-  const job = lowResJobs.get(jobKey);
-  if (job) {
-    job.cancelled = true;
-    job.controller.abort();
-    lowResJobs.delete(jobKey);
-  }
-  return withPageCacheLock(bookId, async () => {
-    const removed = await removeCacheKeysByPrefix(lowResBookKeyPrefix(bookId, quality));
-    if (!removed) return false;
-    const meta = loadLowResMeta();
-    const book = meta.books[bookId];
-    if (book) {
-      const nextMeta = JSON.parse(JSON.stringify(meta));
-      const nextBook = nextMeta.books[bookId];
-      if (nextBook) {
-        const state = ensureQualityState(nextBook, quality);
-        state.pages = {};
-        state.totalBytes = 0;
-        state.lastUsedAt = 0;
-        if (cachedQualityCount(nextBook, 'low') === 0 && cachedQualityCount(nextBook, 'high') === 0) {
-          delete nextMeta.books[bookId];
-        }
-        if (!saveLowResMeta(nextMeta, { notify })) return false;
-      }
-    }
-    return true;
-  });
-}
-
-async function deleteBookLowResCache(bookId, { notify = true } = {}) {
-  bumpPageCacheGeneration(bookId);
-  for (const quality of CACHE_QUALITIES) {
-    const jobKey = `${bookId}:${quality}`;
+function cancelLocalCacheJob(bookId, quality = '') {
+  const qualities = quality ? [quality] : CACHE_QUALITIES;
+  for (const q of qualities) {
+    const jobKey = `${bookId}:${q}`;
     const job = lowResJobs.get(jobKey);
     if (job) {
       job.cancelled = true;
@@ -1987,17 +2032,53 @@ async function deleteBookLowResCache(bookId, { notify = true } = {}) {
       lowResJobs.delete(jobKey);
     }
   }
-  return withPageCacheLock(bookId, async () => {
-    const removed = await removeCacheKeysByPrefix(lowResBookKeyPrefix(bookId));
-    if (!removed) return false;
-    const meta = loadLowResMeta();
-    if (meta.books[bookId]) {
-      const nextMeta = JSON.parse(JSON.stringify(meta));
-      delete nextMeta.books[bookId];
+}
+
+async function deleteQualityCacheLocked(bookId, quality, { notify = true } = {}) {
+  invalidateLowResMetaCache();
+  bumpPageCacheGenerationLocked(bookId, quality);
+  cancelLocalCacheJob(bookId, quality);
+  const removed = await removeCacheKeysByPrefix(lowResBookKeyPrefix(bookId, quality));
+  if (!removed) return false;
+  const meta = loadLowResMeta();
+  if (meta.books[bookId]) {
+    const nextMeta = JSON.parse(JSON.stringify(meta));
+    const nextBook = nextMeta.books[bookId];
+    if (nextBook) {
+      const state = ensureQualityState(nextBook, quality);
+      state.pages = {};
+      state.totalBytes = 0;
+      state.lastUsedAt = 0;
+      if (cachedQualityCount(nextBook, 'low') === 0 && cachedQualityCount(nextBook, 'high') === 0) {
+        delete nextMeta.books[bookId];
+      }
       if (!saveLowResMeta(nextMeta, { notify })) return false;
     }
-    return true;
-  });
+  }
+  return true;
+}
+
+async function deleteQualityLowResCache(bookId, quality, { notify = true } = {}) {
+  return withCacheTransaction(bookId, () => deleteQualityCacheLocked(bookId, quality, { notify }));
+}
+
+async function deleteBookCacheLocked(bookId, { notify = true } = {}) {
+  invalidateLowResMetaCache();
+  bumpPageCacheGenerationLocked(bookId);
+  cancelLocalCacheJob(bookId);
+  const removed = await removeCacheKeysByPrefix(lowResBookKeyPrefix(bookId));
+  if (!removed) return false;
+  const meta = loadLowResMeta();
+  if (meta.books[bookId]) {
+    const nextMeta = JSON.parse(JSON.stringify(meta));
+    delete nextMeta.books[bookId];
+    if (!saveLowResMeta(nextMeta, { notify })) return false;
+  }
+  return true;
+}
+
+async function deleteBookLowResCache(bookId, { notify = true } = {}) {
+  return withCacheTransaction(bookId, () => deleteBookCacheLocked(bookId, { notify }));
 }
 
 function totalCacheBytes() {
@@ -2006,41 +2087,45 @@ function totalCacheBytes() {
 }
 
 async function evictLowResCache(protectedBookId = '', protectedQuality = '') {
-  const maxBytes = lowResMaxBytes();
-  if (totalCacheBytes() <= maxBytes) return;
-  const candidates = () => {
-    const meta = loadLowResMeta();
-    const list = [];
-    for (const book of Object.values(meta.books)) {
-      for (const quality of CACHE_QUALITIES) {
-        const state = book.qualities?.[quality];
-        const bytes = Number(state?.totalBytes) || 0;
-        if (!state || cachedQualityCount(book, quality) === 0 || bytes <= 0) continue;
-        list.push({
-          bookId: book.bookId,
-          quality,
-          bytes,
-          lastUsedAt: Number(state.lastUsedAt) || Number(book.lastUsedAt) || 0,
-        });
+  await withCacheGlobalTransaction(async () => {
+    invalidateLowResMetaCache();
+    const maxBytes = lowResMaxBytes();
+    if (totalCacheBytes() <= maxBytes) return;
+    const candidates = () => {
+      const meta = loadLowResMeta();
+      const list = [];
+      for (const book of Object.values(meta.books)) {
+        for (const quality of CACHE_QUALITIES) {
+          const state = book.qualities?.[quality];
+          const bytes = Number(state?.totalBytes) || 0;
+          if (!state || cachedQualityCount(book, quality) === 0 || bytes <= 0) continue;
+          list.push({
+            bookId: book.bookId,
+            quality,
+            bytes,
+            lastUsedAt: Number(state.lastUsedAt) || Number(book.lastUsedAt) || 0,
+          });
+        }
       }
+      return list.sort((a, b) => a.lastUsedAt - b.lastUsedAt);
+    };
+    let changed = false;
+    for (const candidate of candidates()) {
+      if (totalCacheBytes() <= maxBytes) break;
+      if (candidate.bookId === protectedBookId && candidate.quality === protectedQuality) continue;
+      if (await deleteQualityCacheLocked(candidate.bookId, candidate.quality, { notify: false })) changed = true;
     }
-    return list.sort((a, b) => a.lastUsedAt - b.lastUsedAt);
-  };
-  for (const candidate of candidates()) {
-    if (totalCacheBytes() <= maxBytes) break;
-    if (candidate.bookId === protectedBookId && candidate.quality === protectedQuality) continue;
-    await deleteQualityLowResCache(candidate.bookId, candidate.quality, { notify: false });
-  }
-  for (const candidate of candidates()) {
-    if (totalCacheBytes() <= maxBytes) break;
-    await deleteQualityLowResCache(candidate.bookId, candidate.quality, { notify: false });
-  }
-  saveLowResMeta(loadLowResMeta(), { notify: false });
-  notifyLowResCacheChanged();
+    for (const candidate of candidates()) {
+      if (totalCacheBytes() <= maxBytes) break;
+      if (await deleteQualityCacheLocked(candidate.bookId, candidate.quality, { notify: false })) changed = true;
+    }
+    if (changed) notifyLowResCacheChanged();
+  });
 }
 
 async function writeLowResPageToCache(bookId, quality, page, blob, { title = '', totalPages = 0, token = '' } = {}) {
-  return withPageCacheLock(bookId, async () => {
+  return withCacheTransaction(bookId, async () => {
+    invalidateLowResMetaCache();
     if (token && token !== pageCacheToken(bookId, quality)) return false;
     const cache = await openLowResCache();
     if (!cache) return false;
@@ -2071,37 +2156,93 @@ async function writeLowResPageToCache(bookId, quality, page, blob, { title = '',
 }
 
 async function deleteStaleLowResCache(maxAgeMs = lowResStaleMs()) {
-  const cutoff = Date.now() - maxAgeMs;
-  const meta = loadLowResMeta();
-  const staleIds = Object.values(meta.books)
-    .filter((book) => (cachedQualityCount(book, 'low') + cachedQualityCount(book, 'high')) > 0 && book.lastUsedAt < cutoff)
-    .map((book) => book.bookId);
   let removed = 0;
-  for (const bookId of staleIds) {
-    if (await deleteBookLowResCache(bookId, { notify: false })) removed++;
-  }
-  notifyLowResCacheChanged();
+  await withCacheGlobalTransaction(async () => {
+    invalidateLowResMetaCache();
+    const cutoff = Date.now() - maxAgeMs;
+    const meta = loadLowResMeta();
+    const staleIds = Object.values(meta.books)
+      .filter((book) => (cachedQualityCount(book, 'low') + cachedQualityCount(book, 'high')) > 0 && book.lastUsedAt < cutoff)
+      .map((book) => book.bookId);
+    for (const bookId of staleIds) {
+      if (await deleteBookCacheLocked(bookId, { notify: false })) removed++;
+    }
+    notifyLowResCacheChanged();
+  });
   return removed;
 }
 
 async function clearLowResCache() {
-  pageCacheEpoch++;
   for (const job of lowResJobs.values()) {
     job.cancelled = true;
     job.controller.abort();
   }
   lowResJobs.clear();
-  await Promise.allSettled([...pageCacheLocks.values()]);
+  await withCacheGlobalTransaction(async () => {
+    invalidateLowResMetaCache();
+    bumpPageCacheGenerationLocked('');
+    if (lowResCachesAvailable()) {
+      try { await caches.delete(LOWRES_CACHE_NAME); } catch { /* ignore */ }
+    }
+    try { localStorage.removeItem(LOWRES_META_KEY); } catch { /* ignore */ }
+    lowResMetaCache = createEmptyLowResMeta();
+  });
   for (const url of lowResObjectUrls) {
     try { URL.revokeObjectURL(url); } catch { /* ignore */ }
   }
   lowResObjectUrls.clear();
-  if (lowResCachesAvailable()) {
-    try { await caches.delete(LOWRES_CACHE_NAME); } catch { /* ignore */ }
-  }
-  try { localStorage.removeItem(LOWRES_META_KEY); } catch { /* ignore */ }
-  lowResMetaCache = createEmptyLowResMeta();
   notifyLowResCacheChanged();
+}
+
+async function reconcileLowResCache({ notify = true } = {}) {
+  const result = { orphansRemoved: 0, pagesRepaired: 0 };
+  await withCacheGlobalTransaction(async () => {
+    invalidateLowResMetaCache();
+    const cache = await openLowResCache();
+    if (!cache) return;
+    let requests;
+    try { requests = await cache.keys(); } catch { return; }
+    const actualSet = new Set(requests.map((req) => req.url));
+    const meta = loadLowResMeta();
+    const nextMeta = JSON.parse(JSON.stringify(meta));
+    let metaChanged = false;
+    for (const bookId of Object.keys(nextMeta.books)) {
+      const book = nextMeta.books[bookId];
+      for (const quality of CACHE_QUALITIES) {
+        const pages = book?.qualities?.[quality]?.pages;
+        if (!pages) continue;
+        for (const page of Object.keys(pages)) {
+          if (!actualSet.has(lowResCacheKey(bookId, quality, Number(page)))) {
+            delete pages[page];
+            result.pagesRepaired++;
+            metaChanged = true;
+          }
+        }
+      }
+      if ((cachedQualityCount(book, 'low') + cachedQualityCount(book, 'high')) === 0) {
+        delete nextMeta.books[bookId];
+        metaChanged = true;
+      }
+    }
+    if (metaChanged && !saveLowResMeta(nextMeta, { notify: false })) return;
+    const finalMeta = loadLowResMeta();
+    const expected = new Set();
+    for (const [bookId, book] of Object.entries(finalMeta.books)) {
+      for (const quality of CACHE_QUALITIES) {
+        for (const page of Object.keys(book?.qualities?.[quality]?.pages || {})) {
+          expected.add(lowResCacheKey(bookId, quality, Number(page)));
+        }
+      }
+    }
+    for (const req of requests) {
+      if (expected.has(req.url)) continue;
+      try {
+        if (await cache.delete(req)) result.orphansRemoved++;
+      } catch { /* ignore */ }
+    }
+    if (notify && (metaChanged || result.orphansRemoved > 0)) notifyLowResCacheChanged();
+  });
+  return result;
 }
 
 function createLowResObjectUrl(blob) {
@@ -2174,7 +2315,7 @@ async function getPageCacheResource(bookId, quality, page, { title = '', totalPa
   let blob = null;
   try { blob = await readLowResBlobFromCache(bookId, quality, page); } catch { blob = null; }
   if (blob) {
-    touchLowResBook(bookId, title, totalPages, { quality, notify: false });
+    await recordCacheUsage(bookId, title, totalPages, quality);
     return { blob, fromCache: true };
   }
   const token = pageCacheToken(bookId, quality);
@@ -2195,7 +2336,7 @@ async function ensurePageCached(bookId, quality, page, { title = '', totalPages 
     if (token !== pageCacheToken(bookId, quality)) throw new DOMException('Aborted', 'AbortError');
     const cached = await readLowResBlobFromCache(bookId, quality, page);
     if (cached) {
-      touchLowResBook(bookId, title, totalPages, { quality, notify: false });
+      await recordCacheUsage(bookId, title, totalPages, quality);
       return true;
     }
     const blob = await waitPromiseWithSignal(fetchPageImageBlob(bookId, quality, page), signal);
@@ -2274,30 +2415,58 @@ function ensureBookPageCache(bookId, title = '', totalPages = 0, quality = 'low'
   if (!bookId || !(totalPages > 0)) return Promise.resolve();
   const jobKey = `${bookId}:${quality}`;
   const existing = lowResJobs.get(jobKey);
-  if (existing) return existing.promise;
+  if (existing) {
+    if (onProgress) {
+      existing.listeners.add(onProgress);
+      try { onProgress(existing.snapshot(existing.done)); } catch { /* ignore progress callback errors */ }
+    }
+    return existing.promise;
+  }
   const controller = new AbortController();
-  const job = { controller, promise: null, cancelled: false, onProgress };
-  lowResJobs.set(jobKey, job);
+  invalidateLowResMetaCache();
   const existingBook = loadLowResMeta().books[bookId];
   const existingPages = existingBook?.qualities?.[quality]?.pages || {};
   const queue = [];
   for (let page = 0; page < totalPages; page++) {
     if (!Object.prototype.hasOwnProperty.call(existingPages, page)) queue.push(page);
   }
-  let cachedCount = totalPages - queue.length;
-  let failedCount = 0;
-  const report = (done = false) => {
-    try {
-      job.onProgress?.({
-        bookId, quality, title, totalPages,
-        cached: cachedCount, failed: failedCount, done,
-        cancelled: job.cancelled,
-      });
-    } catch { /* ignore progress callback errors */ }
+  const job = {
+    controller,
+    promise: null,
+    cancelled: false,
+    done: false,
+    listeners: new Set(),
+    bookId,
+    quality,
+    title,
+    totalPages,
+    cachedCount: totalPages - queue.length,
+    failedCount: 0,
+    snapshot(done = this.done) {
+      return {
+        bookId: this.bookId,
+        quality: this.quality,
+        title: this.title,
+        totalPages: this.totalPages,
+        cached: this.cachedCount,
+        failed: this.failedCount,
+        done,
+        cancelled: this.cancelled,
+      };
+    },
+    broadcast(done = this.done) {
+      const info = this.snapshot(done);
+      for (const listener of this.listeners) {
+        try { listener(info); } catch { /* ignore progress callback errors */ }
+      }
+    },
   };
-  report(false);
+  if (onProgress) job.listeners.add(onProgress);
+  lowResJobs.set(jobKey, job);
+  job.broadcast(false);
   if (!queue.length) {
-    report(true);
+    job.done = true;
+    job.broadcast(true);
     job.promise = Promise.resolve();
     if (lowResJobs.get(jobKey) === job) lowResJobs.delete(jobKey);
     return job.promise;
@@ -2310,15 +2479,15 @@ function ensureBookPageCache(bookId, title = '', totalPages = 0, quality = 'low'
         if (page === undefined) return;
         try {
           await ensurePageCached(bookId, quality, page, { title, totalPages, signal: controller.signal });
-          cachedCount++;
-          report(false);
+          job.cachedCount++;
+          job.broadcast(false);
         } catch (error) {
-          if (controller.signal.aborted || navigator.onLine === false) {
+          if (controller.signal.aborted || navigator.onLine === false || error?.name === 'AbortError') {
             controller.abort();
             return;
           }
-          failedCount++;
-          report(false);
+          job.failedCount++;
+          job.broadcast(false);
         }
       }
     };
@@ -2326,7 +2495,8 @@ function ensureBookPageCache(bookId, title = '', totalPages = 0, quality = 'low'
     await Promise.all(Array.from({ length: workerCount }, () => worker()));
   };
   job.promise = run().catch(() => {}).finally(() => {
-    report(true);
+    job.done = true;
+    job.broadcast(true);
     if (lowResJobs.get(jobKey) === job) lowResJobs.delete(jobKey);
   });
   return job.promise;
@@ -2363,7 +2533,7 @@ function startHighResPreload(bookId, page, signal) {
       return;
     }
     if (blob) {
-      touchLowResBook(bookId, '', 0, { quality: 'high', notify: false });
+      await recordCacheUsage(bookId, '', 0, 'high');
       objectUrl = createLowResObjectUrl(blob);
       if (signal?.aborted) {
         releaseLowResObjectUrl(objectUrl);
@@ -2424,6 +2594,13 @@ window.addEventListener('online', () => {
   if (!viewerShell?.bookId) return;
   const book = loadLowResMeta().books[viewerShell.bookId];
   if (book) void ensureBookPageCache(viewerShell.bookId, book.title, book.totalPages, 'low');
+});
+
+window.addEventListener('storage', (event) => {
+  if (event.key !== LOWRES_META_KEY && event.key !== LOWRES_SETTINGS_KEY && event.key !== null) return;
+  invalidateLowResMetaCache();
+  if (event.key === LOWRES_SETTINGS_KEY || event.key === null) lowResSettingsCache = null;
+  notifyLowResCacheChanged();
 });
 
 const pagePrefetchCache = new Map();
@@ -2573,6 +2750,7 @@ async function renderViewer(bookId, page) {
   const viewerUiAc = new AbortController();
   currentViewerUiAbort = viewerUiAc;
   const viewerUiSignal = viewerUiAc.signal;
+  const viewerBlobUrls = new Set();
   let currentPage = page;
   let targetPage = page;
   let readDirection = 1;
@@ -2940,6 +3118,10 @@ async function renderViewer(bookId, page) {
       loadingTimer = 0;
     }
     pageLoadingEl?.classList.add('hidden');
+    for (const url of viewerBlobUrls) {
+      releaseLowResObjectUrl(url);
+    }
+    viewerBlobUrls.clear();
   });
   const beginLoading = () => {
     loadingCount++;
@@ -3046,6 +3228,7 @@ async function renderViewer(bookId, page) {
       if (!active() || highShown || displayed || !resource?.blob) return;
       const previousUrl = currentImage.dataset.lowResObjectUrl || '';
       lowObjectUrl = createLowResObjectUrl(resource.blob);
+      viewerBlobUrls.add(lowObjectUrl);
       if (previousUrl && previousUrl !== lowObjectUrl) releaseLowResObjectUrl(previousUrl);
       currentImage.dataset.lowResObjectUrl = lowObjectUrl;
       const lowImage = currentImage;
@@ -3105,7 +3288,10 @@ async function renderViewer(bookId, page) {
       if (oldLowUrl) releaseLowResObjectUrl(oldLowUrl);
       delete replaced.dataset.lowResObjectUrl;
       const highObjectUrl = highPreload.getObjectUrl?.() || '';
-      if (highObjectUrl) highImage.dataset.lowResObjectUrl = highObjectUrl;
+      if (highObjectUrl) {
+        viewerBlobUrls.add(highObjectUrl);
+        highImage.dataset.lowResObjectUrl = highObjectUrl;
+      }
       currentImage = highImage;
       highShown = true;
       void highImage.offsetWidth;
@@ -3132,6 +3318,8 @@ async function renderViewer(bookId, page) {
 
     signal.addEventListener('abort', () => {
       if (loadingActive) finishLoading();
+      const displayedUrl = currentImage.dataset.lowResObjectUrl || '';
+      if (lowObjectUrl && lowObjectUrl !== displayedUrl) releaseLowResObjectUrl(lowObjectUrl);
       if (!highShown) highPreload.releaseObjectUrl?.();
     }, { once: true });
   };
@@ -3207,10 +3395,16 @@ async function renderViewer(bookId, page) {
     pagePrefetchAbort = new AbortController();
     const signal = pageAbort.signal;
     beginLoading();
+    let highPreload = null;
+    let mounted = false;
+    const onLoadAbort = () => {
+      if (!mounted) highPreload?.releaseObjectUrl?.();
+    };
+    signal.addEventListener('abort', onLoadAbort, { once: true });
     try {
       const lowPromise = getLowResPageResource(bookId, bounded, { title: book.title, totalPages: total, signal });
       lowPromise.catch(() => {});
-      const highPreload = startHighResPreload(bookId, bounded, signal);
+      highPreload = startHighResPreload(bookId, bounded, signal);
       const dataPromise = takePageData(bookId, bounded, signal);
       const [result, first] = await Promise.all([dataPromise, waitForFirstPageImage(lowPromise, highPreload, signal)]);
       if (seq !== pageLoadSeq || viewerUiSignal.aborted || first.kind === 'aborted') {
@@ -3218,7 +3412,10 @@ async function renderViewer(bookId, page) {
         return;
       }
       mountPage(bounded, result.data, result.cached, { lowPromise, highPreload });
+      mounted = true;
+      signal.removeEventListener('abort', onLoadAbort);
     } catch (e) {
+      if (!mounted) highPreload?.releaseObjectUrl?.();
       if (seq === pageLoadSeq) loadingTargetPage = null;
       if (seq === pageLoadSeq && !viewerUiSignal.aborted && e?.name !== 'AbortError' && pageErrorEl) {
         pageErrorEl.textContent = 'ページを読み込めませんでした';
@@ -3259,3 +3456,4 @@ if ('serviceWorker' in navigator) {
 }
 boot();
 startVersionWatcher();
+void reconcileLowResCache();
