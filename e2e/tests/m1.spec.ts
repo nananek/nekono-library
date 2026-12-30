@@ -347,6 +347,27 @@ test.describe('M1 browser E2E', () => {
     await expect(page.locator('.book-card')).toHaveCount(2);
 
     // 5) View toggle (grid <-> list) with localStorage persistence and keyboard menu.
+    const gridThumb = page.locator('#book-grid .book-card').filter({ hasText: 'E2E PDF 本' }).locator('img');
+    await expect(gridThumb).toBeVisible();
+    await expect.poll(() => gridThumb.evaluate((el: HTMLImageElement) => el.complete && el.naturalWidth > 0)).toBe(true);
+    const gridThumbStyle = await gridThumb.evaluate((el: HTMLImageElement) => {
+      const style = getComputedStyle(el);
+      const rect = el.getBoundingClientRect();
+      return {
+        aspectRatio: style.aspectRatio,
+        objectFit: style.objectFit,
+        backgroundColor: style.backgroundColor,
+        width: rect.width,
+        height: rect.height,
+        naturalWidth: el.naturalWidth,
+      };
+    });
+    expect(gridThumbStyle.aspectRatio).toMatch(/^1 \/ 1\.4142/);
+    expect(gridThumbStyle.objectFit).toBe('contain');
+    expect(gridThumbStyle.backgroundColor).toBe('rgb(239, 230, 218)');
+    expect(gridThumbStyle.naturalWidth).toBeGreaterThan(0);
+    expect(gridThumbStyle.height / gridThumbStyle.width).toBeCloseTo(Math.SQRT2, 2);
+
     await page.click('#view-list');
     await expect(page.locator('#book-list')).toBeVisible();
     await expect(page.locator('.book-row')).toHaveCount(2);
@@ -355,7 +376,29 @@ test.describe('M1 browser E2E', () => {
     await expect(pdfRow).toContainText('E2E 著者');
     await expect(pdfRow).toContainText(/\d+ ページ/);
     await expect(pdfRow).toContainText('e2e-pdf');
-    await expect(pdfRow.locator('img.book-thumb')).toBeVisible();
+    const rowThumb = pdfRow.locator('img.book-thumb');
+    await expect(rowThumb).toBeVisible();
+    await expect.poll(() => rowThumb.evaluate((el: HTMLImageElement) => el.complete && el.naturalWidth > 0)).toBe(true);
+    const rowThumbStyle = await rowThumb.evaluate((el: HTMLImageElement) => {
+      const style = getComputedStyle(el);
+      const rect = el.getBoundingClientRect();
+      return {
+        aspectRatio: style.aspectRatio,
+        objectFit: style.objectFit,
+        backgroundColor: style.backgroundColor,
+        width: rect.width,
+        height: rect.height,
+        naturalWidth: el.naturalWidth,
+      };
+    });
+    expect(rowThumbStyle.aspectRatio).toMatch(/^1 \/ 1\.4142/);
+    expect(rowThumbStyle.objectFit).toBe('contain');
+    expect(rowThumbStyle.backgroundColor).toBe('rgb(239, 230, 218)');
+    expect(rowThumbStyle.naturalWidth).toBeGreaterThan(0);
+    expect(rowThumbStyle.width).toBeCloseTo(52, 0);
+    expect(rowThumbStyle.height / rowThumbStyle.width).toBeCloseTo(Math.SQRT2, 2);
+    const rowOverflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+    expect(rowOverflow).toBeLessThanOrEqual(1);
     const rowMenuBtn = pdfRow.locator('.book-menu-btn');
     await expect(rowMenuBtn).toHaveAttribute('aria-haspopup', 'menu');
     await rowMenuBtn.click();
