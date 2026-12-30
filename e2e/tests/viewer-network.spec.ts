@@ -1,4 +1,6 @@
 import { test, expect, Page, Route } from '@playwright/test';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 const USERNAME = process.env.E2E_USERNAME || 'owner';
@@ -20,7 +22,7 @@ async function uploadPagesBook(page: Page, title: string, tag: string, fixture =
   const chooserPromise = page.waitForEvent('filechooser');
   await page.click('#upload-button');
   const chooser = await chooserPromise;
-  await chooser.setFiles(path.join(FIXTURES, fixture));
+  await chooser.setFiles(path.isAbsolute(fixture) ? fixture : path.join(FIXTURES, fixture));
   await expect(page.locator('.modal')).toBeVisible();
   await page.fill('#up-title', title);
   await page.fill('#up-folder', 'Viewer Network E2E');
@@ -270,7 +272,15 @@ test('rapid next clicks under 500KB/s cancel skipped low-res fetches while backg
 test('rapid next clicks at full speed with background caching bound render queue and finish final page', async ({ page }) => {
   test.setTimeout(180_000);
   await login(page);
-  await uploadPagesBook(page, 'Rapid Full-Speed E2E', 'rapid-full-speed', 'twenty-pages.pdf');
+  const uniqueTag = `R${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`.slice(0, 10).padEnd(10, 'x');
+  const source = fs.readFileSync(path.join(FIXTURES, 'twenty-pages.pdf')).toString('latin1').replaceAll('Rapid page', uniqueTag);
+  const tempFixture = path.join(os.tmpdir(), `nekono-twenty-${uniqueTag}.pdf`);
+  fs.writeFileSync(tempFixture, Buffer.from(source, 'latin1'));
+  try {
+    await uploadPagesBook(page, 'Rapid Full-Speed E2E', 'rapid-full-speed', tempFixture);
+  } finally {
+    fs.unlinkSync(tempFixture);
+  }
   const bookId = await openUploadedBook(page);
   const imagePath = new RegExp(`/books/${encodeURIComponent(bookId)}/pages/(\\d+)/image\\?w=(450|1600)$`);
   const lowSuffix = `/books/${encodeURIComponent(bookId)}/pages/19/image?w=450`;
@@ -387,6 +397,7 @@ test('rapid next clicks at full speed with background caching bound render queue
     const maxQueue = Math.max(...timings.map((t) => t.queue));
     const maxRender = Math.max(...timings.map((t) => t.render));
     expect(maxQueue).toBeLessThan(5_000);
+    expect(maxRender).toBeGreaterThan(0);
     expect(maxRender).toBeLessThan(5_000);
   } finally {
     page.off('request', onRequest);
