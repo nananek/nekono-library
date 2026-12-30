@@ -1,4 +1,4 @@
-const CACHE = 'nekono-shell-v6';
+const CACHE = 'nekono-shell-v7';
 const SHELL = ['/', '/index.html', '/app.js', '/annotations.js', '/styles.css', '/manifest.webmanifest', '/icon.svg'];
 self.addEventListener('install', (event) => {
   event.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
@@ -14,6 +14,7 @@ self.addEventListener('fetch', (event) => {
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
   if (url.origin !== location.origin) return;
+  if (url.pathname === '/api/v1/version') return;
   if (url.pathname.startsWith('/api/')) return;
   if (url.pathname.startsWith('/assets/')) return;
   event.respondWith(

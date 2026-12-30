@@ -190,16 +190,28 @@ test.describe('M1 browser E2E', () => {
     // 2) Settings screen: username, passkey list, add with label, and delete.
     await page.click('#settings-button');
     await expect(page).toHaveURL(/#\/settings$/);
-    await expect(page.locator('#settings-username')).toHaveText(USERNAME);
     await expect(page.locator('#settings-back')).toBeVisible();
+    const settingsTabs = page.locator('[role="tab"]');
+    await expect(settingsTabs).toHaveCount(3);
+    await expect(settingsTabs).toHaveText(['一般', 'パスキー', 'ライセンス表記']);
+    await expect(page.locator('#settings-panel-general')).toBeVisible();
+    await expect(page.locator('#settings-panel-passkeys')).toBeHidden();
+    await expect(page.locator('#settings-panel-license')).toBeHidden();
     const defaultFontSelect = page.locator('#settings-default-text-font');
     await expect(defaultFontSelect).toBeVisible();
     await defaultFontSelect.selectOption('serif');
     expect(await page.evaluate(() => localStorage.getItem('nekono-default-text-font'))).toBe('serif');
-    const licenseDetails = page.locator('.license-details');
-    await expect(licenseDetails).toBeVisible();
-    await licenseDetails.locator('summary').click();
-    await expect(licenseDetails).toHaveJSProperty('open', true);
+    // Tab keyboard navigation: general -> passkeys -> license.
+    await page.locator('#settings-tab-general').focus();
+    await page.keyboard.press('ArrowRight');
+    await expect(page.locator('#settings-tab-passkeys')).toHaveAttribute('aria-selected', 'true');
+    await expect(page.locator('#settings-panel-passkeys')).toBeVisible();
+    await expect(page.locator('#settings-username')).toHaveText(USERNAME);
+    await page.keyboard.press('ArrowRight');
+    await expect(page.locator('#settings-tab-license')).toHaveAttribute('aria-selected', 'true');
+    await expect(page.locator('#settings-panel-license')).toBeVisible();
+    await expect(page.locator('#settings-panel-passkeys')).toBeHidden();
+    const licenseDetails = page.locator('#settings-panel-license');
     await expect(licenseDetails).toContainText('Noto Sans JP');
     await expect(licenseDetails).toContainText('Noto Serif JP');
     await expect(licenseDetails).toContainText('SIL Open Font License 1.1');
@@ -260,6 +272,8 @@ test.describe('M1 browser E2E', () => {
     expect(agplPageScroll.scrollY).toBeGreaterThan(0);
     expect(agplPageScroll.bottom).toBeLessThanOrEqual(agplPageScroll.viewportHeight + 2);
     expect(agplPageScroll.bottom).toBeGreaterThan(0);
+    await page.locator('#settings-tab-passkeys').click();
+    await expect(page.locator('#settings-panel-passkeys')).toBeVisible();
     await page.fill('#passkey-label', 'E2E Key');
     await page.click('#register-passkey');
     await expect(page.locator('#passkey-status')).toContainText('追加しました');
@@ -1138,6 +1152,8 @@ test.describe('M1 browser E2E', () => {
 
     // 9) Settings passkey deletion after all passkey-login assertions are done.
     await page.click('#settings-button');
+    await expect(page.locator('#settings-panel-general')).toBeVisible();
+    await page.locator('#settings-tab-passkeys').click();
     await expect(page.locator('#settings-username')).toHaveText(USERNAME);
     const keyItem = page.locator('.passkey-item').filter({ hasText: 'E2E Key' });
     await expect(keyItem).toBeVisible();

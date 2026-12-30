@@ -734,11 +734,77 @@ func TestStaticServesPWA(t *testing.T) {
 		t.Fatalf("sw.js status=%d", rr.Code)
 	}
 	sw := rr.Body.String()
-	if !strings.Contains(sw, "nekono-shell-v6") {
-		t.Errorf("sw.js should bump shell cache to v6")
+	if !strings.Contains(sw, "nekono-shell-v7") {
+		t.Errorf("sw.js should bump shell cache to v7")
 	}
 	if strings.Contains(sw, "/pages/") || strings.Contains(sw, "PAGE_IMAGE") {
 		t.Errorf("sw.js must not cache authenticated page images")
+	}
+}
+
+func TestAppVersionHeaderAndIndex(t *testing.T) {
+	e := newTestEnv(t)
+	if got := e.srv.cfg.AppVersion; got != "dev" {
+		t.Fatalf("default app version=%q", got)
+	}
+	// Default dev version is injected into the shell and exposed on all responses.
+	rr := e.request(t, "GET", "/", nil, "")
+	if rr.Code != 200 {
+		t.Fatalf("index status=%d", rr.Code)
+	}
+	if rr.Header().Get("X-App-Version") != "dev" {
+		t.Fatalf("index X-App-Version=%q", rr.Header().Get("X-App-Version"))
+	}
+	if exp := rr.Header().Get("Access-Control-Expose-Headers"); !strings.Contains(exp, "X-App-Version") {
+		t.Fatalf("expose headers=%q", exp)
+	}
+	if cc := rr.Header().Get("Cache-Control"); !strings.Contains(cc, "no-cache") {
+		t.Fatalf("index cache-control=%q", cc)
+	}
+	if !bytes.Contains(rr.Body.Bytes(), []byte(`<meta name="app-version" content="dev">`)) {
+		t.Fatalf("index missing injected app version: %s", rr.Body.String())
+	}
+	if bytes.Contains(rr.Body.Bytes(), []byte("__APP_VERSION__")) {
+		t.Fatal("index placeholder was not replaced")
+	}
+	for _, path := range []string{"/app.js", "/styles.css", "/sw.js"} {
+		rr = e.request(t, "GET", path, nil, "")
+		if rr.Code != 200 {
+			t.Fatalf("%s status=%d", path, rr.Code)
+		}
+		if cc := rr.Header().Get("Cache-Control"); !strings.Contains(cc, "no-cache") {
+			t.Errorf("%s cache-control=%q", path, cc)
+		}
+		if rr.Header().Get("X-App-Version") != "dev" {
+			t.Errorf("%s X-App-Version=%q", path, rr.Header().Get("X-App-Version"))
+		}
+	}
+
+	e.srv.cfg.AppVersion = "abc1234"
+	rr = e.request(t, "GET", "/api/v1/version", nil, "")
+	if rr.Code != 200 {
+		t.Fatalf("version status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	if rr.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("version cache-control=%q", rr.Header().Get("Cache-Control"))
+	}
+	if rr.Header().Get("X-App-Version") != "abc1234" {
+		t.Fatalf("version header=%q", rr.Header().Get("X-App-Version"))
+	}
+	if got := decodeBody(t, rr)["version"]; got != "abc1234" {
+		t.Fatalf("version body=%v", got)
+	}
+	rr = e.request(t, "GET", "/", nil, "")
+	if !bytes.Contains(rr.Body.Bytes(), []byte(`<meta name="app-version" content="abc1234">`)) {
+		t.Fatalf("index did not inject configured version")
+	}
+	if rr.Header().Get("X-App-Version") != "abc1234" {
+		t.Fatalf("index version header=%q", rr.Header().Get("X-App-Version"))
+	}
+	// Error responses also carry the version header.
+	rr = e.request(t, "GET", "/api/v1/unknown", nil, "")
+	if rr.Code != 404 || rr.Header().Get("X-App-Version") != "abc1234" {
+		t.Fatalf("unknown endpoint status=%d header=%q", rr.Code, rr.Header().Get("X-App-Version"))
 	}
 }
 
