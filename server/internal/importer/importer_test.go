@@ -1077,6 +1077,8 @@ func TestGoodNotesTextStyleColorsAlignmentAndFonts(t *testing.T) {
 	for name, want := range map[string]string{
 		"HiraMinProN-W3":            "serif",
 		"Hiragino Mincho ProN":      "serif",
+		"ヒラギノ明朝 ProN":               "serif",
+		"ヒラギノ明朝":                    "serif",
 		"Times New Roman":           "serif",
 		"Noto Serif JP":             "serif",
 		"Helvetica":                 "sans",
