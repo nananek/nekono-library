@@ -1208,6 +1208,152 @@ func TestParseGNFrameFieldPriorityAndCenterFallback(t *testing.T) {
 	}
 }
 
+const (
+	bv41Page38None2617 = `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`
+	bv41Page38None802  = `YnY0MdoDAAASAwAA8wF0cGwA2gMAAHZBKHYpQSh1BAAADAAABAAEEAAECABwdikAAgAHAAEAFwECAPEMAwAAAOaWA0QUC0NDTa5IPyQAAABMHAREeBJHEAD1fGtEBERVCUlD4udNPwhgBERuY0pDdiFTP6CeBERw60xDPH1ZPzfdBERzc09DA9lfP07zBETp1FBDHDVoP2YJBURfNlJDNJFwP30fBUTsXFND0fZ1P5Q1BUR4g1RDblx7P6BABUQcb1VD0G+BPyJRBURAz1ZDajGFP8FABURmL1hDP6gxPwYAAAAHAAUCABAgxQBjAAIAAgADBgATAAwADwoAF/AlDAAAAFZqA0RIZ0NDKBMERBpFSUO7awRE9TdNQ666BEQNCFFDSuQERHSfU0PIAAVEe5lVQ3cA8WRUAAAAPZADRGGMREMitQNE47NFQ+fWA0QD4UZDV+0DRBOpR0MPAwREMnRIQzoTBET8RUlD22IEREbpR0NSSwREeRBHQ+syBESCOkZD8Q8ERM8HRUMu6gNEOtpDQ3XDA0TcrkJDDy0ERK6aSkNYTARE/elLmADxTPc3TUMEsQRESVdLQ+qQBER1EkpDOnUEROrHSEO0iQRE7HZOQ+KnBET6uk9DrboERAoIUUNvEwVE4jtPQ13yBETI6U1DKdEERDObTEM8xwREc+ZRQ9/UBETuw1LoAPhxcp9TQ0xJBUT7P1JD4zkFRCJsUUNJKwVEbpdQQ+vvBEQHRVRDEvoERMbsVEOsAAVE1JZVQ551BUTsfVRDgWgFRAvHU0MRWgVEIBJTQwkKBUSfeFZDsBAFRHtZV0NwFAVELztYQw6HBURSd1dDj44FRNpQVkP5fwVEFDpVQzwAAABoAoj07DVAjT2jvpgCiC539L6tgipAeAKIqwwyQO93wb48AIi5iaW+rDY2QIgCiKDaOkCuLYm+PAAAOABIOA0yQJgCiL+IN0BsNp6+PACI7zGJvpTZOkCoAogkND9AUOhdvjwAiHE0nr4/iDdAuAKIMtBEQBVV3j48AICcQlO+Aoo+QIACBoYDBQIAUAABAAEAYnY0JA==`
+	bv41Page39Raw322   = `YnY0MXoBAAAyAQAA8wZ0cGwAegEAAHZ1QSh2KUEoUyh1dSkIAAAKAOB2QShmKQACAAAAwEESAAEAHwECABDxKgAAzGQBRDUEHUQRAAAASSMDREBmHESzAwRE2j0cROidBEQYIhxE/MUFRJXqG0QP7gZEErMbRJqUBwgAMSQ7CAgA8UQuzwhE5qwbRDdjCUS7phtEFvEJRJCgG0T0fgpEZZobRKgGC0QOjhtEXI4LRLiBG0QPFgxEjXsbRMKdDERidRtESh8NRDdvG0TToA1EDGkbRIYoDggAIjqwCAAxwjEPEAAiS7MIADHTNBAQACJbtggAMY4rERAAIsCgCAAxxw8SEAAizn4IACJU2wgAMdo3ExgAIt+BCAAi5MsIAPAP5vATRN89G0T4JRRE9P8aRD4CFEQeHRpEAQAAAAAAYnY0JA==`
+)
+
+func decodeBV41Sample(t *testing.T, b64 string) []byte {
+	t.Helper()
+	b, err := base64.StdEncoding.DecodeString(b64)
+	if err != nil {
+		t.Fatalf("base64: %v", err)
+	}
+	return b
+}
+
+func gnStrokeNotesForBlob(elemID string, blob []byte) []byte {
+	ver := append(pbFieldBytes(1, []byte(elemID)), pbFieldBytes(2, append(pbFieldVarint(1, 1), pbFieldVarint(2, 55)...))...)
+	payload := pbFieldBytes(1, []byte(elemID))
+	payload = append(payload, pbFieldBytes(2, blob)...)
+	color := append(pbFieldFixed32(1, 0.2), pbFieldFixed32(2, 0.3)...)
+	color = append(color, pbFieldFixed32(3, 0.4)...)
+	color = append(color, pbFieldFixed32(4, 1.0)...)
+	payload = append(payload, pbFieldBytes(4, color)...)
+	return pbDelimited(ver, pbFieldBytes(7, payload))
+}
+
+func makeBV41Blob(width float32, body ...float32) []byte {
+	var blob bytes.Buffer
+	blob.WriteString("bv41")
+	blob.Write([]byte{0x18, 0x0e, 0x00, 0x00})
+	blob.WriteString("vA(f)")
+	blob.Write([]byte{0, 2, 0})
+	_ = binary.Write(&blob, binary.LittleEndian, width)
+	for _, v := range body {
+		_ = binary.Write(&blob, binary.LittleEndian, v)
+	}
+	blob.WriteString("bv4$")
+	return blob.Bytes()
+}
+
+func TestParseBV41RealSamples(t *testing.T) {
+	noneBlobs := []struct {
+		name string
+		b64  string
+	}{
+		{"2617B", bv41Page38None2617},
+		{"802B", bv41Page38None802},
+	}
+	for _, tc := range noneBlobs {
+		t.Run("page38_"+tc.name, func(t *testing.T) {
+			blob := decodeBV41Sample(t, tc.b64)
+			if len(blob) < 400 {
+				t.Fatalf("unexpected sample length %d", len(blob))
+			}
+			pts, _ := parseBV41(blob)
+			if len(pts) != 0 {
+				t.Fatalf("None blob produced points: %v", pts)
+			}
+			elems, _ := parseGNNotes(gnStrokeNotesForBlob("44444444-4444-4444-8444-444444444444", blob), 0, func(string) (string, bool) { return "", false })
+			if len(elems) != 0 {
+				t.Fatalf("None blob must not produce an element: %+v", elems)
+			}
+		})
+	}
+
+	blob := decodeBV41Sample(t, bv41Page39Raw322)
+	pts, width := parseBV41(blob)
+	if math.Abs(width-24.0) > 1e-4 {
+		t.Fatalf("page39 width=%v", width)
+	}
+	if len(pts) != 19 {
+		t.Fatalf("page39 points=%d want 19: %v", len(pts), pts)
+	}
+	wantFirst := [2]float64{517.574951171875, 628.0657348632812}
+	wantLast := [2]float64{592.0350341796875, 616.4549560546875}
+	if math.Abs(pts[0][0]-wantFirst[0]) > 1e-4 || math.Abs(pts[0][1]-wantFirst[1]) > 1e-4 {
+		t.Fatalf("page39 first=%v want %v", pts[0], wantFirst)
+	}
+	if math.Abs(pts[len(pts)-1][0]-wantLast[0]) > 1e-4 || math.Abs(pts[len(pts)-1][1]-wantLast[1]) > 1e-4 {
+		t.Fatalf("page39 last=%v want %v", pts[len(pts)-1], wantLast)
+	}
+	maxManhattan := 0.0
+	for i, p := range pts {
+		if p[0] < 10 || p[0] > 1300 || p[1] < 10 || p[1] > 1300 {
+			t.Fatalf("page39 point %d out of range: %v", i, p)
+		}
+		if i > 0 {
+			step := math.Abs(p[0]-pts[i-1][0]) + math.Abs(p[1]-pts[i-1][1])
+			if step > maxManhattan {
+				maxManhattan = step
+			}
+			if step > 50 {
+				t.Fatalf("page39 abnormal jump at %d: %v -> %v (step=%v)", i, pts[i-1], p, step)
+			}
+		}
+	}
+	if maxManhattan > 50 || !bv41IsSmooth(pts, 40) {
+		t.Fatalf("page39 segment not smooth: maxManhattan=%v smooth=%v", maxManhattan, bv41IsSmooth(pts, 40))
+	}
+	elems, _ := parseGNNotes(gnStrokeNotesForBlob("45454545-4545-4545-8545-454545454545", blob), 0, func(string) (string, bool) { return "", false })
+	if len(elems) != 1 {
+		t.Fatalf("page39 elements=%+v", elems)
+	}
+	data := elems[0].Data.(map[string]any)
+	outPts := data["points"].([][]float64)
+	if len(outPts) != 19 {
+		t.Fatalf("page39 output points=%d", len(outPts))
+	}
+	if math.Abs(outPts[0][0]-wantFirst[0]*6.0/11.0) > 1e-4 || math.Abs(outPts[0][1]-wantFirst[1]*6.0/11.0) > 1e-4 {
+		t.Fatalf("page39 output first=%v", outPts[0])
+	}
+	if math.Abs(data["width"].(float64)-24.0*6.0/11.0) > 1e-4 {
+		t.Fatalf("page39 output width=%v", data["width"])
+	}
+}
+
+func TestParseBV41RejectsOutOfRangeAndDegenerateRuns(t *testing.T) {
+	// Floating-point values resembling a zigzag from a degenerate blob must
+	// not be accepted just because each 4-byte word is a finite float.
+	bad := makeBV41Blob(20, 1.04, 506.09, 1.02, 228.16, 2.0, 508.44, 1.5, 230.81)
+	if pts, _ := parseBV41(bad); len(pts) >= 2 {
+		t.Fatalf("out-of-range blob produced points: %v", pts)
+	}
+	// A valid continuous segment after leading out-of-range values is retained
+	// and starts at the valid point.
+	good := makeBV41Blob(20, 1928.0, 700.0, 0.0, 0.0, 200.0, 300.0, 210.0, 305.0, 220.0, 310.0)
+	pts, _ := parseBV41(good)
+	if len(pts) < 2 {
+		t.Fatalf("valid synthetic segment rejected: %v", pts)
+	}
+	for i, p := range pts {
+		if p[0] < 10 || p[0] > 1300 || p[1] < 10 || p[1] > 1300 {
+			t.Fatalf("synthetic point %d out of range: %v", i, p)
+		}
+	}
+	first := pts[0]
+	if math.Abs(first[0]-200) > 1e-3 || math.Abs(first[1]-300) > 1e-3 {
+		t.Fatalf("synthetic first=%v want (200,300)", first)
+	}
+	// A raw segment with only one point is not emitted as an element.
+	onePoint := makeBV41Blob(20, 200.0, 300.0)
+	if pts, _ := parseBV41(onePoint); len(pts) >= 2 {
+		t.Fatalf("single-point blob should yield no drawable segment: %v", pts)
+	}
+}
+
 func TestParseGoodNotesMarkerPackedCoordinates(t *testing.T) {
 	elemID := "44444444-4444-4444-8444-444444444444"
 	var blob bytes.Buffer
