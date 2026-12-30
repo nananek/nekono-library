@@ -216,16 +216,50 @@ test.describe('M1 browser E2E', () => {
     await expect(notoSerifLicense).toContainText('Copyright 2012 Google Inc.');
     await expect(agplLicense).toContainText('GNU AFFERO GENERAL PUBLIC LICENSE');
     await expect(agplLicense).toContainText('Version 3, 19 November 2007');
-    const licenseScroll = await licenseDetails.locator('.license-text').evaluateAll((els) => els.map((el) => ({
+    await expect(notoSansLicense).toContainText('DISCLAIMER');
+    await expect(notoSerifLicense).toContainText('DISCLAIMER');
+    await expect(agplLicense).toContainText('http://www.gnu.org/licenses/');
+    const licenseLayout = await licenseDetails.locator('.license-text').evaluateAll((els) => els.map((el) => ({
       overflowY: getComputedStyle(el).overflowY,
+      maxHeight: getComputedStyle(el).maxHeight,
       scrollHeight: el.scrollHeight,
       clientHeight: el.clientHeight,
+      textLength: el.textContent?.length || 0,
     })));
-    expect(licenseScroll).toHaveLength(3);
-    for (const box of licenseScroll) {
-      expect(box.overflowY).toBe('auto');
-      expect(box.scrollHeight).toBeGreaterThan(box.clientHeight);
+    expect(licenseLayout).toHaveLength(3);
+    for (const box of licenseLayout) {
+      expect(box.overflowY).toBe('visible');
+      expect(box.maxHeight).toBe('none');
+      expect(box.scrollHeight).toBeLessThanOrEqual(box.clientHeight + 1);
+      expect(box.textLength).toBeGreaterThan(500);
     }
+    const licenseMetaLinks = await licenseDetails.locator('.license-meta-links a').evaluateAll((els) => els.map((el) => ({
+      text: el.textContent || '',
+      whiteSpace: getComputedStyle(el).whiteSpace,
+      rects: el.getClientRects().length,
+      height: el.getBoundingClientRect().height,
+    })));
+    expect(licenseMetaLinks.length).toBeGreaterThanOrEqual(8);
+    for (const link of licenseMetaLinks) {
+      expect(link.whiteSpace, link.text).toBe('nowrap');
+      expect(link.rects, link.text).toBeLessThanOrEqual(1);
+      expect(link.height, link.text).toBeLessThan(30);
+    }
+    const agplPageScroll = await page.evaluate(() => {
+      const el = document.getElementById('license-agpl')!;
+      el.scrollIntoView({ block: 'end' });
+      const r = el.getBoundingClientRect();
+      return {
+        bottom: r.bottom,
+        viewportHeight: window.innerHeight,
+        scrollY: window.scrollY,
+        docScrollHeight: document.documentElement.scrollHeight,
+      };
+    });
+    expect(agplPageScroll.docScrollHeight).toBeGreaterThan(agplPageScroll.viewportHeight);
+    expect(agplPageScroll.scrollY).toBeGreaterThan(0);
+    expect(agplPageScroll.bottom).toBeLessThanOrEqual(agplPageScroll.viewportHeight + 2);
+    expect(agplPageScroll.bottom).toBeGreaterThan(0);
     await page.fill('#passkey-label', 'E2E Key');
     await page.click('#register-passkey');
     await expect(page.locator('#passkey-status')).toContainText('追加しました');

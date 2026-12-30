@@ -380,23 +380,37 @@ async function renderSettings() {
             <div class="license-sections">
               <section class="license-section" aria-labelledby="license-noto-sans-heading">
                 <h4 id="license-noto-sans-heading">Noto Sans JP</h4>
-                <p class="license-meta">
-                  Copyright 2014-2021 Adobe (http://www.adobe.com/), with Reserved Font Name 'Source' · SIL Open Font License 1.1 · <a href="https://github.com/google/fonts/blob/d50d12f162efc7bde4ce60f64b03949c56c9f317/ofl/notosansjp/OFL.txt" target="_blank" rel="noopener noreferrer">元ファイル</a> · <a href="/licenses/OFL-NotoSansJP.txt" target="_blank" rel="noopener">OFL-NotoSansJP.txt</a> · <a href="/fonts/OFL-NotoSansJP.txt" target="_blank" rel="noopener">イメージ同梱</a>
-                </p>
+                <div class="license-meta">
+                  <div class="license-meta-info">Copyright 2014-2021 Adobe (http://www.adobe.com/), with Reserved Font Name 'Source' · SIL Open Font License 1.1</div>
+                  <div class="license-meta-links">
+                    <a href="https://github.com/google/fonts/blob/d50d12f162efc7bde4ce60f64b03949c56c9f317/ofl/notosansjp/OFL.txt" target="_blank" rel="noopener noreferrer">元ファイル</a>
+                    <a href="/licenses/OFL-NotoSansJP.txt" target="_blank" rel="noopener">OFL-NotoSansJP.txt</a>
+                    <a href="/fonts/OFL-NotoSansJP.txt" target="_blank" rel="noopener">イメージ同梱</a>
+                  </div>
+                </div>
                 <pre class="license-text" id="license-noto-sans" data-license-url="/licenses/OFL-NotoSansJP.txt" tabindex="0" aria-label="Noto Sans JP の SIL Open Font License 1.1 全文">読み込み中…</pre>
               </section>
               <section class="license-section" aria-labelledby="license-noto-serif-heading">
                 <h4 id="license-noto-serif-heading">Noto Serif JP</h4>
-                <p class="license-meta">
-                  Copyright 2012 Google Inc. All Rights Reserved. · SIL Open Font License 1.1 · <a href="https://github.com/google/fonts/blob/d50d12f162efc7bde4ce60f64b03949c56c9f317/ofl/notoserifjp/OFL.txt" target="_blank" rel="noopener noreferrer">元ファイル</a> · <a href="/licenses/OFL-NotoSerifJP.txt" target="_blank" rel="noopener">OFL-NotoSerifJP.txt</a> · <a href="/fonts/OFL-NotoSerifJP.txt" target="_blank" rel="noopener">イメージ同梱</a>
-                </p>
+                <div class="license-meta">
+                  <div class="license-meta-info">Copyright 2012 Google Inc. All Rights Reserved. · SIL Open Font License 1.1</div>
+                  <div class="license-meta-links">
+                    <a href="https://github.com/google/fonts/blob/d50d12f162efc7bde4ce60f64b03949c56c9f317/ofl/notoserifjp/OFL.txt" target="_blank" rel="noopener noreferrer">元ファイル</a>
+                    <a href="/licenses/OFL-NotoSerifJP.txt" target="_blank" rel="noopener">OFL-NotoSerifJP.txt</a>
+                    <a href="/fonts/OFL-NotoSerifJP.txt" target="_blank" rel="noopener">イメージ同梱</a>
+                  </div>
+                </div>
                 <pre class="license-text" id="license-noto-serif" data-license-url="/licenses/OFL-NotoSerifJP.txt" tabindex="0" aria-label="Noto Serif JP の SIL Open Font License 1.1 全文">読み込み中…</pre>
               </section>
               <section class="license-section" aria-labelledby="license-agpl-heading">
                 <h4 id="license-agpl-heading">nekono-library</h4>
-                <p class="license-meta">
-                  GNU Affero General Public License v3.0（AGPL-3.0） · <a href="https://github.com/nananek/nekono-library" target="_blank" rel="noopener noreferrer">リポジトリ</a> · <a href="/licenses/AGPL-3.0.txt" target="_blank" rel="noopener">AGPL-3.0.txt</a>
-                </p>
+                <div class="license-meta">
+                  <div class="license-meta-info">GNU Affero General Public License v3.0（AGPL-3.0）</div>
+                  <div class="license-meta-links">
+                    <a href="https://github.com/nananek/nekono-library" target="_blank" rel="noopener noreferrer">リポジトリ</a>
+                    <a href="/licenses/AGPL-3.0.txt" target="_blank" rel="noopener">AGPL-3.0.txt</a>
+                  </div>
+                </div>
                 <pre class="license-text" id="license-agpl" data-license-url="/licenses/AGPL-3.0.txt" tabindex="0" aria-label="GNU Affero General Public License v3.0 全文">読み込み中…</pre>
               </section>
             </div>
