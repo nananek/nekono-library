@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"sync"
@@ -94,7 +95,7 @@ func TestIntegrationAnnotationSyncAPI(t *testing.T) {
 		Title: "Imported", SourceKind: "goodnotes",
 		Pages: []importer.ParsedPage{{
 			Idx: 0, WidthPt: 300, HeightPt: 400,
-			BgRef: map[string]any{"kind": "pdf", "object_key": "assets/x", "page": 0},
+			BgRef: map[string]any{"kind": "image", "object_key": "assets/x", "width_px": 300, "height_px": 400},
 		}},
 		Elements: []importer.ParsedElement{{
 			PageIdx: 0, ElemID: elemImported, Kind: "stroke",
@@ -157,8 +158,15 @@ func TestIntegrationAnnotationSyncAPI(t *testing.T) {
 	}
 	// Snapshot includes imported element and new element with normalized pressure.
 	w = req("GET", "/api/v1/books/"+bookID+"/pages/0", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("get page status=%d body=%s", w.Code, w.Body.String())
+	}
 	page := decodeBody(t, w)
-	elems := page["elements"].([]any)
+	rawElems, ok := page["elements"].([]any)
+	if !ok {
+		t.Fatalf("get page response missing elements: %s", w.Body.String())
+	}
+	elems := rawElems
 	if len(elems) != 2 {
 		t.Fatalf("snapshot elements=%v", elems)
 	}
@@ -222,7 +230,14 @@ func TestIntegrationAnnotationSyncAPI(t *testing.T) {
 		t.Fatalf("stale resurrection result: %s", w.Body.String())
 	}
 	w = req("GET", "/api/v1/books/"+bookID+"/pages/0", nil)
-	for _, raw := range decodeBody(t, w)["elements"].([]any) {
+	if w.Code != http.StatusOK {
+		t.Fatalf("get page after delete status=%d body=%s", w.Code, w.Body.String())
+	}
+	afterDeleteRaw, ok := decodeBody(t, w)["elements"].([]any)
+	if !ok {
+		t.Fatalf("get page after delete missing elements: %s", w.Body.String())
+	}
+	for _, raw := range afterDeleteRaw {
 		if raw.(map[string]any)["id"] == elemA {
 			t.Fatalf("deleted element still in snapshot")
 		}

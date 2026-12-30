@@ -725,3 +725,72 @@ test('notification panel fits within narrow mobile viewport', async ({ page }) =
   await page.keyboard.press('Escape');
   await deleteBookViaApi(page, bookId);
 });
+
+
+test('already cached books do not accumulate duplicate cache notifications on reopen, page turn, or manual cache', async ({ page }) => {
+  await login(page);
+  const bookId = (await uploadBook(page, path.join(FIXTURES, 'sample.pdf'), 'No Duplicate Notification Book', 'no-dup-notif'))!;
+  await waitCachedCount(page, bookId, 'low', 2);
+  await expect(page.locator('#notification-button [data-notification-badge]')).toBeHidden({ timeout: 5_000 });
+  await closeViewer(page);
+
+  const card = page.locator(`.book-card[data-book-id="${bookId}"]`);
+  await card.locator('.book-card-link').click();
+  await page.waitForURL(new RegExp(`#/doc/${bookId}/0$`));
+  await expect(page.locator('#page-image')).toHaveAttribute('data-quality', /^(low|high|low-fallback)$/);
+  await page.click('#next-btn');
+  await expect(page.locator('#page-input')).toHaveValue('2');
+  await expect(page.locator('#page-image')).toHaveAttribute('data-quality', /^(low|high|low-fallback)$/);
+  await page.waitForTimeout(300);
+  await closeViewer(page);
+
+  // Manual cache action for an already fully cached book reuses the existing notification.
+  await card.click({ button: 'right', position: { x: 40, y: 40 } });
+  await page.locator('#book-context-menu [data-action="cache-low"]').click();
+  await page.waitForTimeout(200);
+
+  await page.click('#notification-button');
+  const panel = page.locator('#notification-panel');
+  await expect(panel).toBeVisible();
+  const items = panel.locator('.notification-item[data-notification-type="cache-job"]')
+    .filter({ hasText: 'No Duplicate Notification Book' })
+    .filter({ hasText: '低画質' });
+  await expect(items).toHaveCount(1);
+  await expect(items.first().locator('[data-notification-status]')).toHaveText('キャッシュ済み');
+  await expect(items.first().locator('[data-notification-pages]')).toHaveText('2/2 ページ');
+  await page.keyboard.press('Escape');
+  await deleteBookViaApi(page, bookId);
+});
+
+test('legacy PDF error screen delete also clears local page cache', async ({ page }) => {
+  await login(page);
+  const bookId = (await uploadBook(page, path.join(FIXTURES, 'sample.pdf'), 'Legacy Delete Cleanup Book', 'legacy-delete-cleanup'))!;
+  await waitCachedCount(page, bookId, 'low', 2);
+  await closeViewer(page);
+
+  const pagePattern = new RegExp(`/api/v1/books/${bookId}/pages/0$`);
+  const fulfillLegacy = async (route: Route) => {
+    if (route.request().method() === 'GET') {
+      await route.fulfill({
+        status: 409,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: { code: 'legacy_pdf_background', message: '旧形式の本です。削除して取り込み直してください' } }),
+      });
+      return;
+    }
+    await route.continue();
+  };
+  await page.route(pagePattern, fulfillLegacy);
+  await page.locator(`.book-card[data-book-id="${bookId}"] .book-card-link`).click();
+  await page.waitForURL(new RegExp(`#/doc/${bookId}/0$`));
+  await expect(page.locator('#legacy-delete-book')).toBeVisible();
+  await expect(page.locator('.legacy-viewer-message')).toContainText('旧形式の本です。削除して取り込み直してください');
+  await page.click('#legacy-delete-book');
+  await expect(page.locator('#upload-button')).toBeVisible();
+  await expect(page.locator(`.book-card[data-book-id="${bookId}"]`)).toHaveCount(0);
+  const consistency = await cacheConsistency(page);
+  expect(consistency.match).toBe(true);
+  expect(consistency.metaPages).toBe(0);
+  expect(consistency.actualKeys).toEqual([]);
+  await page.unroute(pagePattern, fulfillLegacy);
+});

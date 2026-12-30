@@ -262,5 +262,27 @@ test('context menu stays inside viewport near bottom/right edges and on long pre
   expect(longPressRect.bottom).toBeLessThanOrEqual(longPressRect.vh + 1);
   await page.keyboard.press('Escape');
 
+  // A second long-press at a different position with slight finger jitter still opens the menu.
+  await card.dispatchEvent('pointerdown', {
+    bubbles: true, cancelable: true, pointerType: 'touch', pointerId: 9, isPrimary: true,
+    clientX: 160, clientY: 420,
+  });
+  await page.waitForTimeout(100);
+  await card.dispatchEvent('pointermove', {
+    bubbles: true, cancelable: true, pointerType: 'touch', pointerId: 9, isPrimary: true,
+    clientX: 162, clientY: 421,
+  });
+  await page.waitForTimeout(500);
+  await expect(menu).toBeVisible();
+  const secondRect = await menu.evaluate((el) => {
+    const r = el.getBoundingClientRect();
+    return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, vw: window.innerWidth, vh: window.innerHeight };
+  });
+  expect(secondRect.left).toBeGreaterThanOrEqual(0);
+  expect(secondRect.right).toBeLessThanOrEqual(secondRect.vw + 1);
+  expect(secondRect.top).toBeGreaterThanOrEqual(0);
+  expect(secondRect.bottom).toBeLessThanOrEqual(secondRect.vh + 1);
+  await page.keyboard.press('Escape');
+
   await page.request.delete(`${BASE_URL}/api/v1/books/${encodeURIComponent(bookId)}`);
 });

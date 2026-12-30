@@ -1162,40 +1162,49 @@ async function renderLibrary() {
     const bookId = card.getAttribute('data-book-id');
     const getBook = () => state.books.find((b) => b.id === bookId);
     const menuBtn = card.querySelector('.book-menu-btn');
-    let longPressTimer = 0;
+    let longPressGesture = null;
+    let longPressSeq = 0;
     let suppressClickUntil = 0;
-    const cancelLongPress = () => {
-      if (longPressTimer) {
-        clearTimeout(longPressTimer);
-        longPressTimer = 0;
-      }
+    const endLongPress = (gesture = null) => {
+      if (!longPressGesture) return;
+      if (gesture && longPressGesture !== gesture) return;
+      const current = longPressGesture;
+      longPressGesture = null;
+      if (current.timer) clearTimeout(current.timer);
+      current.controller.abort();
     };
     card.addEventListener('contextmenu', (ev) => {
       const book = getBook();
       if (!book) return;
       ev.preventDefault();
-      cancelLongPress();
+      endLongPress();
       openContextMenu(book, { x: ev.clientX, y: ev.clientY, anchorEl: menuBtn });
     });
     card.addEventListener('pointerdown', (ev) => {
       if (ev.pointerType !== 'touch' && ev.pointerType !== 'pen') return;
       const book = getBook();
       if (!book) return;
+      endLongPress();
       const startX = ev.clientX;
       const startY = ev.clientY;
-      cancelLongPress();
-      longPressTimer = setTimeout(() => {
-        longPressTimer = 0;
+      const controller = new AbortController();
+      const gesture = { id: ++longPressSeq, controller, timer: 0, startX, startY };
+      longPressGesture = gesture;
+      gesture.timer = setTimeout(() => {
+        if (longPressGesture !== gesture) return;
+        longPressGesture = null;
+        gesture.controller.abort();
         suppressClickUntil = Date.now() + 700;
         openContextMenu(book, { x: startX, y: startY, anchorEl: menuBtn });
       }, 500);
-      const cancel = (moveEv) => {
-        if (moveEv && Math.hypot(moveEv.clientX - startX, moveEv.clientY - startY) > 10) cancelLongPress();
-      };
-      card.addEventListener('pointermove', cancel, { passive: true });
-      card.addEventListener('pointerup', cancelLongPress, { once: true });
-      card.addEventListener('pointercancel', cancelLongPress, { once: true });
-      card.addEventListener('pointerleave', cancelLongPress, { once: true });
+      const signal = controller.signal;
+      card.addEventListener('pointermove', (moveEv) => {
+        if (longPressGesture !== gesture) return;
+        if (Math.hypot(moveEv.clientX - startX, moveEv.clientY - startY) > 10) endLongPress(gesture);
+      }, { passive: true, signal });
+      card.addEventListener('pointerup', () => endLongPress(gesture), { signal });
+      card.addEventListener('pointercancel', () => endLongPress(gesture), { signal });
+      card.addEventListener('pointerleave', () => endLongPress(gesture), { signal });
     });
     card.addEventListener('click', (ev) => {
       if (Date.now() < suppressClickUntil) {
@@ -1332,14 +1341,14 @@ function openContextMenu(book, opts = {}) {
     } else if (action === 'export') {
       openExportModal(book);
     } else if (action === 'cache-low') {
-      void ensureBookPageCache(book.id, book.title, book.page_count, 'low');
+      void ensureBookPageCache(book.id, book.title, book.page_count, 'low', { notifyCached: true });
     } else if (action === 'cache-high') {
       openConfirmModal({
         title: '高画質をすべてキャッシュ',
         message: `「${book.title}」の全 ${book.page_count} ページを高画質（w=1600）でキャッシュします。容量を多く使います。よろしいですか？`,
         confirmLabel: 'キャッシュする',
         onConfirm: async () => {
-          void ensureBookPageCache(book.id, book.title, book.page_count, 'high');
+          void ensureBookPageCache(book.id, book.title, book.page_count, 'high', { notifyCached: true });
         },
       });
     } else if (action === 'delete') {
@@ -1348,8 +1357,7 @@ function openContextMenu(book, opts = {}) {
         message: `「${book.title}」を削除しますか？この操作は取り消せません。`,
         confirmLabel: '削除する',
         onConfirm: async () => {
-          await api(`/api/v1/books/${encodeURIComponent(book.id)}`, { method: 'DELETE' });
-          await deleteBookLowResCache(book.id, { notify: false });
+          await deleteBookAndLocalData(book.id);
           state.books = state.books.filter((b) => b.id !== book.id);
           state.hits = state.hits.filter((h) => h.book_id !== book.id);
           await renderLibrary();
@@ -2094,7 +2102,7 @@ function toggleNotificationPanel() {
 }
 
 function updateCacheJobNotification(info) {
-  const id = `cache-job:${info.jobId}`;
+  const id = `cache-job:${info.bookId}:${info.quality}`;
   if (dismissedNotificationIds.has(id)) return;
   const label = CACHE_QUALITY_LABEL[info.quality] || info.quality || '';
   const total = Math.max(0, Number(info.totalPages) || 0);
@@ -2530,6 +2538,16 @@ async function deleteBookLowResCache(bookId, { notify = true } = {}) {
   return withCacheTransaction(bookId, () => deleteBookCacheLocked(bookId, { notify }));
 }
 
+async function deleteBookAndLocalData(bookId) {
+  await api(`/api/v1/books/${encodeURIComponent(bookId)}`, { method: 'DELETE' });
+  try {
+    await deleteBookLowResCache(bookId, { notify: false });
+  } finally {
+    removeCacheJobNotifications(bookId);
+    removeOpenBook(bookId);
+  }
+}
+
 function totalCacheBytes() {
   const meta = loadLowResMeta();
   return Object.values(meta.books).reduce((sum, book) => sum + (Number(book.totalBytes) || 0), 0);
@@ -2824,7 +2842,7 @@ function cancelPageCacheJob(bookId, quality = 'low') {
 }
 
 let cacheJobSeq = 0;
-function ensureBookPageCache(bookId, title = '', totalPages = 0, quality = 'low', { onProgress } = {}) {
+function ensureBookPageCache(bookId, title = '', totalPages = 0, quality = 'low', { onProgress, notifyCached = false } = {}) {
   if (!bookId || !(totalPages > 0)) return Promise.resolve();
   const jobKey = `${bookId}:${quality}`;
   const existing = lowResJobs.get(jobKey);
@@ -2846,6 +2864,23 @@ function ensureBookPageCache(bookId, title = '', totalPages = 0, quality = 'low'
     if (!Object.prototype.hasOwnProperty.call(existingPages, page)) queue.push(page);
   }
   const initialCached = totalPages - queue.length;
+  const cacheNotificationId = `cache-job:${bookId}:${quality}`;
+  if (!queue.length) {
+    const snapshot = {
+      bookId, quality, title, totalPages, initialCached,
+      cached: totalPages, failed: 0, done: true, cancelled: false,
+      jobId: `${jobKey}:noop`,
+    };
+    if (notifyCached) {
+      dismissedNotificationIds.delete(cacheNotificationId);
+      updateCacheJobNotification(snapshot);
+    }
+    if (onProgress) {
+      try { onProgress(snapshot); } catch { /* ignore progress callback errors */ }
+    }
+    return Promise.resolve();
+  }
+  dismissedNotificationIds.delete(cacheNotificationId);
   const job = {
     controller,
     promise: null,
@@ -3165,9 +3200,7 @@ async function renderViewer(bookId, page) {
       bindTopbar();
       document.getElementById('legacy-delete-book')?.addEventListener('click', async () => {
         try {
-          await api(`/api/v1/books/${encodeURIComponent(bookId)}`, { method: 'DELETE' });
-          removeOpenBook(bookId);
-          removeCacheJobNotifications(bookId);
+          await deleteBookAndLocalData(bookId);
           location.hash = '#/';
         } catch (err) {
           alert(`削除に失敗しました: ${err.message || err}`);

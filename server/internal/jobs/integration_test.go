@@ -165,13 +165,13 @@ func TestIntegrationWorkerImportExport(t *testing.T) {
 	if book.CoverPath != pageKey {
 		t.Fatalf("cover=%q want page image %q", book.CoverPath, pageKey)
 	}
-	// No legacy PDF migration jobs are created for a new image-based import.
-	var migrationJobs int
-	if err := store.Pool().QueryRow(ctx, `SELECT count(*) FROM jobs WHERE kind='migrate_pdf'`).Scan(&migrationJobs); err != nil {
+	// A normal import creates only its own job and no extra background jobs.
+	var extraJobs int
+	if err := store.Pool().QueryRow(ctx, `SELECT count(*) FROM jobs WHERE id <> $1::uuid`, jobID).Scan(&extraJobs); err != nil {
 		t.Fatal(err)
 	}
-	if migrationJobs != 0 {
-		t.Fatalf("unexpected migration jobs=%d", migrationJobs)
+	if extraJobs != 0 {
+		t.Fatalf("unexpected extra jobs after import=%d", extraJobs)
 	}
 	hits, err := search.NewPG(store.Pool()).Search(ctx, search.Query{Query: "Integration Hello", Limit: 10})
 	if err != nil || len(hits) != 1 || hits[0].BookID != bookID {
