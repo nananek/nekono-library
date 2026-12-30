@@ -199,6 +199,9 @@ test.describe('M1 browser E2E', () => {
     await expect(page.locator('#settings-panel-license')).toBeHidden();
     const defaultFontSelect = page.locator('#settings-default-text-font');
     await expect(defaultFontSelect).toBeVisible();
+    await expect(defaultFontSelect.locator('option')).toHaveText(['Noto Sans', 'Noto Serif', 'M PLUS Rounded 1c']);
+    await defaultFontSelect.selectOption('rounded');
+    expect(await page.evaluate(() => localStorage.getItem('nekono-default-text-font'))).toBe('rounded');
     await defaultFontSelect.selectOption('serif');
     expect(await page.evaluate(() => localStorage.getItem('nekono-default-text-font'))).toBe('serif');
     // Tab keyboard navigation: general -> passkeys -> license.
@@ -217,18 +220,23 @@ test.describe('M1 browser E2E', () => {
     const licenseDetails = page.locator('#settings-panel-license');
     await expect(licenseDetails).toContainText('Noto Sans JP');
     await expect(licenseDetails).toContainText('Noto Serif JP');
+    await expect(licenseDetails).toContainText('M PLUS Rounded 1c');
     await expect(licenseDetails).toContainText('SIL Open Font License 1.1');
     await expect(licenseDetails).toContainText('AGPL-3.0');
     await expect(licenseDetails.locator('a[href="/fonts/OFL-NotoSansJP.txt"]')).toBeVisible();
     await expect(licenseDetails.locator('a[href="/fonts/OFL-NotoSerifJP.txt"]')).toBeVisible();
+    await expect(licenseDetails.locator('a[href="/fonts/OFL-MPLUSRounded1c.txt"]')).toBeVisible();
     await expect(licenseDetails.locator('a[href="https://github.com/nananek/nekono-library"]')).toBeVisible();
     const notoSansLicense = licenseDetails.locator('#license-noto-sans');
     const notoSerifLicense = licenseDetails.locator('#license-noto-serif');
+    const mplusRoundedLicense = licenseDetails.locator('#license-mplus-rounded');
     const agplLicense = licenseDetails.locator('#license-agpl');
     await expect(notoSansLicense).toContainText('SIL OPEN FONT LICENSE Version 1.1');
     await expect(notoSansLicense).toContainText('Copyright 2014-2021 Adobe');
     await expect(notoSerifLicense).toContainText('SIL OPEN FONT LICENSE Version 1.1');
     await expect(notoSerifLicense).toContainText('Copyright 2012 Google Inc.');
+    await expect(mplusRoundedLicense).toContainText('SIL OPEN FONT LICENSE Version 1.1');
+    await expect(mplusRoundedLicense).toContainText('Copyright 2021 The M+ FONTS Project Authors');
     await expect(agplLicense).toContainText('GNU AFFERO GENERAL PUBLIC LICENSE');
     await expect(agplLicense).toContainText('Version 3, 19 November 2007');
     await expect(notoSansLicense).toContainText('DISCLAIMER');
@@ -241,7 +249,7 @@ test.describe('M1 browser E2E', () => {
       clientHeight: el.clientHeight,
       textLength: el.textContent?.length || 0,
     })));
-    expect(licenseLayout).toHaveLength(3);
+    expect(licenseLayout).toHaveLength(4);
     for (const box of licenseLayout) {
       expect(box.overflowY).toBe('visible');
       expect(box.maxHeight).toBe('none');
@@ -254,7 +262,7 @@ test.describe('M1 browser E2E', () => {
       rects: el.getClientRects().length,
       height: el.getBoundingClientRect().height,
     })));
-    expect(licenseMetaLinks.length).toBeGreaterThanOrEqual(8);
+    expect(licenseMetaLinks.length).toBeGreaterThanOrEqual(11);
     for (const link of licenseMetaLinks) {
       expect(link.whiteSpace, link.text).toBe('nowrap');
       expect(link.rects, link.text).toBeLessThanOrEqual(1);
@@ -793,6 +801,7 @@ test.describe('M1 browser E2E', () => {
     await expect(page.locator('#annot-text-size-control')).toBeVisible();
     await expect(page.locator('#annot-drawing')).toHaveCSS('cursor', 'text');
     await expect(page.locator('#annot-font-family')).toHaveValue('serif');
+    await expect(page.locator('#annot-font-family option')).toHaveText(['Noto Sans', 'Noto Serif', 'M PLUS Rounded 1c']);
     await page.fill('#annot-font-size', '18');
     await page.selectOption('#annot-font-align', 'center');
     await page.locator('#annot-text-toolbar-color').evaluate((el: HTMLInputElement) => {
@@ -838,7 +847,8 @@ test.describe('M1 browser E2E', () => {
     await page.mouse.click(box2!.x + box2!.width / 2, box2!.y + box2!.height / 2);
     await expect(inlineEditor).toBeVisible();
     await expect(inlineEditor).toHaveValue('E2E 注釈テキスト');
-    await page.selectOption('#annot-font-family', 'sans');
+    await page.selectOption('#annot-font-family', 'rounded');
+    await expect.poll(() => inlineEditor.evaluate((el) => getComputedStyle(el).fontFamily)).toContain('M PLUS Rounded 1c');
     await page.fill('#text-inline-editor', 'E2E 注釈テキスト 編集');
     opsPromise = waitOpsResponse(page);
     await page.click('.viewer-side-head h2');
@@ -869,7 +879,7 @@ test.describe('M1 browser E2E', () => {
     const textEl = textSnapshot.elements.find((el: any) => el.type === 'text');
     expect(textEl).toBeTruthy();
     expect(textEl.text).toBe('E2E 注釈テキスト 編集');
-    expect(textEl.font).toBe('sans');
+    expect(textEl.font).toBe('rounded');
     expect(textEl.font_size).toBe(18);
     expect(textEl.align).toBe('center');
     expect(textEl.color[0]).toBeCloseTo(0xa3 / 255, 2);

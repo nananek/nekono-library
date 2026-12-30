@@ -555,6 +555,7 @@ async function renderSettings() {
             <select id="settings-default-text-font" style="max-width:260px">
               <option value="sans">Noto Sans</option>
               <option value="serif">Noto Serif</option>
+              <option value="rounded">M PLUS Rounded 1c</option>
             </select>
             <label class="checkbox-row" for="settings-stylus-priority">
               <input id="settings-stylus-priority" type="checkbox" ${loadStylusPriority() ? 'checked' : ''}>
@@ -696,6 +697,18 @@ async function renderSettings() {
                 </div>
               </div>
               <pre class="license-text" id="license-noto-serif" data-license-url="/licenses/OFL-NotoSerifJP.txt" tabindex="0" aria-label="Noto Serif JP の SIL Open Font License 1.1 全文">読み込み中…</pre>
+            </section>
+            <section class="license-section" aria-labelledby="license-mplus-rounded-heading">
+              <h4 id="license-mplus-rounded-heading">M PLUS Rounded 1c</h4>
+              <div class="license-meta">
+                <div class="license-meta-info">Copyright 2021 The M+ FONTS Project Authors (https://github.com/coz-m/MPLUS_FONTS) · SIL Open Font License 1.1</div>
+                <div class="license-meta-links">
+                  <a href="https://github.com/coz-m/MPLUS_FONTS/blob/eb604901d6f04b6f7f2a84b0378c58df84a9dba6/OFL.txt" target="_blank" rel="noopener noreferrer">元ファイル</a>
+                  <a href="/licenses/OFL-MPLUSRounded1c.txt" target="_blank" rel="noopener">OFL-MPLUSRounded1c.txt</a>
+                  <a href="/fonts/OFL-MPLUSRounded1c.txt" target="_blank" rel="noopener">イメージ同梱</a>
+                </div>
+              </div>
+              <pre class="license-text" id="license-mplus-rounded" data-license-url="/licenses/OFL-MPLUSRounded1c.txt" tabindex="0" aria-label="M PLUS Rounded 1c の SIL Open Font License 1.1 全文">読み込み中…</pre>
             </section>
             <section class="license-section" aria-labelledby="license-agpl-heading">
               <h4 id="license-agpl-heading">nekono-library</h4>
@@ -1932,12 +1945,16 @@ function removeOpenBook(id) {
 const TEXT_FONT_KEY = 'nekono-default-text-font';
 const STYLUS_PRIORITY_KEY = 'nekono-stylus-priority';
 
+function normalizeDefaultTextFont(font) {
+  return font === 'serif' || font === 'rounded' ? font : 'sans';
+}
+
 function loadDefaultTextFont() {
-  try { return localStorage.getItem(TEXT_FONT_KEY) === 'serif' ? 'serif' : 'sans'; } catch { return 'sans'; }
+  try { return normalizeDefaultTextFont(localStorage.getItem(TEXT_FONT_KEY)); } catch { return 'sans'; }
 }
 
 function saveDefaultTextFont(font) {
-  try { localStorage.setItem(TEXT_FONT_KEY, font === 'serif' ? 'serif' : 'sans'); } catch { /* storage can be unavailable */ }
+  try { localStorage.setItem(TEXT_FONT_KEY, normalizeDefaultTextFont(font)); } catch { /* storage can be unavailable */ }
 }
 
 function loadStylusPriority() {
@@ -3845,6 +3862,7 @@ async function renderViewer(bookId, page) {
               <select id="annot-font-family" aria-label="フォント" title="フォント">
                 <option value="sans">Noto Sans</option>
                 <option value="serif">Noto Serif</option>
+                <option value="rounded">M PLUS Rounded 1c</option>
               </select>
               <input id="annot-font-size" type="number" min="4" max="200" step="0.5" value="16" aria-label="文字サイズ" title="文字サイズ">
               <span class="annot-unit" aria-hidden="true">pt</span>

@@ -70,6 +70,16 @@ func TestValidateElementTextAndImage(t *testing.T) {
 	if err != nil || kind != "text" || !strings.Contains(string(canonical), `"font":"serif"`) {
 		t.Fatalf("serif text kind=%q err=%v canonical=%s", kind, err, canonical)
 	}
+	roundedText := json.RawMessage(`{"id":"` + textID + `","type":"text","frame":[10,20,100,30],"text":"本文","font":"rounded","font_size":10,"color":[0,0,0,1]}`)
+	kind, canonical, err = ValidateElement(roundedText, textID)
+	if err != nil || kind != "text" || !strings.Contains(string(canonical), `"font":"rounded"`) {
+		t.Fatalf("rounded text kind=%q err=%v canonical=%s", kind, err, canonical)
+	}
+	emptyFont := json.RawMessage(`{"id":"` + textID + `","type":"text","frame":[10,20,100,30],"text":"本文","font":"","font_size":10,"color":[0,0,0,1]}`)
+	kind, canonical, err = ValidateElement(emptyFont, textID)
+	if err != nil || kind != "text" || !strings.Contains(string(canonical), `"font":"sans"`) {
+		t.Fatalf("empty font kind=%q err=%v canonical=%s", kind, err, canonical)
+	}
 
 	imgID := uuid.NewString()
 	att := strings.Repeat("AB", 32)

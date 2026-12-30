@@ -1066,6 +1066,15 @@ func TestGoodNotesTextStyleColorsAlignmentAndFonts(t *testing.T) {
 			wantSize:  24.0 / 2.0 * 6.0 / 11.0,
 			wantColor: [4]float64{0, 0, 0, 1},
 		},
+		{
+			name:      "rounded font",
+			rtf:       `{\rtf1\ansi{\fonttbl\f0\fnil HiraMaruProN-W4;}\f0\fs24 丸}`,
+			wantText:  "丸",
+			wantFont:  "rounded",
+			wantAlign: "left",
+			wantSize:  24.0 / 2.0 * 6.0 / 11.0,
+			wantColor: [4]float64{0, 0, 0, 1},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1081,6 +1090,13 @@ func TestGoodNotesTextStyleColorsAlignmentAndFonts(t *testing.T) {
 		"ヒラギノ明朝":                    "serif",
 		"Times New Roman":           "serif",
 		"Noto Serif JP":             "serif",
+		"HiraMaru":                  "rounded",
+		"HiraMaruProN-W4":           "rounded",
+		"Hiragino Maru Gothic ProN": "rounded",
+		"ヒラギノ丸ゴ ProN":               "rounded",
+		"丸ゴシック":                     "rounded",
+		"M PLUS Rounded 1c":         "rounded",
+		"Noto Sans JP":              "sans",
 		"Helvetica":                 "sans",
 		"Hiragino Sans":             "sans",
 		"Hiragino Kaku Gothic ProN": "sans",
