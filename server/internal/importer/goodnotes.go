@@ -1626,7 +1626,7 @@ func rtfFontFamily(name string) string {
 		"mincho", "hiramin", "hiragino min", "yu min", "yumin", "ms mincho",
 		"ms pmincho", "serif", "times", "georgia", "cambria", "garamond",
 		"palatino", "book antiqua", "bookman", "century schoolbook", "batang",
-		"simsun", "songti", "source han serif", "noto serif", "roman",
+		"simsun", "songti", "source han serif", "noto serif", "roman", "明朝",
 	}
 	for _, marker := range serifMarkers {
 		if strings.Contains(lower, marker) {
