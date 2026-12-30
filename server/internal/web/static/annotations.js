@@ -870,8 +870,10 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
     const pixelW = Math.max(1, Math.round(w * dpr));
     const pixelH = Math.max(1, Math.round(h * dpr));
     for (const canvas of [committedCanvas, drawingCanvas]) {
-      canvas.width = pixelW;
-      canvas.height = pixelH;
+      if (canvas.width !== pixelW || canvas.height !== pixelH) {
+        canvas.width = pixelW;
+        canvas.height = pixelH;
+      }
       canvas.dataset.ready = '1';
     }
     redrawCommitted();

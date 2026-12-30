@@ -4,6 +4,34 @@ const root = document.getElementById('app');
 let currentAnnotationEditor = null;
 let currentViewerUiAbort = null;
 
+const INPUT_STALL_THRESHOLD_MS = 150;
+const INPUT_STALL_DRAIN_MS = 120;
+const INPUT_STALL_HEARTBEAT_MS = 40;
+let inputStallLastBeat = 0;
+let inputStallDetectedAt = -1e9;
+
+function startInputStallHeartbeat() {
+  inputStallLastBeat = performance.now();
+  window.setInterval(() => {
+    const now = performance.now();
+    if (now - inputStallLastBeat > INPUT_STALL_THRESHOLD_MS) inputStallDetectedAt = now;
+    inputStallLastBeat = now;
+  }, INPUT_STALL_HEARTBEAT_MS);
+}
+
+function acceptInputEvent(ev) {
+  const now = performance.now();
+  if (inputStallLastBeat > 0 && now - inputStallLastBeat > INPUT_STALL_THRESHOLD_MS) return false;
+  if (now - inputStallDetectedAt < INPUT_STALL_DRAIN_MS) return false;
+  const ts = Number(ev?.timeStamp);
+  if (Number.isFinite(ts) && ts > 0) {
+    const lag = now - ts;
+    if (lag > INPUT_STALL_THRESHOLD_MS && lag < 60000) return false;
+  }
+  inputStallLastBeat = now;
+  return true;
+}
+
 function destroyAnnotationEditor() {
   if (!currentAnnotationEditor) return;
   currentAnnotationEditor.destroy();
@@ -382,6 +410,7 @@ async function route() {
     currentViewerUiAbort?.abort();
     currentViewerUiAbort = null;
     viewerShell = null;
+    clearHighResDecodedCache();
   }
   if (r.name !== 'viewer') {
     clearPageDataCache();
@@ -2905,6 +2934,131 @@ function releaseLowResObjectUrl(url) {
   }
 }
 
+const highResDecodedCache = new Map();
+const highResCachedImages = new WeakSet();
+const highResCacheStats = {
+  hits: 0,
+  misses: 0,
+  decodes: 0,
+  evictions: 0,
+  lowSkips: 0,
+  bytes: 0,
+  maxPages: 0,
+  maxBytes: 0,
+  deviceMemory: null,
+};
+window.__nekonoHighResCache = {
+  stats: () => ({ ...highResCacheStats, entries: highResDecodedCache.size }),
+  clear: () => clearHighResDecodedCache(),
+};
+
+function highResCacheKey(bookId, page) {
+  return `${bookId}:${page}`;
+}
+
+function highResCacheLimits() {
+  let deviceMemory = null;
+  try {
+    const raw = Number(navigator.deviceMemory);
+    if (Number.isFinite(raw) && raw > 0) deviceMemory = raw;
+  } catch { /* deviceMemory can be unavailable */ }
+  let maxPages = 24;
+  if (deviceMemory !== null) {
+    if (deviceMemory <= 1) maxPages = 6;
+    else if (deviceMemory <= 2) maxPages = 8;
+    else if (deviceMemory <= 4) maxPages = 12;
+    else if (deviceMemory >= 16) maxPages = 28;
+  }
+  return { maxPages, maxBytes: maxPages * 16 * 1024 * 1024, deviceMemory };
+}
+
+function updateHighResCacheStats() {
+  const limits = highResCacheLimits();
+  let bytes = 0;
+  for (const entry of highResDecodedCache.values()) bytes += entry.bytes;
+  highResCacheStats.bytes = bytes;
+  highResCacheStats.maxPages = limits.maxPages;
+  highResCacheStats.maxBytes = limits.maxBytes;
+  highResCacheStats.deviceMemory = limits.deviceMemory;
+}
+
+function hasHighResDecodedPage(bookId, page) {
+  return highResDecodedCache.has(highResCacheKey(bookId, page));
+}
+
+function hasHighResPageAvailable(bookId, page) {
+  return hasHighResDecodedPage(bookId, page) || isPageInCacheMeta(bookId, 'high', page);
+}
+
+function takeHighResDecodedPage(bookId, page) {
+  const key = highResCacheKey(bookId, page);
+  const entry = highResDecodedCache.get(key);
+  if (!entry) return null;
+  highResDecodedCache.delete(key);
+  entry.lastUsed = Date.now();
+  highResDecodedCache.set(key, entry);
+  highResCacheStats.hits++;
+  updateHighResCacheStats();
+  return entry;
+}
+
+function releaseHighResObjectUrl(url) {
+  if (!url) return;
+  try { URL.revokeObjectURL(url); } catch { /* ignore */ }
+}
+
+function storeHighResDecodedPage(bookId, page, img, objectUrl) {
+  const key = highResCacheKey(bookId, page);
+  const existing = highResDecodedCache.get(key);
+  if (existing) {
+    highResDecodedCache.delete(key);
+    if (existing.objectUrl !== objectUrl) releaseHighResObjectUrl(existing.objectUrl);
+  }
+  const width = Number(img.naturalWidth) || 0;
+  const height = Number(img.naturalHeight) || 0;
+  const bytes = Math.max(0, width * height * 4);
+  const limits = highResCacheLimits();
+  let totalBytes = 0;
+  for (const entry of highResDecodedCache.values()) totalBytes += entry.bytes;
+  const activeImage = document.getElementById('page-image');
+  while (highResDecodedCache.size > 0 && (highResDecodedCache.size + 1 > limits.maxPages || totalBytes + bytes > limits.maxBytes)) {
+    let victimKey = null;
+    for (const [candidateKey, candidate] of highResDecodedCache) {
+      if (candidate.img === activeImage) continue;
+      victimKey = candidateKey;
+      break;
+    }
+    if (!victimKey) break;
+    const victim = highResDecodedCache.get(victimKey);
+    highResDecodedCache.delete(victimKey);
+    totalBytes -= victim.bytes;
+    highResCacheStats.evictions++;
+    releaseHighResObjectUrl(victim.objectUrl);
+  }
+  highResCachedImages.add(img);
+  highResDecodedCache.set(key, { img, objectUrl, bytes, lastUsed: Date.now() });
+  highResCacheStats.decodes++;
+  updateHighResCacheStats();
+}
+
+function clearHighResDecodedCache() {
+  for (const entry of highResDecodedCache.values()) {
+    releaseHighResObjectUrl(entry.objectUrl);
+  }
+  highResDecodedCache.clear();
+  highResCacheStats.hits = 0;
+  highResCacheStats.misses = 0;
+  highResCacheStats.decodes = 0;
+  highResCacheStats.evictions = 0;
+  highResCacheStats.lowSkips = 0;
+  updateHighResCacheStats();
+}
+
+window.addEventListener('pagehide', clearHighResDecodedCache);
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') clearHighResDecodedCache();
+});
+
 function delayWithSignal(ms, signal) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
@@ -3271,9 +3425,30 @@ function cancelReader(reader) {
   } catch { /* ignore */ }
 }
 
-function startHighResPreload(bookId, page, signal, { delayMs = HIGH_RES_PRELOAD_DELAY_MS } = {}) {
+function startHighResPreload(bookId, page, signal, { delayMs } = {}) {
   const highUrl = `/api/v1/books/${encodeURIComponent(bookId)}/pages/${page}/image?w=1600`;
   const seq = ++highResPreloadSeq;
+  const cached = signal?.aborted ? null : takeHighResDecodedPage(bookId, page);
+  if (cached) {
+    return {
+      img: cached.img,
+      ready: Promise.resolve('loaded'),
+      state: () => 'loaded',
+      url: highUrl,
+      getObjectUrl: () => cached.objectUrl,
+      abort: () => {},
+      releaseObjectUrl: () => {},
+      cached: true,
+      decoded: true,
+      highOnly: true,
+    };
+  }
+  highResCacheStats.misses++;
+  updateHighResCacheStats();
+  const highCachedInStorage = isPageInCacheMeta(bookId, 'high', page);
+  const effectiveDelayMs = delayMs === undefined
+    ? (highCachedInStorage ? 0 : HIGH_RES_PRELOAD_DELAY_MS)
+    : delayMs;
   const img = new Image();
   img.decoding = 'async';
   img.alt = `ページ ${page + 1}`;
@@ -3281,6 +3456,7 @@ function startHighResPreload(bookId, page, signal, { delayMs = HIGH_RES_PRELOAD_
   img.setAttribute('fetchpriority', 'high');
   let state = 'pending';
   let objectUrl = null;
+  let storedInCache = false;
   let timer = 0;
   let fetchController = null;
   let reader = null;
@@ -3315,29 +3491,36 @@ function startHighResPreload(bookId, page, signal, { delayMs = HIGH_RES_PRELOAD_
   onAbort = () => {
     cancelInFlight();
     if (state === 'pending') {
-      if (objectUrl) {
-        releaseLowResObjectUrl(objectUrl);
+      if (objectUrl && !storedInCache) {
+        releaseHighResObjectUrl(objectUrl);
         objectUrl = null;
       }
       settle('aborted');
     }
   };
   img.addEventListener('load', () => {
-    if (isStale()) {
-      if (state === 'pending') {
-        if (objectUrl) {
-          releaseLowResObjectUrl(objectUrl);
+    if (state !== 'pending') return;
+    const finalize = () => {
+      if (state !== 'pending') return;
+      if (isStale()) {
+        if (objectUrl && !storedInCache) {
+          releaseHighResObjectUrl(objectUrl);
           objectUrl = null;
         }
         settle('aborted');
+        return;
       }
-      return;
-    }
-    settle('loaded');
+      storeHighResDecodedPage(bookId, page, img, objectUrl);
+      storedInCache = true;
+      handle.decoded = true;
+      settle('loaded');
+    };
+    if (typeof img.decode === 'function') img.decode().then(finalize, finalize);
+    else finalize();
   }, { once: true });
   img.addEventListener('error', () => {
-    if (state === 'pending' && objectUrl) {
-      releaseLowResObjectUrl(objectUrl);
+    if (state === 'pending' && objectUrl && !storedInCache) {
+      releaseHighResObjectUrl(objectUrl);
       objectUrl = null;
     }
     settle(isStale() ? 'aborted' : 'failed');
@@ -3360,7 +3543,7 @@ function startHighResPreload(bookId, page, signal, { delayMs = HIGH_RES_PRELOAD_
         settle('aborted');
         return;
       }
-      objectUrl = createLowResObjectUrl(blob);
+      objectUrl = URL.createObjectURL(blob);
     } else {
       fetchController = new AbortController();
       try {
@@ -3394,15 +3577,15 @@ function startHighResPreload(bookId, page, signal, { delayMs = HIGH_RES_PRELOAD_
         if (!total) throw new Error('empty page image');
         const contentType = res.headers.get('content-type') || 'image/jpeg';
         blob = new Blob(chunks, { type: contentType });
-        objectUrl = createLowResObjectUrl(blob);
+        objectUrl = URL.createObjectURL(blob);
       } catch (e) {
         if (reader) {
           cancelReader(reader);
           reader = null;
         }
         fetchController = null;
-        if (objectUrl) {
-          releaseLowResObjectUrl(objectUrl);
+        if (objectUrl && !storedInCache) {
+          releaseHighResObjectUrl(objectUrl);
           objectUrl = null;
         }
         if (e?.name === 'AbortError' || isStale()) {
@@ -3414,8 +3597,8 @@ function startHighResPreload(bookId, page, signal, { delayMs = HIGH_RES_PRELOAD_
       }
     }
     if (isStale()) {
-      if (objectUrl) {
-        releaseLowResObjectUrl(objectUrl);
+      if (objectUrl && !storedInCache) {
+        releaseHighResObjectUrl(objectUrl);
         objectUrl = null;
       }
       settle('aborted');
@@ -3431,18 +3614,22 @@ function startHighResPreload(bookId, page, signal, { delayMs = HIGH_RES_PRELOAD_
     getObjectUrl: () => objectUrl,
     abort: () => onAbort(),
     releaseObjectUrl: () => {
+      if (storedInCache) return;
       if (objectUrl) {
-        releaseLowResObjectUrl(objectUrl);
+        releaseHighResObjectUrl(objectUrl);
         objectUrl = null;
       }
     },
+    cached: false,
+    decoded: false,
+    highOnly: highCachedInStorage,
   };
   if (isStale()) {
     settle('aborted');
     return handle;
   }
   signal?.addEventListener('abort', onAbort, { once: true });
-  if (delayMs > 0) timer = window.setTimeout(() => { void run(); }, delayMs);
+  if (effectiveDelayMs > 0) timer = window.setTimeout(() => { void run(); }, effectiveDelayMs);
   else void run();
   return handle;
 }
@@ -3451,7 +3638,7 @@ function waitForFirstPageImage(lowPromise, highPreload, signal) {
   return new Promise((resolve) => {
     let settled = false;
     let lowResource = null;
-    let lowFailed = false;
+    let lowFailed = !lowPromise;
     let highState = 'pending';
     const finish = (value) => {
       if (settled) return;
@@ -3465,13 +3652,15 @@ function waitForFirstPageImage(lowPromise, highPreload, signal) {
       if (lowFailed && (highState === 'failed' || highState === 'aborted')) finish({ kind: 'error' });
     };
     highPreload.ready.then((state) => { highState = state; check(); });
-    lowPromise.then((resource) => {
-      lowResource = resource;
-      check();
-    }, () => {
-      lowFailed = true;
-      check();
-    });
+    if (lowPromise) {
+      lowPromise.then((resource) => {
+        lowResource = resource;
+        check();
+      }, () => {
+        lowFailed = true;
+        check();
+      });
+    }
     signal?.addEventListener('abort', () => finish({ kind: 'aborted' }), { once: true });
   });
 }
@@ -3803,14 +3992,27 @@ async function renderViewer(bookId, page) {
     window.dispatchEvent(new Event('resize'));
   });
   updateOutlineToggle();
-  document.getElementById('prev-btn')?.addEventListener('click', () => go(targetPage - 1));
-  document.getElementById('next-btn')?.addEventListener('click', () => go(targetPage + 1));
+  document.getElementById('prev-btn')?.addEventListener('click', (ev) => {
+    if (!acceptInputEvent(ev)) return;
+    go(targetPage - 1);
+  });
+  document.getElementById('next-btn')?.addEventListener('click', (ev) => {
+    if (!acceptInputEvent(ev)) return;
+    go(targetPage + 1);
+  });
   document.getElementById('page-input')?.addEventListener('change', (ev) => {
+    if (!acceptInputEvent(ev)) {
+      ev.target.value = String(targetPage + 1);
+      return;
+    }
     const n = parseInt(ev.target.value, 10) - 1;
     if (!Number.isNaN(n)) go(Math.max(0, Math.min(total - 1, n)));
   });
   document.querySelectorAll('.viewer-side [data-page]').forEach((el) => {
-    el.addEventListener('click', () => go(parseInt(el.getAttribute('data-page'), 10)));
+    el.addEventListener('click', (ev) => {
+      if (!acceptInputEvent(ev)) return;
+      go(parseInt(el.getAttribute('data-page'), 10));
+    });
   });
 
   // Fit page to the stage viewport and support zoom (buttons, ctrl+wheel, pinch, keys).
@@ -4068,8 +4270,13 @@ async function renderViewer(bookId, page) {
       }, BACKGROUND_CACHE_RESUME_DELAY_MS);
     };
     const active = () => !signal.aborted;
-    const lowPromise = options.lowPromise || getLowResPageResource(bookId, idx, { title: book.title, totalPages: total, signal });
     const highPreload = options.highPreload || startHighResPreload(bookId, idx, signal);
+    const highOnly = !!highPreload.highOnly;
+    let lowPromise = options.lowPromise || (highOnly ? null : getLowResPageResource(bookId, idx, { title: book.title, totalPages: total, signal }));
+    if (!lowPromise) {
+      highResCacheStats.lowSkips++;
+      updateHighResCacheStats();
+    }
     const finishLoading = () => {
       if (!loadingActive) return;
       loadingActive = false;
@@ -4134,6 +4341,7 @@ async function renderViewer(bookId, page) {
     };
 
     const prepareLow = async () => {
+      if (!lowPromise) return;
       let resource;
       try {
         resource = await lowPromise;
@@ -4175,6 +4383,10 @@ async function renderViewer(bookId, page) {
           currentImage.title = '高画質画像を読み込めませんでした';
         } else if (lowState === 'failed') {
           maybeShowError();
+        } else if (!lowPromise) {
+          lowPromise = getLowResPageResource(bookId, idx, { title: book.title, totalPages: total, signal });
+          lowPromise.catch(() => {});
+          void prepareLow();
         }
       }
       maybeReleaseBackgroundHold();
@@ -4185,7 +4397,9 @@ async function renderViewer(bookId, page) {
       const highImage = highPreload.img;
       if (highPreload.state() !== 'loaded') return;
       highState = 'loaded';
-      try { await highImage.decode(); } catch { /* load event already confirmed the image */ }
+      if (!highPreload.decoded) {
+        try { await highImage.decode(); } catch { /* load event already confirmed the image */ }
+      }
       if (!active() || highShown) return;
       if (highImage.naturalWidth < 1) {
         highState = 'pending';
@@ -4209,14 +4423,8 @@ async function renderViewer(bookId, page) {
       const oldLowUrl = lowObjectUrl || replaced.dataset.lowResObjectUrl || '';
       if (oldLowUrl) releaseLowResObjectUrl(oldLowUrl);
       delete replaced.dataset.lowResObjectUrl;
-      const highObjectUrl = highPreload.getObjectUrl?.() || '';
-      if (highObjectUrl) {
-        viewerBlobUrls.add(highObjectUrl);
-        highImage.dataset.lowResObjectUrl = highObjectUrl;
-      }
       currentImage = highImage;
       highShown = true;
-      void highImage.offsetWidth;
       highImage.classList.add('fade-in');
       notifyDisplayed();
     };
@@ -4240,7 +4448,7 @@ async function renderViewer(bookId, page) {
     } else {
       highPreload.ready.then(handleHighReady);
     }
-    void prepareLow();
+    if (lowPromise) void prepareLow();
 
     signal.addEventListener('abort', () => {
       releasePageBackgroundHold();
@@ -4273,6 +4481,16 @@ async function renderViewer(bookId, page) {
     if (stage) {
       stage.scrollLeft = 0;
       stage.scrollTop = 0;
+    }
+    const previousPageImage = document.getElementById('page-image');
+    if (previousPageImage && highResCachedImages.has(previousPageImage)) {
+      const placeholder = new Image();
+      placeholder.id = 'page-image';
+      placeholder.alt = `ページ ${idx + 1}`;
+      placeholder.decoding = 'async';
+      placeholder.setAttribute('decoding', 'async');
+      placeholder.setAttribute('fetchpriority', 'high');
+      previousPageImage.replaceWith(placeholder);
     }
     destroyAnnotationEditor();
     const initialTool = viewerShell?.bookId === bookId ? (viewerShell.tool || 'hand') : 'hand';
@@ -4332,8 +4550,9 @@ async function renderViewer(bookId, page) {
     };
     signal.addEventListener('abort', onLoadAbort, { once: true });
     try {
-      const lowPromise = getLowResPageResource(bookId, bounded, { title: book.title, totalPages: total, signal });
-      lowPromise.catch(() => {});
+      const highAvailable = hasHighResPageAvailable(bookId, bounded);
+      const lowPromise = highAvailable ? null : getLowResPageResource(bookId, bounded, { title: book.title, totalPages: total, signal });
+      lowPromise?.catch(() => {});
       highPreload = startHighResPreload(bookId, bounded, signal);
       const dataPromise = takePageData(bookId, bounded, signal);
       const [result, first] = await Promise.all([dataPromise, waitForFirstPageImage(lowPromise, highPreload, signal)]);
@@ -4374,6 +4593,11 @@ async function renderViewer(bookId, page) {
     if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
     const menu = document.getElementById('open-books-menu');
     if (menu && !menu.classList.contains('hidden')) return;
+    if (!['ArrowRight', 'PageDown', 'ArrowLeft', 'PageUp'].includes(ev.key)) return;
+    if (!acceptInputEvent(ev)) {
+      ev.preventDefault();
+      return;
+    }
     if (ev.key === 'ArrowRight' || ev.key === 'PageDown') go(targetPage + 1);
     if (ev.key === 'ArrowLeft' || ev.key === 'PageUp') go(targetPage - 1);
   }, { signal: viewerUiSignal });
@@ -4386,6 +4610,7 @@ window.addEventListener('hashchange', () => {
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' }).catch(() => {}));
 }
+startInputStallHeartbeat();
 boot();
 startVersionWatcher();
 void reconcileLowResCache();
