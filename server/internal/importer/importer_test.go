@@ -515,8 +515,10 @@ func TestParseGoodNotesSynthetic(t *testing.T) {
 	textPayload = append(textPayload, pbFieldBytes(3, gnFrame(110, 110, 110, 55))...)
 	textColor := pbFieldFixed32(1, 1.0)
 	textPayload = append(textPayload, pbFieldBytes(4, textColor)...)
-	textPayload = append(textPayload, pbFieldBytes(6, []byte(`{\rtf1\ansi Hello Note}`))...)
-	textPayload = append(textPayload, pbFieldFixed32(10, 12.0)...)
+	textRTF := `{\rtf1\ansi{\fonttbl\f0\fnil\fcharset0 Helvetica;}{\colortbl;\red0\green0\blue255;}\pard\f0\fs24\cf1 Hello Note}`
+	textPayload = append(textPayload, pbFieldBytes(6, []byte(textRTF))...)
+	textPayload = append(textPayload, pbFieldFixed32(10, 10.0)...)
+	textPayload = append(textPayload, pbFieldFixed32(27, 24.0)...)
 	textRecord := pbFieldBytes(8, textPayload)
 
 	notesData := pbDelimited(
@@ -624,8 +626,18 @@ func TestParseGoodNotesSynthetic(t *testing.T) {
 	}
 	txt := byKind["text"]
 	td := txt.Data.(map[string]any)
-	if td["type"] != "text" || td["text"] != "Hello Note" || td["font_size"].(float64) != 12 {
+	wantFontSize := 24.0 / 2.0 * 6.0 / 11.0
+	if td["type"] != "text" || td["text"] != "Hello Note" || td["font"] != "sans" {
 		t.Fatalf("text data=%+v", td)
+	}
+	if got := td["font_size"].(float64); math.Abs(got-wantFontSize) > 1e-6 {
+		t.Fatalf("text font_size=%v want %v (field10 must not be used)", got, wantFontSize)
+	}
+	if col := td["color"].([]float64); len(col) != 4 || col[0] != 0 || col[1] != 0 || col[2] != 1 || col[3] != 1 {
+		t.Fatalf("text color=%v", col)
+	}
+	if td["align"] != "left" {
+		t.Fatalf("text align=%v", td["align"])
 	}
 	tf := td["frame"].([]float64)
 	if len(tf) != 4 || math.Abs(tf[0]-60) > 0.1 || math.Abs(tf[1]-60) > 0.1 || math.Abs(tf[2]-60) > 0.1 || math.Abs(tf[3]-30) > 0.1 {
@@ -883,9 +895,10 @@ func hexEscapedRTF(hexBytes string) string {
 	return b.String()
 }
 
+const goodNotesPage33Sample = `e1xydGYxXGFuc2lcYW5zaWNwZzEyNTJcY29jb2FydGYyODIyClxjb2NvYXRleHRzY2FsaW5nMVxjb2NvYXBsYXRmb3JtMXtcZm9udHRibFxmMFxmbmlsXGZjaGFyc2V0MTI4IEhpcmFNaW5Qcm9OLVczO30Ke1xjb2xvcnRibDtccmVkMjU1XGdyZWVuMjU1XGJsdWUyNTU7XHJlZDBcZ3JlZW4wXGJsdWUwO30Ke1wqXGV4cGFuZGVkY29sb3J0Ymw7O1xjc3NyZ2JcYzBcYzBcYzA7fQpccGFyZFx0eDU2MFx0eDExMjBcdHgxNjgwXHR4MjI0MFx0eDI4MDBcdHgzMzYwXHR4MzkyMFx0eDQ0ODBcdHg1MDQwXHR4NTYwMFx0eDYxNjBcdHg2NzIwXHNsLTI0MFxwYXJ0aWdodGVuZmFjdG9yMAoKXGYwXGZzMjQgXGNmMiBcJzkwXCc1ZVwnOGVcJ2MwXCc5NFwnYWRcJzhjXCdhOVwnODJcJ2M2XCc5MFwnNmNcJzhjXCdhMFwnOTVcJ2RiXCc4ZlwnZTF9`
+
 func TestGoodNotesRTFSampleCP932(t *testing.T) {
-	sample := `e1xydGYxXGFuc2lcYW5zaWNwZzEyNTJcY29jb2FydGYyODIyClxjb2NvYXRleHRzY2FsaW5nMVxjb2NvYXBsYXRmb3JtMXtcZm9udHRibFxmMFxmbmlsXGZjaGFyc2V0MTI4IEhpcmFNaW5Qcm9OLVczO30Ke1xjb2xvcnRibDtccmVkMjU1XGdyZWVuMjU1XGJsdWUyNTU7XHJlZDBcZ3JlZW4wXGJsdWUwO30Ke1wqXGV4cGFuZGVkY29sb3J0Ymw7O1xjc3NyZ2JcYzBcYzBcYzA7fQpccGFyZFx0eDU2MFx0eDExMjBcdHgxNjgwXHR4MjI0MFx0eDI4MDBcdHgzMzYwXHR4MzkyMFx0eDQ0ODBcdHg1MDQwXHR4NTYwMFx0eDYxNjBcdHg2NzIwXHNsLTI0MFxwYXJ0aWdodGVuZmFjdG9yMAoKXGYwXGZzMjQgXGNmMiBcJzkwXCc1ZVwnOGVcJ2MwXCc5NFwnYWRcJzhjXCdhOVwnODJcJ2M2XCc5MFwnNmNcJzhjXCdhMFwnOTVcJ2RiXCc4ZlwnZTF9`
-	raw, err := base64.StdEncoding.DecodeString(sample)
+	raw, err := base64.StdEncoding.DecodeString(goodNotesPage33Sample)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -905,6 +918,193 @@ func TestGoodNotesRTFSampleCP932(t *testing.T) {
 		if got := rtfToText(rtf); got != want {
 			t.Fatalf("cp932 text=%q want %q", got, want)
 		}
+	}
+}
+
+func parseGNTextElementData(t *testing.T, elemID, rtf string, field10, field27 float64) map[string]any {
+	t.Helper()
+	ver := append(pbFieldBytes(1, []byte(elemID)), pbFieldBytes(2, append(pbFieldVarint(1, 1), pbFieldVarint(2, 55)...))...)
+	payload := pbFieldBytes(1, []byte(elemID))
+	payload = append(payload, pbFieldBytes(2, gnFrameFloat64(203.35, 237.30, 69.82, 20.73))...)
+	payload = append(payload, pbFieldBytes(3, gnFrameFloat64(208.81, 242.76, 58.91, 9.82))...)
+	// Field 4 is a partial GoodNotes color structure in real samples and must
+	// not be used for text color.
+	weirdColor := append(pbFieldFixed32(1, 1.0), pbFieldFixed32(4, 1.0)...)
+	payload = append(payload, pbFieldBytes(4, weirdColor)...)
+	payload = append(payload, pbFieldBytes(6, []byte(rtf))...)
+	if field10 > 0 {
+		payload = append(payload, pbFieldFixed32(10, float32(field10))...)
+	}
+	if field27 > 0 {
+		payload = append(payload, pbFieldFixed32(27, float32(field27))...)
+	}
+	notes := pbDelimited(ver, pbFieldBytes(8, payload))
+	elems, _ := parseGNNotes(notes, 0, func(string) (string, bool) { return "", false })
+	if len(elems) != 1 {
+		t.Fatalf("elements=%+v", elems)
+	}
+	data, ok := elems[0].Data.(map[string]any)
+	if !ok {
+		t.Fatalf("data=%T", elems[0].Data)
+	}
+	return data
+}
+
+func assertGNTextStyle(t *testing.T, data map[string]any, wantText, wantFont, wantAlign string, wantSize float64, wantColor [4]float64) {
+	t.Helper()
+	if data["text"] != wantText {
+		t.Fatalf("text=%v want %q", data["text"], wantText)
+	}
+	if data["font"] != wantFont {
+		t.Fatalf("font=%v want %q", data["font"], wantFont)
+	}
+	if data["align"] != wantAlign {
+		t.Fatalf("align=%v want %q", data["align"], wantAlign)
+	}
+	if got := data["font_size"].(float64); math.Abs(got-wantSize) > 1e-6 {
+		t.Fatalf("font_size=%v want %v", got, wantSize)
+	}
+	col, _ := data["color"].([]float64)
+	if len(col) != 4 {
+		t.Fatalf("color=%v", data["color"])
+	}
+	for i := range wantColor {
+		if math.Abs(col[i]-wantColor[i]) > 1e-6 {
+			t.Fatalf("color=%v want %v", col, wantColor)
+		}
+	}
+}
+
+func TestGoodNotesTextStyleFromRTFSamples(t *testing.T) {
+	wantSize := (24.0 / 2.0) * 6.0 / 11.0
+	black := [4]float64{0, 0, 0, 1}
+	page33, err := base64.StdEncoding.DecodeString(goodNotesPage33Sample)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := parseGNTextElementData(t, "33333333-3333-4333-8333-333333333333", string(page33), 10, 24)
+	assertGNTextStyle(t, data, "真実発見と人権保障", "serif", "left", wantSize, black)
+	frame := data["frame"].([]float64)
+	wantFrame := []float64{203.35 * 6.0 / 11.0, 237.30 * 6.0 / 11.0, 69.82 * 6.0 / 11.0, 20.73 * 6.0 / 11.0}
+	for i := range wantFrame {
+		if math.Abs(frame[i]-wantFrame[i]) > 1e-6 {
+			t.Fatalf("page33 frame=%v want %v", frame, wantFrame)
+		}
+	}
+
+	samples := []struct {
+		id   string
+		hex  string
+		want string
+	}{
+		{
+			id:   "34343434-3434-4434-8434-343434343434",
+			hex:  `94c68ddf82cc8fd896be82aa82a082c182bd82c682ab82be82af974c8ddf82e78cb491a596b38ddf`,
+			want: "犯罪の証明があったときだけ有罪ら原則無罪",
+		},
+		{
+			id:   "35353535-3535-4535-8535-353535353535",
+			hex:  `917b8db894e497e182cc8cb491a582e091c3939682b782e982aa814192ca8fed82cd82b182ea82e782c98b7a8efb82b382ea82e982bd82df96e291e882c982c882e782c882a28142`,
+			want: "捜査比例の原則も妥当するが、通常はこれらに吸収されるため問題にならない。",
+		},
+	}
+	for _, sample := range samples {
+		rtf := `{\rtf1\ansi{\fonttbl\f0\fnil\fcharset128 HiraMinProN-W3;}{\colortbl;\red255\green255\blue255;\red0\green0\blue0;}\pard\f0\fs24\cf2 ` + hexEscapedRTF(sample.hex) + `}`
+		data := parseGNTextElementData(t, sample.id, rtf, 10, 24)
+		assertGNTextStyle(t, data, sample.want, "serif", "left", wantSize, black)
+	}
+
+	// Without \fs, field 27 is the half-point fallback; field 10 is padding.
+	noFS := `{\rtf1\ansi{\fonttbl\f0\fnil\fcharset0 Helvetica;}No FS}`
+	data = parseGNTextElementData(t, "36363636-3636-4636-8636-363636363636", noFS, 10, 24)
+	assertGNTextStyle(t, data, "No FS", "sans", "left", wantSize, black)
+}
+
+func TestGoodNotesTextStyleColorsAlignmentAndFonts(t *testing.T) {
+	cases := []struct {
+		name      string
+		rtf       string
+		wantText  string
+		wantFont  string
+		wantAlign string
+		wantSize  float64
+		wantColor [4]float64
+	}{
+		{
+			name:      "red center sans",
+			rtf:       `{\rtf1\ansi{\fonttbl\f0\fnil Helvetica;}{\colortbl;\red255\green0\blue0;}\pard\qc\f0\fs32\cf1 中央}`,
+			wantText:  "中央",
+			wantFont:  "sans",
+			wantAlign: "center",
+			wantSize:  (32.0 / 2.0) * 6.0 / 11.0,
+			wantColor: [4]float64{1, 0, 0, 1},
+		},
+		{
+			name:      "blue right serif",
+			rtf:       `{\rtf1\ansi{\fonttbl\f0\fnil HiraMinProN-W3;}{\colortbl;\red0\green128\blue255;}\pard\qr\f0\fs20\cf1 右}`,
+			wantText:  "右",
+			wantFont:  "serif",
+			wantAlign: "right",
+			wantSize:  (20.0 / 2.0) * 6.0 / 11.0,
+			wantColor: [4]float64{0, 128.0 / 255.0, 1, 1},
+		},
+		{
+			name:      "justified is left",
+			rtf:       `{\rtf1\ansi{\fonttbl\f0\fnil Hiragino Kaku Gothic ProN;}\pard\qj\f0\fs24 両端}`,
+			wantText:  "両端",
+			wantFont:  "sans",
+			wantAlign: "left",
+			wantSize:  24.0 / 2.0 * 6.0 / 11.0,
+			wantColor: [4]float64{0, 0, 0, 1},
+		},
+		{
+			name:      "default black left",
+			rtf:       `{\rtf1\ansi{\fonttbl\f0\fnil Times New Roman;}\f0\fs24 Plain}`,
+			wantText:  "Plain",
+			wantFont:  "serif",
+			wantAlign: "left",
+			wantSize:  24.0 / 2.0 * 6.0 / 11.0,
+			wantColor: [4]float64{0, 0, 0, 1},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			data := parseGNTextElementData(t, "37373737-3737-4737-8737-373737373737", tc.rtf, 10, 24)
+			assertGNTextStyle(t, data, tc.wantText, tc.wantFont, tc.wantAlign, tc.wantSize, tc.wantColor)
+		})
+	}
+
+	for name, want := range map[string]string{
+		"HiraMinProN-W3":            "serif",
+		"Hiragino Mincho ProN":      "serif",
+		"Times New Roman":           "serif",
+		"Noto Serif JP":             "serif",
+		"Helvetica":                 "sans",
+		"Hiragino Sans":             "sans",
+		"Hiragino Kaku Gothic ProN": "sans",
+		"":                          "sans",
+	} {
+		if got := rtfFontFamily(name); got != want {
+			t.Fatalf("rtfFontFamily(%q)=%q want %q", name, got, want)
+		}
+	}
+}
+
+func TestGoodNotesRTFDominantRunStyle(t *testing.T) {
+	firstLonger := `{\rtf1\ansi{\fonttbl\f0\fnil Helvetica;}{\colortbl;\red255\green0\blue0;\red0\green0\blue255;}\pard\qc\f0\fs24\cf1 FIRST\f0\fs36\cf2 X}`
+	_, style := decodeRTFText(firstLonger)
+	if style.Align != "center" || style.FontSizeHalf != 24 || style.Color != [4]float64{1, 0, 0, 1} {
+		t.Fatalf("first longer style=%+v", style)
+	}
+	secondLonger := `{\rtf1\ansi{\fonttbl\f0\fnil Helvetica;}{\colortbl;\red255\green0\blue0;\red0\green0\blue255;}\pard\ql\f0\fs24\cf1 A\qr\fs36\cf2 SECOND}`
+	_, style = decodeRTFText(secondLonger)
+	if style.Align != "right" || style.FontSizeHalf != 36 || style.Color != [4]float64{0, 0, 1, 1} {
+		t.Fatalf("second longer style=%+v", style)
+	}
+	tie := `{\rtf1\ansi{\fonttbl\f0\fnil Helvetica;}{\colortbl;\red255\green0\blue0;\red0\green0\blue255;}\f0\fs24\cf1 AB\fs36\cf2 CD}`
+	_, style = decodeRTFText(tie)
+	if style.FontSizeHalf != 24 || style.Color != [4]float64{1, 0, 0, 1} {
+		t.Fatalf("tie style=%+v", style)
 	}
 }
 
