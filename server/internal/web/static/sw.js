@@ -1,4 +1,4 @@
-const CACHE = 'nekono-shell-v9';
+const CACHE = 'nekono-shell-v10';
 const SHELL_CACHE_PREFIX = 'nekono-shell-';
 const SHELL = [
   '/', '/index.html', '/app.js', '/annotations.js', '/styles.css', '/manifest.webmanifest', '/icon.svg',
@@ -17,6 +17,11 @@ async function cachePut(request, response) {
   try {
     const cache = await caches.open(CACHE);
     await cache.put(request, response);
+    const url = new URL(request.url);
+    if (url.searchParams.has('_v')) {
+      url.searchParams.delete('_v');
+      await cache.put(new Request(url.toString()), response.clone());
+    }
   } catch { /* ignore cache write errors */ }
 }
 
@@ -45,7 +50,14 @@ async function cacheFirst(request) {
 }
 
 self.addEventListener('install', (event) => {
-  event.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
+  event.waitUntil((async () => {
+    const keys = await caches.keys();
+    const oldShells = keys.filter((key) => key.startsWith(SHELL_CACHE_PREFIX) && key !== CACHE);
+    await Promise.all(oldShells.map((key) => caches.delete(key)));
+    const cache = await caches.open(CACHE);
+    await cache.addAll(SHELL);
+    await self.skipWaiting();
+  })());
 });
 
 self.addEventListener('activate', (event) => {

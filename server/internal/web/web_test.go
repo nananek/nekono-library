@@ -200,10 +200,10 @@ func TestIndexAndServiceWorkerBrandingReferences(t *testing.T) {
 		t.Fatalf("invalid manifest JSON: %v", err)
 	}
 	sw := string(readStaticFile(t, "sw.js"))
-	if !strings.Contains(sw, "nekono-shell-v9") {
-		t.Error("sw.js should use shell cache v9")
+	if !strings.Contains(sw, "nekono-shell-v10") {
+		t.Error("sw.js should use shell cache v10")
 	}
-	for _, want := range []string{"networkFirst", "cacheFirst", "isShellRequest", "request.mode === 'navigate'", "endsWith('.webmanifest')", "SHELL_CACHE_PREFIX", "key.startsWith(SHELL_CACHE_PREFIX)"} {
+	for _, want := range []string{"networkFirst", "cacheFirst", "isShellRequest", "request.mode === 'navigate'", "endsWith('.webmanifest')", "SHELL_CACHE_PREFIX", "key.startsWith(SHELL_CACHE_PREFIX)", "searchParams.has('_v')", "oldShells"} {
 		if !strings.Contains(sw, want) {
 			t.Errorf("sw.js missing network-first shell handling marker %q", want)
 		}
