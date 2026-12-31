@@ -252,9 +252,8 @@ func TestIntegrationUpdateBookRaceWithDelete(t *testing.T) {
 	}
 }
 
-func (e *raceEnv) enqueueScanImport(t *testing.T, title string, img []byte, outlinePage int) (string, string) {
+func makeScanZipData(t *testing.T, title string, img []byte, outlinePage int) []byte {
 	t.Helper()
-	ctx := context.Background()
 	meta, _ := json.Marshal(map[string]any{
 		"format": "nekono-library-scan/1",
 		"title":  title,
@@ -278,7 +277,12 @@ func (e *raceEnv) enqueueScanImport(t *testing.T, title string, img []byte, outl
 	if err := zw.Close(); err != nil {
 		t.Fatal(err)
 	}
-	zipData := zipBuf.Bytes()
+	return zipBuf.Bytes()
+}
+
+func (e *raceEnv) enqueueImportData(t *testing.T, title string, zipData []byte) (string, string) {
+	t.Helper()
+	ctx := context.Background()
 	zipSum := sha256.Sum256(zipData)
 	uploadID := uuid.NewString()
 	uploadKey := storage.UploadKey(uploadID)
@@ -300,6 +304,11 @@ func (e *raceEnv) enqueueScanImport(t *testing.T, title string, img []byte, outl
 		t.Fatal(err)
 	}
 	return uploadID, jobID
+}
+
+func (e *raceEnv) enqueueScanImport(t *testing.T, title string, img []byte, outlinePage int) (string, string) {
+	t.Helper()
+	return e.enqueueImportData(t, title, makeScanZipData(t, title, img, outlinePage))
 }
 
 func TestIntegrationImportReuseAssetSurvivesDeleteRace(t *testing.T) {
@@ -474,6 +483,104 @@ func TestIntegrationDeleteBookCleanupTimeoutLeavesDurableQueue(t *testing.T) {
 	}
 	if w := e.do("GET", "/api/v1/books/"+bookB+"/assets/"+sha, nil, ""); w.Code != http.StatusNotFound {
 		t.Fatalf("asset visible after delayed cleanup: status=%d", w.Code)
+	}
+}
+
+func TestIntegrationStaleReservationReleasedOnDuplicateEarlyExit(t *testing.T) {
+	e := newRaceEnv(t)
+	ctx := context.Background()
+	sum := sha256.Sum256(testPNGAsset)
+	key := storage.AssetKey(hex.EncodeToString(sum[:]))
+	if err := e.blobs.Put(ctx, key, bytes.NewReader(testPNGAsset), int64(len(testPNGAsset)), "image/png"); err != nil {
+		t.Fatal(err)
+	}
+	zipData := makeScanZipData(t, "DupSource", testPNGAsset, 1)
+	zipSum := sha256.Sum256(zipData)
+	if _, _, err := e.store.PersistImportedBook(ctx, db.ImportBookInput{Filename: "dup.zip"}, &importer.ParsedBook{
+		Title: "Existing", SourceKind: "images",
+		Pages: []importer.ParsedPage{{
+			Idx: 0, WidthPt: 12, HeightPt: 8,
+			BgRef: map[string]any{"kind": "image", "object_key": key},
+		}},
+	}, hex.EncodeToString(zipSum[:])); err != nil {
+		t.Fatal(err)
+	}
+	uploadID, jobID := e.enqueueImportData(t, "DupSource", zipData)
+	if _, err := e.store.Pool().Exec(ctx, `INSERT INTO asset_reservations(owner_id, object_key)
+		VALUES($1, $2) ON CONFLICT DO NOTHING`, uploadID, key); err != nil {
+		t.Fatal(err)
+	}
+	worker := jobs.NewWorker(e.store, e.blobs, t.TempDir(), nil)
+	if ok, err := worker.RunOnce(ctx); err != nil || !ok {
+		t.Fatalf("RunOnce duplicate: ok=%v err=%v", ok, err)
+	}
+	job, err := e.store.GetJob(ctx, jobID)
+	if err != nil || job.State != "done" {
+		t.Fatalf("duplicate job=%+v err=%v", job, err)
+	}
+	var reservations int
+	if err := e.store.Pool().QueryRow(ctx, `SELECT count(*) FROM asset_reservations WHERE owner_id=$1`, uploadID).Scan(&reservations); err != nil {
+		t.Fatal(err)
+	}
+	if reservations != 0 {
+		t.Fatalf("stale reservations after duplicate early exit=%d", reservations)
+	}
+}
+
+func TestIntegrationReclaimBlockedByReservationQueuesForRetry(t *testing.T) {
+	e := newRaceEnv(t)
+	ctx := context.Background()
+	sum := sha256.Sum256(testPNGAsset)
+	sha := hex.EncodeToString(sum[:])
+	key := storage.AssetKey(sha)
+	if err := e.blobs.Put(ctx, key, bytes.NewReader(testPNGAsset), int64(len(testPNGAsset)), "image/png"); err != nil {
+		t.Fatal(err)
+	}
+	bookA := e.seedBook(t, "ReservedReclaimA", key)
+	_ = e.seedBook(t, "ReservedReclaimB", "assets/"+strings.Repeat("8", 64))
+	owner := uuid.NewString()
+	if _, err := e.store.Pool().Exec(ctx, `INSERT INTO uploads(id, state, filename, size, object_key, expires_at)
+		VALUES($1::uuid, 'open', 'active.zip', 0, 'uploads/' || $1::text, now() + interval '1 hour')`, owner); err != nil {
+		t.Fatal(err)
+	}
+	jobID, err := e.store.CreateJob(ctx, "import_upload", map[string]any{"upload_id": owner})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = jobID
+	if _, err := e.store.Pool().Exec(ctx, `INSERT INTO asset_reservations(owner_id, object_key) VALUES($1, $2)`, owner, key); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.store.DeleteBookAndListAssets(ctx, bookA); err != nil {
+		t.Fatal(err)
+	}
+	worker := jobs.NewWorker(e.store, e.blobs, t.TempDir(), nil)
+	worker.CleanupOnce(ctx)
+	var queueCount int
+	if err := e.store.Pool().QueryRow(ctx, `SELECT count(*) FROM asset_reclaim_queue WHERE object_key=$1`, key).Scan(&queueCount); err != nil {
+		t.Fatal(err)
+	}
+	if queueCount != 1 {
+		t.Fatalf("reservation-blocked reclaim queue count=%d want 1", queueCount)
+	}
+	if _, err := e.blobs.Stat(ctx, key); err != nil {
+		t.Fatalf("blob deleted while reservation active: %v", err)
+	}
+	if _, err := e.store.Pool().Exec(ctx, `DELETE FROM asset_reservations WHERE owner_id=$1`, owner); err != nil {
+		t.Fatal(err)
+	}
+	worker.CleanupOnce(ctx)
+	if _, err := e.blobs.Stat(ctx, key); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("blob not reclaimed after reservation release: %v", err)
+	}
+	if err := e.store.Pool().QueryRow(ctx, `SELECT count(*) FROM asset_reclaim_queue WHERE object_key=$1`, key).Scan(&queueCount); err != nil {
+		t.Fatal(err)
+	}
+	if queueCount != 0 {
+		t.Fatalf("queue row remained after reclaim=%d", queueCount)
+	}
+	if w := e.do("GET", "/api/v1/books/"+bookA+"/assets/"+sha, nil, ""); w.Code != http.StatusNotFound {
+		t.Fatalf("deleted book asset status=%d", w.Code)
 	}
 }
 

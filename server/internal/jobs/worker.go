@@ -262,6 +262,12 @@ func (w *Worker) handleImport(ctx context.Context, jobID string, args any) (any,
 	if uploadID == "" {
 		return nil, errors.New("upload_id missing")
 	}
+	cleanupCtx := context.WithoutCancel(ctx)
+	defer func() {
+		if err := w.Store.ReleaseAssetReservations(cleanupCtx, uploadID); err != nil {
+			log.Printf("import release reservations %s: %q", uploadID, err)
+		}
+	}()
 	up, err := w.Store.GetUpload(ctx, uploadID)
 	if err != nil {
 		return nil, fmt.Errorf("get upload: %w", err)
@@ -278,7 +284,6 @@ func (w *Worker) handleImport(ctx context.Context, jobID string, args any) (any,
 	tmpPath := tmp.Name()
 	defer os.Remove(tmpPath)
 	defer tmp.Close()
-	cleanupCtx := context.WithoutCancel(ctx)
 	cleanupUpload := func() {
 		_ = w.Blobs.Delete(cleanupCtx, up.ObjectKey)
 		_ = w.Store.DeleteUpload(cleanupCtx, uploadID)
@@ -470,6 +475,9 @@ func (w *Worker) CleanupOnce(ctx context.Context) {
 		for _, id := range old {
 			_ = w.Blobs.Delete(ctx, storage.ExportKey(id))
 		}
+	}
+	if err := w.Store.PurgeStaleAssetReservations(ctx, now.Add(-24*time.Hour)); err != nil {
+		log.Printf("purge stale asset reservations: %q", err)
 	}
 	if keys, err := w.Store.ListAssetReclaimQueue(ctx, 100); err == nil {
 		for _, key := range keys {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -327,6 +328,27 @@ func (s *Store) ReleaseAssetReservations(ctx context.Context, ownerID string) er
 	return err
 }
 
+// PurgeStaleAssetReservations removes reservations left by crashed or finished
+// imports and durably enqueues their keys for a fresh reclaim check.
+func (s *Store) PurgeStaleAssetReservations(ctx context.Context, olderThan time.Time) error {
+	_, err := s.pool.Exec(ctx, `WITH purged AS (
+		DELETE FROM asset_reservations ar
+		WHERE ar.created_at < $1
+		   OR NOT EXISTS (SELECT 1 FROM uploads u WHERE u.id::text = ar.owner_id)
+		   OR (
+			EXISTS (SELECT 1 FROM jobs j WHERE j.kind='import_upload'
+				AND j.args->>'upload_id' = ar.owner_id AND j.state IN ('done', 'failed'))
+			AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.kind='import_upload'
+				AND j.args->>'upload_id' = ar.owner_id AND j.state IN ('pending', 'running'))
+		   )
+		RETURNING object_key
+	)
+	INSERT INTO asset_reclaim_queue(object_key, enqueued_at)
+	SELECT DISTINCT object_key, now() FROM purged
+	ON CONFLICT (object_key) DO UPDATE SET enqueued_at=now()`, olderThan)
+	return err
+}
+
 func (s *Store) RecordBookAsset(ctx context.Context, bookID, key string) error {
 	return s.RegisterBookAsset(ctx, bookID, key, nil)
 }
@@ -415,6 +437,13 @@ func (s *Store) ReclaimAssetIfUnused(ctx context.Context, key string, deleteBlob
 		return false, err
 	}
 	if reservations != 0 {
+		if _, err := tx.Exec(ctx, `INSERT INTO asset_reclaim_queue(object_key, enqueued_at)
+			VALUES($1, now()) ON CONFLICT (object_key) DO UPDATE SET enqueued_at=now()`, key); err != nil {
+			return false, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return false, err
+		}
 		return false, nil
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO assets(object_key, state, updated_at) VALUES($1, 'deleting', now())
