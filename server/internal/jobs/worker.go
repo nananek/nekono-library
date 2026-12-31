@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nananek/nekono-library/server/internal/db"
@@ -200,20 +201,46 @@ func stringSliceArg(m map[string]any, key string) []string {
 }
 
 type blobSink struct {
-	ctx   context.Context
-	blobs storage.BlobStore
+	ctx     context.Context
+	blobs   storage.BlobStore
+	mu      *sync.Mutex
+	created *[]string
+}
+
+func newBlobSink(ctx context.Context, blobs storage.BlobStore) blobSink {
+	return blobSink{ctx: ctx, blobs: blobs, mu: &sync.Mutex{}, created: &[]string{}}
 }
 
 func (s blobSink) PutBytes(ctx context.Context, data []byte, contentType string) (string, error) {
+	if s.mu != nil {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+	}
 	sum := sha256.Sum256(data)
 	key := storage.AssetKey(hex.EncodeToString(sum[:]))
 	if _, err := s.blobs.Stat(ctx, key); err == nil {
 		return key, nil
+	} else if !errors.Is(err, storage.ErrNotFound) {
+		return "", err
 	}
 	if err := s.blobs.Put(ctx, key, bytes.NewReader(data), int64(len(data)), contentType); err != nil {
 		return "", err
 	}
+	if s.created != nil {
+		*s.created = append(*s.created, key)
+	}
 	return key, nil
+}
+
+func (s blobSink) CreatedKeys() []string {
+	if s.mu != nil {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+	}
+	if s.created == nil {
+		return nil
+	}
+	return append([]string(nil), (*s.created)...)
 }
 
 func (w *Worker) handleImport(ctx context.Context, jobID string, args any) (any, error) {
@@ -238,9 +265,10 @@ func (w *Worker) handleImport(ctx context.Context, jobID string, args any) (any,
 	tmpPath := tmp.Name()
 	defer os.Remove(tmpPath)
 	defer tmp.Close()
+	cleanupCtx := context.WithoutCancel(ctx)
 	cleanupUpload := func() {
-		_ = w.Blobs.Delete(ctx, up.ObjectKey)
-		_ = w.Store.DeleteUpload(ctx, uploadID)
+		_ = w.Blobs.Delete(cleanupCtx, up.ObjectKey)
+		_ = w.Store.DeleteUpload(cleanupCtx, uploadID)
 	}
 	rc, err := w.Blobs.Get(ctx, up.ObjectKey)
 	if err != nil {
@@ -283,7 +311,20 @@ func (w *Worker) handleImport(ctx context.Context, jobID string, args any) (any,
 		cleanupUpload()
 		return nil, err
 	}
-	sink := blobSink{ctx: ctx, blobs: w.Blobs}
+	sink := newBlobSink(ctx, w.Blobs)
+	cleanupAssets := func() {
+		for _, key := range sink.CreatedKeys() {
+			refs, err := w.Store.CountAssetReferences(cleanupCtx, key)
+			if err != nil || refs != 0 {
+				continue
+			}
+			owners, err := w.Store.CountActiveAssetOwners(cleanupCtx, key)
+			if err != nil || owners != 0 {
+				continue
+			}
+			_ = w.Blobs.Delete(cleanupCtx, key)
+		}
+	}
 	var parsed *importer.ParsedBook
 	switch kind {
 	case "pdf":
@@ -296,6 +337,7 @@ func (w *Worker) handleImport(ctx context.Context, jobID string, args any) (any,
 		err = fmt.Errorf("unsupported kind %q", kind)
 	}
 	if err != nil {
+		cleanupAssets()
 		cleanupUpload()
 		return nil, fmt.Errorf("parse %s: %w", kind, err)
 	}
@@ -323,6 +365,7 @@ func (w *Worker) handleImport(ctx context.Context, jobID string, args any) (any,
 	}
 	bookID, duplicate, err := w.Store.PersistImportedBook(ctx, input, parsed, sha)
 	if err != nil {
+		cleanupAssets()
 		cleanupUpload()
 		return nil, fmt.Errorf("persist book: %w", err)
 	}

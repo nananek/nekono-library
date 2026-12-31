@@ -65,12 +65,7 @@ func validateAssetImage(data []byte) (contentType string, width, height int, err
 
 func (s *Server) handleUploadBookAsset(w http.ResponseWriter, r *http.Request, _ model.Session) {
 	bookID := r.PathValue("id")
-	if _, err := s.store.GetBook(r.Context(), bookID); err != nil {
-		if errors.Is(err, db.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "not_found", "book not found")
-			return
-		}
-		writeInternalError(w, err)
+	if _, ok := s.requireActiveBook(w, r); !ok {
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxAssetSize)
@@ -109,6 +104,14 @@ func (s *Server) handleUploadBookAsset(w http.ResponseWriter, r *http.Request, _
 		writeInternalError(w, err)
 		return
 	}
+	if err := s.store.RecordBookAsset(r.Context(), bookID, key); err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "book not found")
+			return
+		}
+		writeInternalError(w, err)
+		return
+	}
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"attachment":   sha,
 		"width_px":     width,
@@ -118,7 +121,9 @@ func (s *Server) handleUploadBookAsset(w http.ResponseWriter, r *http.Request, _
 }
 
 func (s *Server) handleGetBookAsset(w http.ResponseWriter, r *http.Request, _ model.Session) {
-	bookID := r.PathValue("id")
+	if _, ok := s.requireActiveBook(w, r); !ok {
+		return
+	}
 	sha := strings.ToLower(r.PathValue("sha256"))
 	if len(sha) != 64 {
 		writeError(w, http.StatusBadRequest, "invalid_attachment", "attachment must be a sha256 hex digest")
@@ -126,14 +131,6 @@ func (s *Server) handleGetBookAsset(w http.ResponseWriter, r *http.Request, _ mo
 	}
 	if _, err := hex.DecodeString(sha); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_attachment", "attachment must be a sha256 hex digest")
-		return
-	}
-	if _, err := s.store.GetBook(r.Context(), bookID); err != nil {
-		if errors.Is(err, db.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "not_found", "book not found")
-			return
-		}
-		writeInternalError(w, err)
 		return
 	}
 	key := storage.AssetKey(sha)

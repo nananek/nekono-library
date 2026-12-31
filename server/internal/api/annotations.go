@@ -229,6 +229,9 @@ func (s *Server) handlePostOps(w http.ResponseWriter, r *http.Request, _ model.S
 		writeError(w, http.StatusNotFound, "not_found", "book not found")
 		return
 	}
+	if _, ok := s.requireActiveBook(w, r); !ok {
+		return
+	}
 	ops, err := parseOpsRequest(r)
 	if err != nil {
 		var re *requestError
@@ -265,6 +268,9 @@ func (s *Server) handleGetChanges(w http.ResponseWriter, r *http.Request, _ mode
 	bookID := r.PathValue("id")
 	if _, err := uuid.Parse(bookID); err != nil {
 		writeError(w, http.StatusNotFound, "not_found", "book not found")
+		return
+	}
+	if _, ok := s.requireActiveBook(w, r); !ok {
 		return
 	}
 	q := r.URL.Query()

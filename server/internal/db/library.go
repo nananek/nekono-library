@@ -239,8 +239,75 @@ func (s *Store) CountAssetReferences(ctx context.Context, key string) (int, erro
 	err := s.pool.QueryRow(ctx, `SELECT
 		(SELECT count(*) FROM pages p JOIN books b ON b.id=p.book_id
 		 WHERE b.deleted_at IS NULL AND p.bg_ref->>'object_key'=$1)
-		+ (SELECT count(*) FROM books b WHERE b.deleted_at IS NULL AND b.cover_path=$1)`, key).Scan(&n)
+		+ (SELECT count(*) FROM books b WHERE b.deleted_at IS NULL AND b.cover_path=$1)
+		+ (SELECT count(*) FROM elements e JOIN books b ON b.id=e.book_id
+		 WHERE b.deleted_at IS NULL AND NOT e.deleted
+		   AND e.data->>'attachment' IS NOT NULL
+		   AND ('assets/' || lower(e.data->>'attachment')) = lower($1))`, key).Scan(&n)
 	return n, err
+}
+
+func (s *Store) RecordBookAsset(ctx context.Context, bookID, key string) error {
+	if key == "" {
+		return nil
+	}
+	tag, err := s.pool.Exec(ctx, `INSERT INTO book_assets(book_id, object_key)
+		SELECT id, $2 FROM books WHERE id=$1::uuid AND deleted_at IS NULL
+		ON CONFLICT DO NOTHING`, bookID, key)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		var exists bool
+		if err := s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM books WHERE id=$1::uuid AND deleted_at IS NULL)`, bookID).Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			return ErrNotFound
+		}
+	}
+	return nil
+}
+
+func (s *Store) CountActiveAssetOwners(ctx context.Context, key string) (int, error) {
+	var n int
+	err := s.pool.QueryRow(ctx, `SELECT count(*) FROM book_assets ba
+		JOIN books b ON b.id=ba.book_id
+		WHERE b.deleted_at IS NULL AND ba.object_key=$1`, key).Scan(&n)
+	return n, err
+}
+
+func (s *Store) ListBookAssetKeys(ctx context.Context, bookID string) ([]string, error) {
+	rows, err := s.pool.Query(ctx, `SELECT DISTINCT key FROM (
+		SELECT object_key AS key FROM book_assets WHERE book_id=$1::uuid
+		UNION ALL
+		SELECT cover_path FROM books WHERE id=$1::uuid AND deleted_at IS NULL AND cover_path <> ''
+		UNION ALL
+		SELECT COALESCE(p.bg_ref->>'object_key', '') FROM pages p
+			JOIN books b ON b.id=p.book_id AND b.deleted_at IS NULL
+			WHERE p.book_id=$1::uuid
+		UNION ALL
+		SELECT COALESCE('assets/' || lower(e.data->>'attachment'), '') FROM elements e
+			JOIN books b ON b.id=e.book_id AND b.deleted_at IS NULL
+			WHERE e.book_id=$1::uuid AND NOT e.deleted
+		UNION ALL
+		SELECT COALESCE('assets/' || lower(o.payload->>'attachment'), '') FROM ops o
+			JOIN books b ON b.id=o.book_id AND b.deleted_at IS NULL
+			WHERE o.book_id=$1::uuid AND o.kind='upsert'
+	) keys WHERE key <> '' ORDER BY key`, bookID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var key string
+		if err := rows.Scan(&key); err != nil {
+			return nil, err
+		}
+		out = append(out, key)
+	}
+	return out, rows.Err()
 }
 
 func (s *Store) GetBookBySHA(ctx context.Context, sha string) (model.Book, error) {
@@ -398,14 +465,22 @@ func (s *Store) UpdateBook(ctx context.Context, id string, title, author *string
 }
 
 func (s *Store) DeleteBook(ctx context.Context, id string) error {
-	tag, err := s.pool.Exec(ctx, `UPDATE books SET deleted_at=now(), updated_at=now() WHERE id=$1::uuid AND deleted_at IS NULL`, id)
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	tag, err := tx.Exec(ctx, `UPDATE books SET deleted_at=now(), updated_at=now() WHERE id=$1::uuid AND deleted_at IS NULL`, id)
 	if err != nil {
 		return err
 	}
 	if tag.RowsAffected() == 0 {
 		return ErrNotFound
 	}
-	return nil
+	if _, err := tx.Exec(ctx, `DELETE FROM book_assets WHERE book_id=$1::uuid`, id); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 func (s *Store) ListTags(ctx context.Context) ([]map[string]any, error) {
@@ -432,8 +507,10 @@ func (s *Store) ListTags(ctx context.Context) ([]map[string]any, error) {
 func (s *Store) GetPage(ctx context.Context, bookID string, idx int) (model.Page, error) {
 	var p model.Page
 	var bg, words []byte
-	err := s.pool.QueryRow(ctx, `SELECT book_id::text, idx, width_pt, height_pt, bg_ref, text, search_text, text_source, text_revision, words
-		FROM pages WHERE book_id=$1::uuid AND idx=$2`, bookID, idx).Scan(
+	err := s.pool.QueryRow(ctx, `SELECT p.book_id::text, p.idx, p.width_pt, p.height_pt, p.bg_ref, p.text,
+		p.search_text, p.text_source, p.text_revision, p.words
+		FROM pages p JOIN books b ON b.id=p.book_id AND b.deleted_at IS NULL
+		WHERE p.book_id=$1::uuid AND p.idx=$2`, bookID, idx).Scan(
 		&p.BookID, &p.Idx, &p.WidthPt, &p.HeightPt, &bg, &p.Text, &p.SearchText, &p.TextSource, &p.TextRevision, &words)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return p, ErrNotFound
@@ -449,6 +526,13 @@ func (s *Store) GetPage(ctx context.Context, bookID string, idx int) (model.Page
 }
 
 func (s *Store) ListOutlines(ctx context.Context, bookID string) ([]model.OutlineNode, error) {
+	var active bool
+	if err := s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM books WHERE id=$1::uuid AND deleted_at IS NULL)`, bookID).Scan(&active); err != nil {
+		return nil, err
+	}
+	if !active {
+		return nil, ErrNotFound
+	}
 	rows, err := s.pool.Query(ctx, `SELECT node_id::text, parent_id::text, title, page_idx, sort_key
 		FROM outlines WHERE book_id=$1::uuid ORDER BY sort_key, node_id`, bookID)
 	if err != nil {
