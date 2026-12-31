@@ -95,18 +95,41 @@ jobs:
             --entrypoint /bin/sh \
             ghcr.io/versity/versitygw:v1.12.0 \
             -c 'umask 000; exec /usr/local/bin/docker-entrypoint.sh'
-          for i in $(seq 1 60); do
-            if [ -S "$PG_SOCKET_DIR/.s.PGSQL.5432" ] && \
-               [ -S "$SGW_SOCKET_DIR/s3.sock" ] && \
-               docker exec library-pg pg_isready -U library -d library -h /var/run/postgresql >/dev/null 2>&1; then
+          pg_ready() {
+            test -S "$PG_SOCKET_DIR/.s.PGSQL.5432" || return 1
+            # initdb 用の一時サーバーではなく、最終的な postgres が PID 1 になるまで待つ。
+            [ "$(docker exec library-pg cat /proc/1/comm 2>/dev/null || true)" = "postgres" ] || return 1
+            docker exec library-pg pg_isready -U library -d library -h /var/run/postgresql >/dev/null 2>&1 || return 1
+            docker exec library-pg psql -U library -d library -h /var/run/postgresql \
+              -v ON_ERROR_STOP=1 -Atc 'SELECT 1' >/dev/null 2>&1 || return 1
+          }
+          sgw_ready() {
+            test -S "$SGW_SOCKET_DIR/s3.sock" || return 1
+            curl --silent --max-time 2 --unix-socket "$SGW_SOCKET_DIR/s3.sock" \
+              http://localhost/ >/dev/null 2>&1 || return 1
+          }
+          for i in $(seq 1 90); do
+            if pg_ready; then
               break
             fi
             sleep 1
           done
-          test -S "$PG_SOCKET_DIR/.s.PGSQL.5432"
-          test -S "$SGW_SOCKET_DIR/s3.sock"
-          docker exec library-pg pg_isready -U library -d library -h /var/run/postgresql
-          sleep 1
+          for i in $(seq 1 60); do
+            if sgw_ready; then
+              break
+            fi
+            sleep 1
+          done
+          if ! pg_ready; then
+            echo "PostgreSQL + PGroonga is not ready" >&2
+            docker logs library-pg >&2 || true
+            exit 1
+          fi
+          if ! sgw_ready; then
+            echo "VersityGW is not ready" >&2
+            docker logs library-sgw >&2 || true
+            exit 1
+          fi
       - name: Fetch embedded fonts for annotated PDF tests
         working-directory: server
         run: bash scripts/fetch-fonts.sh
