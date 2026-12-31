@@ -54,6 +54,9 @@ jobs:
         working-directory: server
     steps:
       - uses: actions/checkout@v4
+      - name: Test E2E helper scripts
+        working-directory: .
+        run: bash e2e/scripts/tests/run.sh
       - uses: actions/setup-go@v5
         with:
           go-version-file: server/go.mod
@@ -95,18 +98,11 @@ jobs:
             --entrypoint /bin/sh \
             ghcr.io/versity/versitygw:v1.12.0 \
             -c 'umask 000; exec /usr/local/bin/docker-entrypoint.sh'
-          for i in $(seq 1 60); do
-            if [ -S "$PG_SOCKET_DIR/.s.PGSQL.5432" ] && \
-               [ -S "$SGW_SOCKET_DIR/s3.sock" ] && \
-               docker exec library-pg pg_isready -U library -d library -h /var/run/postgresql >/dev/null 2>&1; then
-              break
-            fi
-            sleep 1
-          done
-          test -S "$PG_SOCKET_DIR/.s.PGSQL.5432"
-          test -S "$SGW_SOCKET_DIR/s3.sock"
-          docker exec library-pg pg_isready -U library -d library -h /var/run/postgresql
-          sleep 1
+          # 待機は e2e/scripts/wait-services.sh に集約（PG は seq 1 90、
+          # SGW は seq 1 60 の有界ループ、SGW の curl は --max-time 2。
+          # 未準備なら "PostgreSQL + PGroonga is not ready"/"VersityGW is not ready" を
+          # 出力して exit 1）。
+          bash e2e/scripts/wait-services.sh library-pg library-sgw "$PG_SOCKET_DIR" "$SGW_SOCKET_DIR"
       - name: Fetch embedded fonts for annotated PDF tests
         working-directory: server
         run: bash scripts/fetch-fonts.sh
@@ -132,9 +128,14 @@ jobs:
         run: docker rm -f library-pg library-sgw || true
 
   e2e:
-    name: Browser E2E (Playwright)
+    name: Browser E2E (Playwright) (${{ matrix.shard }}/3)
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -171,12 +172,12 @@ jobs:
         env:
           LIBRARY_SERVER_BIN: ${{ runner.temp }}/library-server
           E2E_PORT: "8080"
-        run: bash e2e/scripts/run-e2e.sh npm --prefix e2e test
+        run: bash e2e/scripts/run-e2e.sh npm --prefix e2e test -- --shard=${{ matrix.shard }}/3
       - name: Upload Playwright artifacts on failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: playwright-artifacts
+          name: playwright-artifacts-${{ matrix.shard }}
           path: |
             e2e/test-results
             e2e/playwright-report
@@ -185,6 +186,20 @@ jobs:
       - name: Cleanup E2E services
         if: always()
         run: docker ps -aq --filter name=nekono-e2e- | xargs -r docker rm -f
+
+  e2e-required:
+    name: Browser E2E (Playwright)
+    needs: e2e
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require all E2E shards to succeed
+        run: |
+          if [ "${{ needs.e2e.result }}" != "success" ]; then
+            echo "Browser E2E matrix result: ${{ needs.e2e.result }}" >&2
+            exit 1
+          fi
 
   docker:
     name: Docker image

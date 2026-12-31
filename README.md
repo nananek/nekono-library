@@ -160,7 +160,7 @@ Web フォントの Noto Sans JP・Noto Serif JP・M PLUS Rounded 1c は git に
 
 ## テスト
 
-Go のツールチェーンは 1.26 が必要です。CGO を使うため gcc のある環境で実行します。GitHub Actions（`.github/workflows/ci.yml`）では、unit テスト（gofmt / go vet / go test）、PGroonga + VersityGW を UDS で立てた統合テスト、Playwright によるブラウザ E2E、`server/Dockerfile` のビルドを実行します。E2E の Playwright ブラウザは `e2e/package-lock.json` のハッシュをキーにキャッシュします。
+Go のツールチェーンは 1.26 が必要です。CGO を使うため gcc のある環境で実行します。GitHub Actions（`.github/workflows/ci.yml`）では、unit テスト（gofmt / go vet / go test）、PGroonga + VersityGW を UDS で立てた統合テスト、Playwright によるブラウザ E2E（`--shard=X/3` の 3 シャードに分割して並列実行）、`server/Dockerfile` のビルドを実行します。E2E の Playwright ブラウザは `e2e/package-lock.json` のハッシュをキーにキャッシュします。
 
 ```sh
 cd server
@@ -202,6 +202,8 @@ npx playwright install --with-deps chromium
 cd ..
 bash e2e/scripts/run-e2e.sh npm --prefix e2e test
 ```
+
+CI では Playwright E2E を `npx playwright test --shard=1/3`〜`3/3` の 3 シャードに分けて並列実行します。各シャードは独立した GitHub ランナー上で PostgreSQL/PGroonga・VersityGW・アプリを起動します。
 
 `e2e/fixtures/` の小さな PDF とスキャン本 ZIP は `python3 e2e/fixtures/generate_fixtures.py` で再生成できます。
 

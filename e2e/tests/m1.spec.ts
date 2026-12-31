@@ -10,11 +10,22 @@ const FIXTURES = path.resolve(__dirname, '..', 'fixtures');
 
 test.use({ serviceWorkers: 'block' });
 
+const M1_BOOK_TITLES = new Set(['E2E スキャン本', 'E2E PDF 本', 'E2E PDF 本 改']);
+const M1_BOOK_TAGS = new Set(['e2e-scan', 'e2e-pdf']);
+
+let scanBookId: string | null = null;
+let pdfBookId: string | null = null;
+let uploadMayExist = false;
+let passkeyMayExist = false;
+let passkeyCleared = false;
+let pdfBookDeleted = false;
+let scanBookDeleted = false;
+
 async function uploadBook(
   page: Page,
   filePath: string,
   meta: { title: string; author?: string; folder: string; tags: string },
-) {
+): Promise<string> {
   const chooserPromise = page.waitForEvent('filechooser');
   await page.click('#upload-button');
   const chooser = await chooserPromise;
@@ -27,6 +38,7 @@ async function uploadBook(
   if (meta.author) await page.fill('#up-author', meta.author);
   await page.fill('#up-folder', meta.folder);
   await page.fill('#up-tags', meta.tags);
+  uploadMayExist = true;
   await page.click('#up-start');
   await expect(page.locator('#up-status')).toContainText('取り込み完了', { timeout: 90_000 });
   const complete = page.locator('#up-complete');
@@ -41,9 +53,13 @@ async function uploadBook(
   await openBtn.click();
   await expect(page.locator('.modal-backdrop')).toHaveCount(0);
   await page.waitForURL(/#\/doc\/.+\/1$/);
+  const match = page.url().match(/#\/doc\/([^/]+)\//);
+  expect(match).toBeTruthy();
+  const bookId = decodeURIComponent(match![1]);
   await page.click('#close-viewer');
   await expect(page.locator('#upload-button')).toBeVisible();
   await expect(page.locator('.book-card .title').filter({ hasText: meta.title })).toBeVisible();
+  return bookId;
 }
 
 async function waitForPageImage(page: Page, expectedPage: number) {
@@ -142,6 +158,69 @@ async function paintedPixels(page: Page): Promise<number> {
 }
 
 test.describe('M1 browser E2E', () => {
+  test.beforeEach(() => {
+    scanBookId = null;
+    pdfBookId = null;
+    uploadMayExist = false;
+    passkeyMayExist = false;
+    passkeyCleared = false;
+    pdfBookDeleted = false;
+    scanBookDeleted = false;
+  });
+
+  test.afterEach(async ({ page }) => {
+    const hasTrackedBookToDelete = (!!scanBookId && !scanBookDeleted)
+      || (!!pdfBookId && !pdfBookDeleted);
+    const needsBookReconcile = uploadMayExist && !(scanBookDeleted && pdfBookDeleted);
+    const needsPasskeyCleanup = passkeyMayExist && !passkeyCleared;
+    if (!hasTrackedBookToDelete && !needsBookReconcile && !needsPasskeyCleanup) return;
+
+    const needsAuth = hasTrackedBookToDelete || needsBookReconcile || needsPasskeyCleanup;
+    if (needsAuth) {
+      const meResp = await page.request.get(`${BASE_URL}/api/v1/auth/me`);
+      expect(meResp.ok()).toBeTruthy();
+      const me = await meResp.json() as { authenticated?: boolean };
+      if (!me.authenticated) {
+        await page.goto(`${BASE_URL}/`);
+        if (await page.locator('#passkey-login').isVisible().catch(() => false)) {
+          await page.click('#passkey-login');
+        } else {
+          await page.fill('input[name="username"]', USERNAME);
+          await page.fill('input[name="password"]', PASSWORD);
+          await page.click('#login-form button[type="submit"]');
+        }
+        await expect(page.locator('#upload-button')).toBeVisible();
+      }
+    }
+    const booksToDelete = new Set<string>();
+    if (scanBookId && !scanBookDeleted) booksToDelete.add(scanBookId);
+    if (pdfBookId && !pdfBookDeleted) booksToDelete.add(pdfBookId);
+    if (needsBookReconcile) {
+      const listResp = await page.request.get(`${BASE_URL}/api/v1/books`);
+      expect(listResp.ok(), 'cleanup GET books').toBeTruthy();
+      const body = await listResp.json() as { books?: Array<{ id: string; title?: string; tags?: string[] }> };
+      for (const book of body.books || []) {
+        const matchesTitle = M1_BOOK_TITLES.has(book.title || '');
+        const matchesTag = (book.tags || []).some((tag) => M1_BOOK_TAGS.has(tag));
+        if (matchesTitle || matchesTag) booksToDelete.add(book.id);
+      }
+    }
+    for (const bookId of booksToDelete) {
+      const deleteResp = await page.request.delete(`${BASE_URL}/api/v1/books/${encodeURIComponent(bookId)}`);
+      expect([204, 404], `cleanup DELETE book ${bookId}`).toContain(deleteResp.status());
+    }
+    if (passkeyMayExist && !passkeyCleared) {
+      const listResp = await page.request.get(`${BASE_URL}/api/v1/auth/passkeys`);
+      expect(listResp.ok()).toBeTruthy();
+      const body = await listResp.json() as { passkeys?: Array<{ id: string }> };
+      for (const passkey of body.passkeys || []) {
+        const deleteResp = await page.request.delete(`${BASE_URL}/api/v1/auth/passkeys/${encodeURIComponent(passkey.id)}`);
+        expect(deleteResp.status(), `cleanup DELETE passkey ${passkey.id}`).toBe(204);
+      }
+      passkeyCleared = true;
+    }
+  });
+
   test('login, settings, passkey, upload, filters, view toggle, context menu, search, viewer, annotation, export, delete', async ({ page, context }) => {
     const cdp = await context.newCDPSession(page);
     await cdp.send('WebAuthn.enable');
@@ -286,6 +365,7 @@ test.describe('M1 browser E2E', () => {
     await page.locator('#settings-tab-passkeys').click();
     await expect(page.locator('#settings-panel-passkeys')).toBeVisible();
     await page.fill('#passkey-label', 'E2E Key');
+    passkeyMayExist = true;
     await page.click('#register-passkey');
     await expect(page.locator('#passkey-status')).toContainText('追加しました');
     await expect(page.locator('#passkey-list')).toContainText('E2E Key');
@@ -317,13 +397,13 @@ test.describe('M1 browser E2E', () => {
     expect(session?.sameSite).toBe('Lax');
 
     // 3) Upload a scan ZIP and a PDF through the upload form.
-    await uploadBook(page, path.join(FIXTURES, 'scan-book.zip'), {
+    scanBookId = await uploadBook(page, path.join(FIXTURES, 'scan-book.zip'), {
       title: 'E2E スキャン本',
       author: 'E2E 著者',
       folder: 'E2E/スキャン',
       tags: 'e2e-scan, スキャン',
     });
-    await uploadBook(page, path.join(FIXTURES, 'sample.pdf'), {
+    pdfBookId = await uploadBook(page, path.join(FIXTURES, 'sample.pdf'), {
       title: 'E2E PDF 本',
       author: 'E2E 著者',
       folder: 'E2E/PDF',
@@ -1233,6 +1313,7 @@ test.describe('M1 browser E2E', () => {
     await expect(page.locator('.book-card').filter({ hasText: 'E2E PDF 本 改' })).toHaveCount(0);
     const deletedBook = await page.request.get(`${BASE_URL}/api/v1/books/${pdfId}`);
     expect(deletedBook.status()).toBe(404);
+    pdfBookDeleted = true;
 
     // 9) Settings passkey deletion after all passkey-login assertions are done.
     await page.click('#settings-button');
@@ -1247,11 +1328,14 @@ test.describe('M1 browser E2E', () => {
     await expect(page.locator('.passkey-item')).toHaveCount(0);
     await expect(page.locator('#passkey-list')).not.toContainText('E2E Key');
     await expect(page.locator('#passkey-status')).toContainText('削除しました');
+    passkeyCleared = true;
 
     // 10) Viewer topbar has only close + title; logout tears down annotation polling and listeners.
     await page.click('#settings-back');
     await expect(page.locator('.book-card')).toHaveCount(1);
     const scanCard = page.locator('.book-card').filter({ hasText: 'E2E スキャン本' });
+    const scanCardBookId = await scanCard.getAttribute('data-book-id');
+    expect(scanCardBookId).toBe(scanBookId);
     await scanCard.locator('.book-card-link').click();
     await page.waitForURL(/#\/doc\/.+\/1$/);
     await waitForPageImage(page, 1);
@@ -1273,6 +1357,10 @@ test.describe('M1 browser E2E', () => {
     await page.waitForURL(/#\/$/);
     await expect(page.locator('.book-card')).toHaveCount(1);
     await expect(page.locator('#logout')).toBeVisible();
+    expect(scanBookId).toBeTruthy();
+    const deleteScanBook = await page.request.delete(`${BASE_URL}/api/v1/books/${encodeURIComponent(scanBookId!)}`);
+    expect(deleteScanBook.status()).toBe(204);
+    scanBookDeleted = true;
     await page.click('#logout');
     await expect(page.locator('#passkey-login')).toBeVisible();
     trackRequests = true;
