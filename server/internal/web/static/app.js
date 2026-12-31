@@ -403,6 +403,7 @@ function parseHash() {
 async function route() {
   if (!state.me?.authenticated) { renderLogin(); return; }
   const r = parseHash();
+  document.body.classList.toggle('viewer-open', r.name === 'viewer');
   const keepViewerShell = r.name === 'viewer' && viewerShell && viewerShell.bookId === r.bookId && document.getElementById('page-stage');
   state.route = r;
   if (!keepViewerShell) {
