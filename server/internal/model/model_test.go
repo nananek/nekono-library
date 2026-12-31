@@ -86,13 +86,24 @@ func TestPageIndexFromNumberForStorageBounds(t *testing.T) {
 		{-1, 0, false},
 		{1, 0, true},
 		{33, 32, true},
-		{MaxStoredPageNumber, MaxStoredPageIndex, true},
-		{MaxStoredPageNumber + 1, 0, false},
 	}
 	for _, tc := range cases {
 		got, ok := PageIndexFromNumberForStorage(tc.number)
 		if ok != tc.ok || (ok && got != tc.index) {
 			t.Errorf("PageIndexFromNumberForStorage(%d)=(%d,%v) want (%d,%v)", tc.number, got, ok, tc.index, tc.ok)
+		}
+	}
+	// The upper storage boundary (2^31) is only representable by PageNumber
+	// on 64-bit platforms; keep the test compiling and meaningful on 386/arm.
+	if int64(^uint(0)>>1) >= MaxStoredPageNumber {
+		boundary := int64(1) << 31
+		maxNumber := PageNumber(boundary)
+		if got, ok := PageIndexFromNumberForStorage(maxNumber); !ok || got != PageIndex(MaxStoredPageIndex) {
+			t.Errorf("PageIndexFromNumberForStorage(2^31)=(%d,%v) want (%d,true)", got, ok, MaxStoredPageIndex)
+		}
+		overflow := PageNumber(boundary + 1)
+		if got, ok := PageIndexFromNumberForStorage(overflow); ok || got != 0 {
+			t.Errorf("PageIndexFromNumberForStorage(2^31+1)=(%d,%v) want (0,false)", got, ok)
 		}
 	}
 }

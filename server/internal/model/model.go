@@ -144,8 +144,8 @@ type PageIndex int
 type PageNumber int
 
 const (
-	MaxStoredPageIndex  PageIndex  = 1<<31 - 1
-	MaxStoredPageNumber PageNumber = 1 << 31
+	MaxStoredPageIndex  = 1<<31 - 1
+	MaxStoredPageNumber = 1 << 31
 )
 
 func PageNumberFromIndex(index PageIndex) PageNumber {
@@ -170,7 +170,8 @@ func PageIndexFromNumber(number PageNumber) PageIndex {
 // zero-based index bound to PostgreSQL integer columns (pages.idx,
 // ops.page_idx), rejecting values whose index does not fit in int32.
 func PageIndexFromNumberForStorage(number PageNumber) (PageIndex, bool) {
-	if number < 1 || number > MaxStoredPageNumber {
+	n := int64(number)
+	if n < 1 || n > MaxStoredPageNumber {
 		return 0, false
 	}
 	return PageIndexFromNumber(number), true
