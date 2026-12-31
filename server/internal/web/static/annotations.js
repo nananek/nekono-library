@@ -262,12 +262,11 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
 
   function newUuid() {
     if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID();
-    const bytes = new Uint8Array(16);
-    if (globalThis.crypto?.getRandomValues) {
-      globalThis.crypto.getRandomValues(bytes);
-    } else {
-      for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+    if (typeof globalThis.crypto?.getRandomValues !== 'function') {
+      throw new Error('secure random source unavailable');
     }
+    const bytes = new Uint8Array(16);
+    globalThis.crypto.getRandomValues(bytes);
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
@@ -407,8 +406,19 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
       const key = `${tool}:${colors.join(',')}:${selected}`;
       if (paletteEl.dataset.key !== key) {
         paletteEl.dataset.key = key;
-        paletteEl.innerHTML = colors.map((c, i) => `
-          <button type="button" class="annot-palette-btn${i === selected ? ' active' : ''}" data-color-slot="${i}" data-color="${c}" style="background:${c}" aria-label="色スロット ${i + 1} ${c}" title="色 ${i + 1}（長押し/右クリックで変更）" aria-pressed="${i === selected ? 'true' : 'false'}"></button>`).join('');
+        paletteEl.replaceChildren();
+        colors.forEach((c, i) => {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = `annot-palette-btn${i === selected ? ' active' : ''}`;
+          btn.dataset.colorSlot = String(i);
+          btn.dataset.color = String(c);
+          btn.style.background = String(c);
+          btn.setAttribute('aria-label', `色スロット ${i + 1} ${String(c)}`);
+          btn.title = `色 ${i + 1}（長押し/右クリックで変更）`;
+          btn.setAttribute('aria-pressed', i === selected ? 'true' : 'false');
+          paletteEl.append(btn);
+        });
       }
     }
   }
@@ -423,15 +433,34 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
       if (widthPresetsEl.dataset.key !== key) {
         widthPresetsEl.dataset.key = key;
         const maxWidth = Math.max(...widths.map((w) => Number(w) || 1), 1);
-        widthPresetsEl.innerHTML = widths.map((w, i) => {
+        widthPresetsEl.replaceChildren();
+        widths.forEach((w, i) => {
           const meta = WIDTH_SLOT_META[i] || WIDTH_SLOT_META[1];
           const value = Number(w) || 1;
           const strokeWidth = clamp(1.2 + (value / maxWidth) * 4.8, 1, 6);
-          return `
-            <button type="button" class="annot-width-btn${i === selected ? ' active' : ''}" data-width-slot="${i}" data-width-value="${value}" aria-label="${meta.title} ${formatWidth(value)} pt" title="${meta.title} ${formatWidth(value)} pt（長押し/右クリックで調整）" aria-pressed="${i === selected ? 'true' : 'false'}">
-              <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><line class="width-line width-${meta.id}" x1="4" y1="12" x2="20" y2="12" style="stroke-width:${strokeWidth.toFixed(2)}"></line></svg>
-            </button>`;
-        }).join('');
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = `annot-width-btn${i === selected ? ' active' : ''}`;
+          btn.dataset.widthSlot = String(i);
+          btn.dataset.widthValue = String(value);
+          btn.setAttribute('aria-label', `${meta.title} ${formatWidth(value)} pt`);
+          btn.title = `${meta.title} ${formatWidth(value)} pt（長押し/右クリックで調整）`;
+          btn.setAttribute('aria-pressed', i === selected ? 'true' : 'false');
+          const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+          svg.setAttribute('viewBox', '0 0 24 24');
+          svg.setAttribute('aria-hidden', 'true');
+          svg.setAttribute('focusable', 'false');
+          const line = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+          line.setAttribute('class', `width-line width-${meta.id}`);
+          line.setAttribute('x1', '4');
+          line.setAttribute('y1', '12');
+          line.setAttribute('x2', '20');
+          line.setAttribute('y2', '12');
+          line.style.strokeWidth = strokeWidth.toFixed(2);
+          svg.append(line);
+          btn.append(svg);
+          widthPresetsEl.append(btn);
+        });
       }
     }
   }
@@ -492,9 +521,9 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
     const value = Number(widths[index]) || toolWidth(tool, index);
     const range = WIDTH_RANGES[tool] || WIDTH_RANGES.pen;
     slotPopover.innerHTML = `
-      <div class="slot-popover-head">太さ <span id="slot-width-value">${formatWidth(value)}</span> pt</div>
+      <div class="slot-popover-head">太さ <span id="slot-width-value"></span> pt</div>
       <div class="slot-width-preview" aria-hidden="true"><span id="slot-width-preview-line"></span></div>
-      <input type="range" id="slot-width-range" min="${range.min}" max="${range.max}" step="${range.step}" value="${value}" aria-label="スロットの太さ">
+      <input type="range" id="slot-width-range" aria-label="スロットの太さ">
     `;
     slotPopover.dataset.slotKind = 'width';
     slotPopover.dataset.slotIndex = String(index);
@@ -503,6 +532,13 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
     const rangeInput = slotPopover.querySelector('#slot-width-range');
     const valueEl = slotPopover.querySelector('#slot-width-value');
     const previewLine = slotPopover.querySelector('#slot-width-preview-line');
+    if (rangeInput) {
+      rangeInput.min = String(range.min);
+      rangeInput.max = String(range.max);
+      rangeInput.step = String(range.step);
+      rangeInput.value = String(value);
+    }
+    if (valueEl) valueEl.textContent = formatWidth(value);
     const updatePreview = (next) => {
       const px = 1 + (clamp(next, range.min, range.max) / range.max) * 7;
       if (previewLine) previewLine.style.height = `${px.toFixed(2)}px`;
@@ -529,14 +565,17 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
     const colors = editor.toolColors[tool] || TOOL_DEFAULT_COLORS.pen;
     const value = colors[index] || TOOL_DEFAULT_COLORS[tool]?.[0] || '#24221f';
     slotPopover.innerHTML = `
-      <div class="slot-popover-head">色スロット ${index + 1}</div>
-      <input type="color" id="slot-color-input" value="${value}" aria-label="スロットの色">
+      <div class="slot-popover-head">色スロット <span id="slot-color-number"></span></div>
+      <input type="color" id="slot-color-input" aria-label="スロットの色">
     `;
     slotPopover.dataset.slotKind = 'color';
     slotPopover.dataset.slotIndex = String(index);
     slotPopover.classList.remove('hidden');
     slotEdit = { kind: 'color', tool, index };
+    const numberEl = slotPopover.querySelector('#slot-color-number');
+    if (numberEl) numberEl.textContent = String(index + 1);
     const input = slotPopover.querySelector('#slot-color-input');
+    if (input) input.value = value;
     input?.addEventListener('input', () => {
       const hex = normalizeHex(input.value);
       if (!hex) return;

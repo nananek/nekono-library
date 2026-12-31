@@ -69,7 +69,7 @@ func (s *Server) handleRegisterDevice(w http.ResponseWriter, r *http.Request, _ 
 		Name string `json:"name"`
 	}
 	if err := decodeJSON(r, &in); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		writeError(w, http.StatusBadRequest, "invalid_json", "invalid JSON body")
 		return
 	}
 	in.Name = strings.TrimSpace(in.Name)
@@ -81,12 +81,12 @@ func (s *Server) handleRegisterDevice(w http.ResponseWriter, r *http.Request, _ 
 	if id == "" {
 		id = uuid.NewString()
 	} else if err := annotations.ValidateDeviceID(id); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_device_id", err.Error())
+		writeError(w, http.StatusBadRequest, "invalid_device_id", "invalid device_id")
 		return
 	}
 	dev, created, err := s.store.RegisterDevice(r.Context(), id, in.Name)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", err.Error())
+		writeInternalError(w, err)
 		return
 	}
 	status := http.StatusOK
@@ -99,7 +99,7 @@ func (s *Server) handleRegisterDevice(w http.ResponseWriter, r *http.Request, _ 
 func (s *Server) handleListDevices(w http.ResponseWriter, r *http.Request, _ model.Session) {
 	devices, err := s.store.ListDevices(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", err.Error())
+		writeInternalError(w, err)
 		return
 	}
 	if devices == nil {
@@ -126,7 +126,7 @@ func parseOpsRequest(r *http.Request) ([]model.OpInput, error) {
 		rawOps = []json.RawMessage{trimmed}
 	case '[':
 		if err := json.Unmarshal(trimmed, &rawOps); err != nil {
-			return nil, badRequest("invalid_json", err.Error())
+			return nil, badRequest("invalid_json", "invalid JSON body")
 		}
 	default:
 		return nil, badRequest("invalid_json", "expected an operation object or array")
@@ -151,7 +151,7 @@ func parseOpsRequest(r *http.Request) ([]model.OpInput, error) {
 func parseOp(raw json.RawMessage) (model.OpInput, error) {
 	var wire opWire
 	if err := decodeStrict(raw, &wire); err != nil {
-		return model.OpInput{}, badRequest("invalid_json", err.Error())
+		return model.OpInput{}, badRequest("invalid_json", "invalid JSON body")
 	}
 	if wire.OpID == nil || strings.TrimSpace(*wire.OpID) == "" {
 		return model.OpInput{}, badRequest("invalid_request", "op_id is required")
@@ -183,7 +183,7 @@ func parseOp(raw json.RawMessage) (model.OpInput, error) {
 		return model.OpInput{}, badRequest("invalid_device_id", "device_id is required")
 	}
 	if err := annotations.ValidateDeviceID(*wire.DeviceID); err != nil {
-		return model.OpInput{}, badRequest("invalid_device_id", err.Error())
+		return model.OpInput{}, badRequest("invalid_device_id", "invalid device_id")
 	}
 	if wire.LWW == nil || wire.LWW.Counter == nil || wire.LWW.Hash == nil {
 		return model.OpInput{}, badRequest("invalid_request", "lww.counter and lww.hash are required")
@@ -209,7 +209,7 @@ func parseOp(raw json.RawMessage) (model.OpInput, error) {
 		}
 		kind, canonical, err := annotations.ValidateElement(wire.Element, op.ElemID)
 		if err != nil {
-			return model.OpInput{}, badRequest("invalid_element", err.Error())
+			return model.OpInput{}, badRequest("invalid_element", "invalid annotation element")
 		}
 		op.ElementKind = kind
 		op.Element = canonical
@@ -233,7 +233,7 @@ func (s *Server) handlePostOps(w http.ResponseWriter, r *http.Request, _ model.S
 		if errors.As(err, &re) {
 			writeError(w, re.status, re.code, re.message)
 		} else {
-			writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+			writeError(w, http.StatusBadRequest, "invalid_request", "invalid request")
 		}
 		return
 	}
@@ -249,7 +249,7 @@ func (s *Server) handlePostOps(w http.ResponseWriter, r *http.Request, _ model.S
 		case errors.Is(err, db.ErrOpConflict):
 			writeError(w, http.StatusConflict, "op_conflict", "op_id already exists with different content")
 		default:
-			writeError(w, http.StatusInternalServerError, "internal", err.Error())
+			writeInternalError(w, err)
 		}
 		return
 	}
@@ -290,7 +290,7 @@ func (s *Server) handleGetChanges(w http.ResponseWriter, r *http.Request, _ mode
 			writeError(w, http.StatusNotFound, "not_found", "book not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "internal", err.Error())
+		writeInternalError(w, err)
 		return
 	}
 	if ops == nil {

@@ -296,14 +296,19 @@ func (m *pdfImageManager) add(data []byte) (*pdfImage, error) {
 	return img, nil
 }
 
+const maxEmbeddedImagePixels = 100_000_000
+
 func (m *pdfImageManager) embed(data []byte, name string) (*pdfImage, error) {
 	ct := detectImageType(data)
 	if ct == "" {
 		return nil, errors.New("unsupported image format")
 	}
+	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || int64(cfg.Width)*int64(cfg.Height) > maxEmbeddedImagePixels {
+		return nil, errors.New("invalid image dimensions")
+	}
 	if ct == "image/jpeg" {
-		cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
-		if err != nil || format != "jpeg" || cfg.Width <= 0 || cfg.Height <= 0 {
+		if format != "jpeg" {
 			return nil, errors.New("invalid jpeg")
 		}
 		num := m.b.allocStream(data, fmt.Sprintf(
@@ -311,17 +316,25 @@ func (m *pdfImageManager) embed(data []byte, name string) (*pdfImage, error) {
 			cfg.Width, cfg.Height))
 		return &pdfImage{name: name, objNum: num}, nil
 	}
+	wantFormat := "png"
+	if ct == "image/webp" {
+		wantFormat = "webp"
+	}
+	if format != wantFormat {
+		return nil, errors.New("invalid image format")
+	}
 	img, _, err := image.Decode(bytes.NewReader(data))
 	if err != nil {
 		return nil, err
 	}
 	bounds := img.Bounds()
 	w, h := bounds.Dx(), bounds.Dy()
-	if w <= 0 || h <= 0 {
-		return nil, errors.New("invalid png dimensions")
+	if w <= 0 || h <= 0 || int64(w)*int64(h) > maxEmbeddedImagePixels {
+		return nil, errors.New("invalid image dimensions")
 	}
-	rgb := make([]byte, 0, w*h*3)
-	alpha := make([]byte, 0, w*h)
+	pixelCount := int64(w) * int64(h)
+	rgb := make([]byte, 0, int(pixelCount*3))
+	alpha := make([]byte, 0, int(pixelCount))
 	opaque := true
 	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
 		for x := bounds.Min.X; x < bounds.Max.X; x++ {

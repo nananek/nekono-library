@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
 )
 
 type Local struct {
@@ -27,7 +28,12 @@ func (l *Local) path(key string) (string, error) {
 	if err := ValidateKey(key); err != nil {
 		return "", err
 	}
-	return filepath.Join(l.root, filepath.FromSlash(key)), nil
+	p := filepath.Join(l.root, filepath.FromSlash(key))
+	rel, err := filepath.Rel(l.root, p)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("invalid object key %q", key)
+	}
+	return p, nil
 }
 
 func (l *Local) Put(_ context.Context, key string, r io.Reader, size int64, _ string) error {

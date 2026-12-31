@@ -13,9 +13,18 @@ import (
 	_ "golang.org/x/image/webp"
 )
 
+const (
+	maxRenderedImageWidth = 4000
+	maxRenderedImageDim   = 20000
+	maxRenderedImagePix   = 50_000_000
+)
+
 func renderImageJPEG(ctx context.Context, data []byte, width int) ([]byte, error) {
 	if width <= 0 {
 		width = 1200
+	}
+	if width > maxRenderedImageWidth {
+		width = maxRenderedImageWidth
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -29,10 +38,14 @@ func renderImageJPEG(ctx context.Context, data []byte, width int) ([]byte, error
 	if sw <= 0 || sh <= 0 {
 		return nil, fmt.Errorf("invalid image dimensions %dx%d", sw, sh)
 	}
-	th := int(math.Round(float64(sh) * float64(width) / float64(sw)))
-	if th < 1 {
-		th = 1
+	thF := math.Round(float64(sh) * float64(width) / float64(sw))
+	if !math.IsNaN(thF) && !math.IsInf(thF, 0) && thF < 1 {
+		thF = 1
 	}
+	if math.IsNaN(thF) || math.IsInf(thF, 0) || thF > maxRenderedImageDim || float64(width)*thF > maxRenderedImagePix {
+		return nil, fmt.Errorf("rendered image dimensions out of range: %dx%.0f", width, thF)
+	}
+	th := int(thF)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
