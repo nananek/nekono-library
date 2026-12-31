@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -689,5 +690,273 @@ func TestIntegrationUploadReclaimQueueRetriesDeleteFailure(t *testing.T) {
 	}
 	if n := e.reclaimRows(t, id); n != 0 {
 		t.Fatalf("reclaim rows remained after retry=%d", n)
+	}
+}
+
+type blockingVersionBlobs struct {
+	storage.BlobStore
+	uploadID string
+	entered  chan struct{}
+	release  chan struct{}
+	once     sync.Once
+	relOnce  sync.Once
+}
+
+func (b *blockingVersionBlobs) Get(ctx context.Context, key string) (io.ReadCloser, error) {
+	if strings.HasPrefix(key, "uploads/"+b.uploadID+".v-") {
+		b.once.Do(func() {
+			close(b.entered)
+			<-b.release
+		})
+	}
+	return b.BlobStore.Get(ctx, key)
+}
+
+func (b *blockingVersionBlobs) releaseNow() {
+	b.relOnce.Do(func() { close(b.release) })
+}
+
+func TestIntegrationUploadUUIDCaseVariantIsSerialized(t *testing.T) {
+	e := newUploadIT(t)
+	data := []byte("abcdefghijkl")
+	id := e.createUpload(t, int64(len(data)), "")
+	if w := e.putID(id, 0, data[:6]); w.Code != 200 {
+		t.Fatalf("put0 status=%d body=%s", w.Code, w.Body.String())
+	}
+	if w := e.putID(id, 6, data[6:]); w.Code != 200 {
+		t.Fatalf("put6 status=%d body=%s", w.Code, w.Body.String())
+	}
+	blocker := &blockingVersionBlobs{
+		BlobStore: e.blobs, uploadID: id,
+		entered: make(chan struct{}), release: make(chan struct{}),
+	}
+	defer blocker.releaseNow()
+	e.srv = New(Options{Config: e.srv.cfg, Store: e.store, Auth: e.srv.auth, Blobs: blocker})
+	compCh := make(chan *httptest.ResponseRecorder, 1)
+	go func() { compCh <- e.complete(id, map[string]any{"title": "CaseVariant"}) }()
+	select {
+	case <-blocker.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("complete did not reach versioned-part verification")
+	}
+	putCh := make(chan *httptest.ResponseRecorder, 1)
+	go func() { putCh <- e.putID(strings.ToUpper(id), 0, []byte("ab")) }()
+	var putResp *httptest.ResponseRecorder
+	select {
+	case putResp = <-putCh:
+		if putResp.Code == http.StatusOK {
+			t.Fatalf("case-variant PUT bypassed the upload lock: status=%d body=%s", putResp.Code, putResp.Body.String())
+		}
+	case <-time.After(150 * time.Millisecond):
+	}
+	blocker.releaseNow()
+	compResp := <-compCh
+	if putResp == nil {
+		putResp = <-putCh
+	}
+	if compResp.Code != http.StatusAccepted {
+		t.Fatalf("complete status=%d body=%s", compResp.Code, compResp.Body.String())
+	}
+	if putResp.Code != http.StatusConflict {
+		t.Fatalf("case-variant PUT after complete status=%d body=%s", putResp.Code, putResp.Body.String())
+	}
+	got, ok := e.readKey(t, storage.UploadKey(id))
+	if !ok || !bytes.Equal(got, data) {
+		t.Fatalf("final object=%q ok=%v want=%q", got, ok, data)
+	}
+}
+
+func TestIntegrationUploadLegacyStagedRejectedWithoutDataLoss(t *testing.T) {
+	e := newUploadIT(t)
+	ctx := context.Background()
+	id := uuid.NewString()
+	key := storage.UploadKey(id)
+	data := []byte("helloWORLD")
+	if err := e.blobs.Put(ctx, key, bytes.NewReader(data), int64(len(data)), "application/octet-stream"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.store.Pool().Exec(ctx, `INSERT INTO uploads(id, state, filename, size, object_key, expires_at, chunk_size, multipart_id, mode, parts)
+		VALUES($1::uuid, 'open', 'legacy-staged.bin', $2, $3, now() + interval '1 hour', 1024, 'staged', 'multipart',
+		'{"-1":{"etag":"staged","size":5,"offset":0},"-6":{"etag":"staged","size":5,"offset":5}}'::jsonb)`,
+		id, len(data), key); err != nil {
+		t.Fatal(err)
+	}
+	if w := e.complete(id, map[string]any{"title": "LegacyStaged"}); w.Code != http.StatusConflict {
+		t.Fatalf("legacy staged complete status=%d body=%s", w.Code, w.Body.String())
+	}
+	if w := e.putID(id, 0, []byte("zz")); w.Code != http.StatusConflict {
+		t.Fatalf("legacy staged put status=%d body=%s", w.Code, w.Body.String())
+	}
+	got, ok := e.readKey(t, key)
+	if !ok || !bytes.Equal(got, data) {
+		t.Fatalf("legacy staged object changed: got=%q ok=%v want=%q", got, ok, data)
+	}
+	if e.jobCount(t) != 0 {
+		t.Fatalf("job created for legacy staged upload=%d", e.jobCount(t))
+	}
+}
+
+func TestIntegrationUploadConvertedBaseMissingDigestRejected(t *testing.T) {
+	e := newUploadIT(t)
+	ctx := context.Background()
+	id := uuid.NewString()
+	key := storage.UploadKey(id)
+	data := []byte("abcdefghijkl")
+	mp, err := e.blobs.CreateMultipartUpload(ctx, key, "application/octet-stream")
+	if err != nil {
+		t.Fatal(err)
+	}
+	etag, err := e.blobs.UploadPart(ctx, key, mp, 1, bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.store.InsertUpload(ctx, model.Upload{
+		ID: id, State: "open", Filename: "missing-digest.bin", Size: int64(len(data)),
+		ObjectKey: key, ExpiresAt: time.Now().Add(time.Hour), CreatedAt: time.Now(),
+		ChunkSize: int64(len(data)), MultipartID: mp, Mode: "multipart",
+		Parts: map[string]model.UploadPartInfo{
+			"1": {ETag: etag, Size: int64(len(data)), Offset: 0},
+		},
+		Metadata: map[string]any{},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if w := e.putID(id, 10, []byte("ZZ")); w.Code != 200 {
+		t.Fatalf("conversion put status=%d body=%s", w.Code, w.Body.String())
+	}
+	if w := e.complete(id, map[string]any{"title": "MissingDigest"}); w.Code != http.StatusConflict {
+		t.Fatalf("complete accepted legacy base without digest: status=%d body=%s", w.Code, w.Body.String())
+	}
+	if e.jobCount(t) != 0 {
+		t.Fatalf("job created for missing digest upload=%d", e.jobCount(t))
+	}
+}
+
+type failFinalizeOnceStore struct {
+	*db.Store
+	fail atomic.Bool
+}
+
+func (s *failFinalizeOnceStore) FinalizeCompletedUpload(ctx context.Context, id string) (string, error) {
+	if s.fail.Swap(false) {
+		return "", errors.New("simulated crash after final object write")
+	}
+	return s.Store.FinalizeCompletedUpload(ctx, id)
+}
+
+func TestIntegrationUploadCompletingRetryAfterFinalPutCrashWithBase(t *testing.T) {
+	e := newUploadIT(t)
+	ctx := context.Background()
+	id := uuid.NewString()
+	key := storage.UploadKey(id)
+	data := []byte("abcdef")
+	prefix := data[:3]
+	mp, err := e.blobs.CreateMultipartUpload(ctx, key, "application/octet-stream")
+	if err != nil {
+		t.Fatal(err)
+	}
+	etag, err := e.blobs.UploadPart(ctx, key, mp, 1, bytes.NewReader(prefix), int64(len(prefix)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefixSum := sha256.Sum256(prefix)
+	dataSum := sha256.Sum256(data)
+	if err := e.store.InsertUpload(ctx, model.Upload{
+		ID: id, State: "open", Filename: "crash-retry.bin", Size: int64(len(data)),
+		SHA256: hex.EncodeToString(dataSum[:]), ObjectKey: key,
+		ExpiresAt: time.Now().Add(time.Hour), CreatedAt: time.Now(), ChunkSize: 3,
+		MultipartID: mp, Mode: "multipart",
+		Parts: map[string]model.UploadPartInfo{
+			"1": {ETag: etag, Size: 3, Offset: 0, SHA256: hex.EncodeToString(prefixSum[:])},
+		},
+		Metadata: map[string]any{},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if w := e.putID(id, 4, []byte("ef")); w.Code != 200 {
+		t.Fatalf("put offset4 status=%d body=%s", w.Code, w.Body.String())
+	}
+	if w := e.putID(id, 3, []byte("d")); w.Code != 200 {
+		t.Fatalf("put offset3 status=%d body=%s", w.Code, w.Body.String())
+	}
+	failStore := &failFinalizeOnceStore{Store: e.store}
+	failStore.fail.Store(true)
+	e.srv = New(Options{Config: e.srv.cfg, Store: failStore, Auth: e.srv.auth, Blobs: e.blobs})
+	if w := e.complete(id, map[string]any{"title": "CrashRetry"}); w.Code == http.StatusAccepted {
+		t.Fatalf("first complete unexpectedly succeeded without finalize")
+	}
+	e.srv = New(Options{Config: e.srv.cfg, Store: e.store, Auth: e.srv.auth, Blobs: e.blobs})
+	if w := e.complete(id, map[string]any{}); w.Code != http.StatusAccepted {
+		t.Fatalf("retry after crash status=%d body=%s", w.Code, w.Body.String())
+	}
+	got, ok := e.readKey(t, key)
+	if !ok || !bytes.Equal(got, data) {
+		t.Fatalf("final object=%q ok=%v want=%q", got, ok, data)
+	}
+	if e.jobCount(t) != 1 {
+		t.Fatalf("job count after retry=%d want 1", e.jobCount(t))
+	}
+}
+
+type flakyAbortBlobs struct {
+	storage.BlobStore
+	fail      atomic.Bool
+	attempts  atomic.Int32
+	successes atomic.Int32
+}
+
+func (b *flakyAbortBlobs) AbortMultipartUpload(ctx context.Context, key, uploadID string) error {
+	b.attempts.Add(1)
+	if b.fail.Load() {
+		return errors.New("injected abort failure")
+	}
+	err := b.BlobStore.AbortMultipartUpload(ctx, key, uploadID)
+	if err == nil {
+		b.successes.Add(1)
+	}
+	return err
+}
+
+func TestIntegrationUploadLegacyMultipartAbortRetriedAfterDelete(t *testing.T) {
+	e := newUploadIT(t)
+	ctx := context.Background()
+	id := uuid.NewString()
+	key := storage.UploadKey(id)
+	mp, err := e.blobs.CreateMultipartUpload(ctx, key, "application/octet-stream")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.blobs.UploadPart(ctx, key, mp, 1, bytes.NewReader([]byte("12345")), 5); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.store.InsertUpload(ctx, model.Upload{
+		ID: id, State: "open", Filename: "abort.bin", Size: 10,
+		ObjectKey: key, ExpiresAt: time.Now().Add(time.Hour), CreatedAt: time.Now(),
+		ChunkSize: 5, MultipartID: mp, Mode: "multipart", Metadata: map[string]any{},
+		Parts: map[string]model.UploadPartInfo{},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	wrapper := &flakyAbortBlobs{BlobStore: e.blobs}
+	wrapper.fail.Store(true)
+	e.srv = New(Options{Config: e.srv.cfg, Store: e.store, Auth: e.srv.auth, Blobs: wrapper})
+	if w := e.do("DELETE", "/api/v1/uploads/"+id, nil, ""); w.Code != http.StatusNoContent {
+		t.Fatalf("delete status=%d body=%s", w.Code, w.Body.String())
+	}
+	if wrapper.attempts.Load() == 0 {
+		t.Fatal("delete did not attempt to abort legacy multipart upload")
+	}
+	var queued int
+	if err := e.store.Pool().QueryRow(ctx, `SELECT count(*) FROM upload_reclaim_queue WHERE upload_id=$1::uuid AND multipart_id <> ''`, id).Scan(&queued); err != nil {
+		t.Fatal(err)
+	}
+	if queued == 0 {
+		t.Fatal("failed abort was not recorded in the durable queue")
+	}
+	wrapper.fail.Store(false)
+	worker := jobs.NewWorker(e.store, wrapper, t.TempDir(), nil)
+	worker.CleanupOnce(ctx)
+	if wrapper.successes.Load() == 0 {
+		t.Fatalf("abort was not retried by worker (attempts=%d successes=%d)", wrapper.attempts.Load(), wrapper.successes.Load())
 	}
 }
