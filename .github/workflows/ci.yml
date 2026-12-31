@@ -132,9 +132,14 @@ jobs:
         run: docker rm -f library-pg library-sgw || true
 
   e2e:
-    name: Browser E2E (Playwright)
+    name: Browser E2E (Playwright) (${{ matrix.shard }}/3)
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -171,12 +176,12 @@ jobs:
         env:
           LIBRARY_SERVER_BIN: ${{ runner.temp }}/library-server
           E2E_PORT: "8080"
-        run: bash e2e/scripts/run-e2e.sh npm --prefix e2e test
+        run: bash e2e/scripts/run-e2e.sh npm --prefix e2e test -- --shard=${{ matrix.shard }}/3
       - name: Upload Playwright artifacts on failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: playwright-artifacts
+          name: playwright-artifacts-${{ matrix.shard }}
           path: |
             e2e/test-results
             e2e/playwright-report

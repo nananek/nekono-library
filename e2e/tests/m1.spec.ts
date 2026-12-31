@@ -1252,6 +1252,7 @@ test.describe('M1 browser E2E', () => {
     await page.click('#settings-back');
     await expect(page.locator('.book-card')).toHaveCount(1);
     const scanCard = page.locator('.book-card').filter({ hasText: 'E2E スキャン本' });
+    const scanBookId = await scanCard.getAttribute('data-book-id');
     await scanCard.locator('.book-card-link').click();
     await page.waitForURL(/#\/doc\/.+\/0$/);
     await waitForPageImage(page, 1);
@@ -1273,6 +1274,8 @@ test.describe('M1 browser E2E', () => {
     await page.waitForURL(/#\/$/);
     await expect(page.locator('.book-card')).toHaveCount(1);
     await expect(page.locator('#logout')).toBeVisible();
+    expect(scanBookId).toBeTruthy();
+    await page.request.delete(`${BASE_URL}/api/v1/books/${encodeURIComponent(scanBookId!)}`);
     await page.click('#logout');
     await expect(page.locator('#passkey-login')).toBeVisible();
     trackRequests = true;
