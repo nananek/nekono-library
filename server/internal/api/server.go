@@ -589,31 +589,55 @@ func (s *Server) handleDeleteBook(w http.ResponseWriter, r *http.Request, _ mode
 		writeInternalError(w, err)
 		return
 	}
-	if s.blobs != nil && len(keyList) > 0 {
-		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 30*time.Second)
-		defer cancel()
-		deleteBlob := func(ctx context.Context, key string) error {
-			err := s.blobs.Delete(ctx, key)
-			if errors.Is(err, storage.ErrNotFound) {
-				return nil
-			}
-			return err
-		}
-		seen := map[string]struct{}{}
-		for _, key := range keyList {
-			if key == "" {
-				continue
-			}
-			if _, dup := seen[key]; dup {
-				continue
-			}
-			seen[key] = struct{}{}
-			if _, err := s.store.ReclaimAssetIfUnused(cleanupCtx, key, deleteBlob); err != nil {
-				log.Printf("delete book %s asset %s: %q", id, key, err)
-			}
+	if len(keyList) > 0 {
+		baseCtx := context.WithoutCancel(r.Context())
+		syncCtx, cancel := context.WithTimeout(baseCtx, 2*time.Second)
+		completed := s.reclaimAssetKeys(syncCtx, keyList)
+		cancel()
+		if !completed {
+			go func() {
+				bgCtx, bgCancel := context.WithTimeout(baseCtx, 30*time.Second)
+				defer bgCancel()
+				s.reclaimAssetKeys(bgCtx, keyList)
+			}()
 		}
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) reclaimAssetKeys(ctx context.Context, keyList []string) bool {
+	if s.blobs == nil {
+		return true
+	}
+	deleteBlob := func(ctx context.Context, key string) error {
+		err := s.blobs.Delete(ctx, key)
+		if errors.Is(err, storage.ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+	seen := map[string]struct{}{}
+	completed := true
+	for _, key := range keyList {
+		if key == "" {
+			continue
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		if ctx.Err() != nil {
+			return false
+		}
+		if _, err := s.store.ReclaimAssetIfUnused(ctx, key, deleteBlob); err != nil {
+			log.Printf("delete book asset %s: %q", key, err)
+			if ctx.Err() != nil {
+				return false
+			}
+			completed = false
+		}
+	}
+	return completed
 }
 
 func (s *Server) handleGetPage(w http.ResponseWriter, r *http.Request, _ model.Session) {

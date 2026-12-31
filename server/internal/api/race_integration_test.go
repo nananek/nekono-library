@@ -67,7 +67,7 @@ func newRaceEnv(t *testing.T) *raceEnv {
 	})
 	if _, err := store.Pool().Exec(ctx, `TRUNCATE books, folders, tags, book_tags, pages, page_text_revisions,
 		elements, ops, outlines, jobs, uploads, users, passkeys, auth_challenges, sessions,
-		agent_tokens, approvals, audit_log, devices, book_assets, assets RESTART IDENTITY CASCADE`); err != nil {
+		agent_tokens, approvals, audit_log, devices, assets, book_assets, asset_reservations, asset_reclaim_queue RESTART IDENTITY CASCADE`); err != nil {
 		t.Fatalf("truncate: %v", err)
 	}
 	blobs, err := storage.NewLocal(t.TempDir())
@@ -249,6 +249,231 @@ func TestIntegrationUpdateBookRaceWithDelete(t *testing.T) {
 	}
 	if w := e.do("PATCH", "/api/v1/books/"+uuid.NewString(), []byte("{"), "application/json"); w.Code != http.StatusNotFound {
 		t.Fatalf("invalid JSON on missing book status=%d want 404", w.Code)
+	}
+}
+
+func (e *raceEnv) enqueueScanImport(t *testing.T, title string, img []byte, outlinePage int) (string, string) {
+	t.Helper()
+	ctx := context.Background()
+	meta, _ := json.Marshal(map[string]any{
+		"format": "nekono-library-scan/1",
+		"title":  title,
+		"dpi":    72,
+		"pages":  []any{map[string]any{"file": "p.png", "text": "scan", "width_pt": 12.0, "height_pt": 8.0}},
+		"outline": []any{
+			map[string]any{"title": "ch", "page": outlinePage, "children": []any{}},
+		},
+	})
+	var zipBuf bytes.Buffer
+	zw := zip.NewWriter(&zipBuf)
+	for name, data := range map[string][]byte{"meta.json": meta, "p.png": img} {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write(data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	zipData := zipBuf.Bytes()
+	zipSum := sha256.Sum256(zipData)
+	uploadID := uuid.NewString()
+	uploadKey := storage.UploadKey(uploadID)
+	if err := e.blobs.Put(ctx, uploadKey, bytes.NewReader(zipData), int64(len(zipData)), "application/octet-stream"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.store.InsertUpload(ctx, model.Upload{
+		ID: uploadID, State: "open", Filename: "import.zip", Size: int64(len(zipData)),
+		SHA256: hex.EncodeToString(zipSum[:]), Received: int64(len(zipData)), ObjectKey: uploadKey,
+		ExpiresAt: time.Now().Add(time.Hour), CreatedAt: time.Now(), ChunkSize: 16 << 20,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	jobID, err := e.store.CreateJob(ctx, "import_upload", map[string]any{"upload_id": uploadID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.store.CompleteUpload(ctx, uploadID, map[string]any{"title": title}, jobID); err != nil {
+		t.Fatal(err)
+	}
+	return uploadID, jobID
+}
+
+func TestIntegrationImportReuseAssetSurvivesDeleteRace(t *testing.T) {
+	e := newRaceEnv(t)
+	ctx := context.Background()
+	sum := sha256.Sum256(testPNGAsset)
+	sha := hex.EncodeToString(sum[:])
+	assetKey := storage.AssetKey(sha)
+	if err := e.blobs.Put(ctx, assetKey, bytes.NewReader(testPNGAsset), int64(len(testPNGAsset)), "image/png"); err != nil {
+		t.Fatal(err)
+	}
+	bookA := e.seedBook(t, "ReuseA", assetKey)
+	_ = e.seedBook(t, "ReuseAnchor", "assets/"+strings.Repeat("5", 64))
+	uploadID, jobID := e.enqueueScanImport(t, "ReuseB", testPNGAsset, 1)
+
+	lockTx, err := e.lockStore.Pool().Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lockTx.Exec(ctx, `LOCK TABLE outlines IN ACCESS EXCLUSIVE MODE`); err != nil {
+		lockTx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	worker := jobs.NewWorker(e.store, e.blobs, t.TempDir(), nil)
+	runCh := make(chan error, 1)
+	go func() {
+		ok, err := worker.RunOnce(ctx)
+		if err == nil && !ok {
+			err = errors.New("no job processed")
+		}
+		runCh <- err
+	}()
+	if !e.waitForLockedQuery("INSERT INTO outlines", 5*time.Second) {
+		lockTx.Rollback(ctx)
+		t.Fatal("import did not wait at outline insert")
+	}
+	if w := e.do("DELETE", "/api/v1/books/"+bookA, nil, ""); w.Code != http.StatusNoContent {
+		lockTx.Rollback(ctx)
+		t.Fatalf("delete owner status=%d body=%s", w.Code, w.Body.String())
+	}
+	if err := lockTx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-runCh:
+		if err != nil {
+			t.Fatalf("worker RunOnce: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("worker did not finish")
+	}
+	job, err := e.store.GetJob(ctx, jobID)
+	if err != nil || job.State != "done" {
+		t.Fatalf("import job=%+v err=%v", job, err)
+	}
+	bookB, _ := job.Result.(map[string]any)["book_id"].(string)
+	if bookB == "" {
+		t.Fatalf("missing book id in result=%v", job.Result)
+	}
+	if w := e.do("GET", "/api/v1/books/"+bookB+"/pages/1/image?w=80", nil, ""); w.Code != http.StatusOK {
+		t.Fatalf("page image status=%d body=%s", w.Code, w.Body.String())
+	}
+	if w := e.do("GET", "/api/v1/books/"+bookB+"/assets/"+sha, nil, ""); w.Code != http.StatusOK {
+		t.Fatalf("asset status=%d body=%s", w.Code, w.Body.String())
+	}
+	var reservations int
+	if err := e.store.Pool().QueryRow(ctx, `SELECT count(*) FROM asset_reservations WHERE owner_id=$1`, uploadID).Scan(&reservations); err != nil {
+		t.Fatal(err)
+	}
+	if reservations != 0 {
+		t.Fatalf("reservations after successful import=%d", reservations)
+	}
+}
+
+func TestIntegrationDeleteBookReclaimQueueWorkerRecovery(t *testing.T) {
+	e := newRaceEnv(t)
+	ctx := context.Background()
+	sum := sha256.Sum256(testPNGAsset)
+	sha := hex.EncodeToString(sum[:])
+	assetKey := storage.AssetKey(sha)
+	if err := e.blobs.Put(ctx, assetKey, bytes.NewReader(testPNGAsset), int64(len(testPNGAsset)), "image/png"); err != nil {
+		t.Fatal(err)
+	}
+	bookA := e.seedBook(t, "QueueA", assetKey)
+	bookB := e.seedBook(t, "QueueB", "assets/"+strings.Repeat("6", 64))
+	if _, err := e.store.DeleteBookAndListAssets(ctx, bookA); err != nil {
+		t.Fatal(err)
+	}
+	var queued bool
+	if err := e.store.Pool().QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM asset_reclaim_queue WHERE object_key=$1)`, assetKey).Scan(&queued); err != nil {
+		t.Fatal(err)
+	}
+	if !queued {
+		t.Fatal("delete transaction did not enqueue asset reclaim marker")
+	}
+	if _, err := e.blobs.Stat(ctx, assetKey); err != nil {
+		t.Fatalf("blob unexpectedly gone before cleanup: %v", err)
+	}
+	worker := jobs.NewWorker(e.store, e.blobs, t.TempDir(), nil)
+	worker.CleanupOnce(ctx)
+	if _, err := e.blobs.Stat(ctx, assetKey); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("worker did not reclaim queued blob: %v", err)
+	}
+	var queueLeft int
+	if err := e.store.Pool().QueryRow(ctx, `SELECT count(*) FROM asset_reclaim_queue WHERE object_key=$1`, assetKey).Scan(&queueLeft); err != nil {
+		t.Fatal(err)
+	}
+	if queueLeft != 0 {
+		t.Fatalf("queue row not removed after reclaim: %d", queueLeft)
+	}
+	if w := e.do("GET", "/api/v1/books/"+bookB+"/assets/"+sha, nil, ""); w.Code != http.StatusNotFound {
+		t.Fatalf("reclaimed asset still served: status=%d", w.Code)
+	}
+}
+
+func TestIntegrationDeleteBookCleanupTimeoutLeavesDurableQueue(t *testing.T) {
+	e := newRaceEnv(t)
+	ctx := context.Background()
+	sum := sha256.Sum256(testPNGAsset)
+	sha := hex.EncodeToString(sum[:])
+	assetKey := storage.AssetKey(sha)
+	if err := e.blobs.Put(ctx, assetKey, bytes.NewReader(testPNGAsset), int64(len(testPNGAsset)), "image/png"); err != nil {
+		t.Fatal(err)
+	}
+	bookA := e.seedBook(t, "TimeoutA", assetKey)
+	bookB := e.seedBook(t, "TimeoutB", "assets/"+strings.Repeat("7", 64))
+	lockTx, err := e.lockStore.Pool().Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lockTx.Exec(ctx, `SELECT object_key FROM assets WHERE object_key=$1 FOR UPDATE`, assetKey); err != nil {
+		lockTx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	delCh := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		delCh <- e.do("DELETE", "/api/v1/books/"+bookA, nil, "")
+	}()
+	var del *httptest.ResponseRecorder
+	select {
+	case del = <-delCh:
+	case <-time.After(10 * time.Second):
+		lockTx.Rollback(ctx)
+		t.Fatal("DELETE did not return after cleanup timeout")
+	}
+	if del.Code != http.StatusNoContent {
+		lockTx.Rollback(ctx)
+		t.Fatalf("delete status=%d body=%s", del.Code, del.Body.String())
+	}
+	var queued bool
+	if err := e.lockStore.Pool().QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM asset_reclaim_queue WHERE object_key=$1)`, assetKey).Scan(&queued); err != nil {
+		lockTx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	if !queued {
+		lockTx.Rollback(ctx)
+		t.Fatal("cleanup timeout did not leave durable reclaim marker")
+	}
+	if err := lockTx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		_, err := e.blobs.Stat(ctx, assetKey)
+		if errors.Is(err, storage.ErrNotFound) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("background cleanup did not reclaim blob: %v", err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if w := e.do("GET", "/api/v1/books/"+bookB+"/assets/"+sha, nil, ""); w.Code != http.StatusNotFound {
+		t.Fatalf("asset visible after delayed cleanup: status=%d", w.Code)
 	}
 }
 

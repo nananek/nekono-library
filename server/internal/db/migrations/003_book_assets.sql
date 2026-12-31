@@ -26,3 +26,19 @@ CREATE TABLE IF NOT EXISTS book_assets (
 );
 
 CREATE INDEX IF NOT EXISTS book_assets_object_key_idx ON book_assets (object_key);
+
+CREATE TABLE IF NOT EXISTS asset_reservations (
+    owner_id text NOT NULL,
+    object_key text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (owner_id, object_key)
+);
+
+CREATE INDEX IF NOT EXISTS asset_reservations_object_key_idx ON asset_reservations (object_key);
+
+CREATE TABLE IF NOT EXISTS asset_reclaim_queue (
+    object_key text PRIMARY KEY,
+    enqueued_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS asset_reclaim_queue_enqueued_idx ON asset_reclaim_queue (enqueued_at);

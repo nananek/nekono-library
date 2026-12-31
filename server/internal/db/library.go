@@ -261,6 +261,12 @@ func countActiveAssetOwners(ctx context.Context, q rowQuerier, key string) (int,
 	return n, err
 }
 
+func countAssetReservations(ctx context.Context, q rowQuerier, key string) (int, error) {
+	var n int
+	err := q.QueryRow(ctx, `SELECT count(*) FROM asset_reservations WHERE object_key=$1`, key).Scan(&n)
+	return n, err
+}
+
 func (s *Store) CountAssetReferences(ctx context.Context, key string) (int, error) {
 	return countAssetReferences(ctx, s.pool, key)
 }
@@ -276,6 +282,48 @@ func (s *Store) EnsureAsset(ctx context.Context, key string) error {
 	_, err := s.pool.Exec(ctx, `INSERT INTO assets(object_key, state) VALUES($1, 'active')
 		ON CONFLICT (object_key) DO UPDATE SET state='active', updated_at=now()
 		WHERE assets.state <> 'active'`, key)
+	return err
+}
+
+// ReserveAsset pins an asset for an in-flight import while ensuring the blob is
+// present. The blob callback and reservation row are serialized under the same
+// per-asset advisory lock used by reclamation.
+func (s *Store) ReserveAsset(ctx context.Context, ownerID, key string, ensureBlob func(context.Context) error) error {
+	if ownerID == "" {
+		return errors.New("reservation owner is required")
+	}
+	if key == "" {
+		return nil
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, key); err != nil {
+		return err
+	}
+	if ensureBlob != nil {
+		if err := ensureBlob(ctx); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO assets(object_key, state) VALUES($1, 'active')
+		ON CONFLICT (object_key) DO UPDATE SET state='active', updated_at=now()`, key); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO asset_reservations(owner_id, object_key) VALUES($1, $2)
+		ON CONFLICT DO NOTHING`, ownerID, key); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func (s *Store) ReleaseAssetReservations(ctx context.Context, ownerID string) error {
+	if ownerID == "" {
+		return nil
+	}
+	_, err := s.pool.Exec(ctx, `DELETE FROM asset_reservations WHERE owner_id=$1`, ownerID)
 	return err
 }
 
@@ -330,14 +378,18 @@ func (s *Store) ReclaimAssetIfUnused(ctx context.Context, key string, deleteBlob
 		return false, nil
 	}
 	owners, err := s.CountActiveAssetOwners(ctx, key)
-	if err != nil || owners != 0 {
+	if err != nil {
 		return false, err
+	}
+	if owners != 0 {
+		_, delErr := s.pool.Exec(ctx, `DELETE FROM asset_reclaim_queue WHERE object_key=$1`, key)
+		return false, delErr
 	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return false, err
 	}
-	defer tx.Rollback(ctx)
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, key); err != nil {
 		return false, err
 	}
@@ -350,6 +402,19 @@ func (s *Store) ReclaimAssetIfUnused(ctx context.Context, key string, deleteBlob
 		return false, err
 	}
 	if refs != 0 || owners != 0 {
+		if _, err := tx.Exec(ctx, `DELETE FROM asset_reclaim_queue WHERE object_key=$1`, key); err != nil {
+			return false, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return false, err
+		}
+		return false, nil
+	}
+	reservations, err := countAssetReservations(ctx, tx, key)
+	if err != nil {
+		return false, err
+	}
+	if reservations != 0 {
 		return false, nil
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO assets(object_key, state, updated_at) VALUES($1, 'deleting', now())
@@ -367,10 +432,34 @@ func (s *Store) ReclaimAssetIfUnused(ctx context.Context, key string, deleteBlob
 	if _, err := tx.Exec(ctx, `DELETE FROM assets WHERE object_key=$1`, key); err != nil {
 		return false, err
 	}
+	if _, err := tx.Exec(ctx, `DELETE FROM asset_reclaim_queue WHERE object_key=$1`, key); err != nil {
+		return false, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return false, err
 	}
 	return true, nil
+}
+
+func (s *Store) ListAssetReclaimQueue(ctx context.Context, limit int) ([]string, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := s.pool.Query(ctx, `SELECT object_key FROM asset_reclaim_queue
+		ORDER BY enqueued_at, object_key LIMIT $1`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var key string
+		if err := rows.Scan(&key); err != nil {
+			return nil, err
+		}
+		out = append(out, key)
+	}
+	return out, rows.Err()
 }
 
 func (s *Store) ListDeletingAssets(ctx context.Context, limit int) ([]string, error) {
@@ -653,6 +742,12 @@ func (s *Store) DeleteBookAndListAssets(ctx context.Context, id string) ([]strin
 	}
 	if _, err := tx.Exec(ctx, `DELETE FROM book_assets WHERE book_id=$1::uuid`, id); err != nil {
 		return nil, err
+	}
+	for _, key := range keys {
+		if _, err := tx.Exec(ctx, `INSERT INTO asset_reclaim_queue(object_key, enqueued_at)
+			VALUES($1, now()) ON CONFLICT (object_key) DO UPDATE SET enqueued_at=now()`, key); err != nil {
+			return nil, err
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err

@@ -20,12 +20,14 @@ import (
 )
 
 type ImportBookInput struct {
-	Title      string
-	Author     string
-	FolderID   string
-	FolderPath string
-	Tags       []string
-	Filename   string
+	Title         string
+	Author        string
+	FolderID      string
+	FolderPath    string
+	Tags          []string
+	Filename      string
+	ReservationID string
+	VerifyAsset   func(context.Context, string) error
 }
 
 func (s *Store) PersistImportedBook(ctx context.Context, input ImportBookInput, parsed *importer.ParsedBook, sha string) (bookID string, duplicate bool, err error) {
@@ -38,6 +40,11 @@ func (s *Store) PersistImportedBook(ctx context.Context, input ImportBookInput, 
 	var existing string
 	err = tx.QueryRow(ctx, `SELECT id::text FROM books WHERE sha256=$1 AND deleted_at IS NULL`, sha).Scan(&existing)
 	if err == nil {
+		if input.ReservationID != "" {
+			if _, err := tx.Exec(ctx, `DELETE FROM asset_reservations WHERE owner_id=$1`, input.ReservationID); err != nil {
+				return "", false, err
+			}
+		}
 		if err := tx.Commit(ctx); err != nil {
 			return "", false, err
 		}
@@ -192,12 +199,25 @@ func (s *Store) PersistImportedBook(ctx context.Context, input ImportBookInput, 
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, key); err != nil {
 			return "", false, err
 		}
+		if input.VerifyAsset != nil {
+			if err := input.VerifyAsset(ctx, key); err != nil {
+				return "", false, err
+			}
+		}
 		if _, err := tx.Exec(ctx, `INSERT INTO assets(object_key, state) VALUES($1, 'active')
 			ON CONFLICT (object_key) DO UPDATE SET state='active', updated_at=now()`, key); err != nil {
 			return "", false, err
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO book_assets(book_id, object_key) VALUES($1::uuid, $2)
 			ON CONFLICT DO NOTHING`, bookID, key); err != nil {
+			return "", false, err
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM asset_reclaim_queue WHERE object_key=$1`, key); err != nil {
+			return "", false, err
+		}
+	}
+	if input.ReservationID != "" {
+		if _, err := tx.Exec(ctx, `DELETE FROM asset_reservations WHERE owner_id=$1`, input.ReservationID); err != nil {
 			return "", false, err
 		}
 	}

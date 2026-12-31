@@ -201,15 +201,15 @@ func stringSliceArg(m map[string]any, key string) []string {
 }
 
 type blobSink struct {
-	ctx      context.Context
-	blobs    storage.BlobStore
-	mu       *sync.Mutex
-	created  *[]string
-	register func(context.Context, string) error
+	ctx     context.Context
+	blobs   storage.BlobStore
+	mu      *sync.Mutex
+	created *[]string
+	pin     func(ctx context.Context, key string, ensureBlob func(context.Context) error) error
 }
 
-func newBlobSink(ctx context.Context, blobs storage.BlobStore, register func(context.Context, string) error) blobSink {
-	return blobSink{ctx: ctx, blobs: blobs, mu: &sync.Mutex{}, created: &[]string{}, register: register}
+func newBlobSink(ctx context.Context, blobs storage.BlobStore, pin func(context.Context, string, func(context.Context) error) error) blobSink {
+	return blobSink{ctx: ctx, blobs: blobs, mu: &sync.Mutex{}, created: &[]string{}, pin: pin}
 }
 
 func (s blobSink) PutBytes(ctx context.Context, data []byte, contentType string) (string, error) {
@@ -219,26 +219,28 @@ func (s blobSink) PutBytes(ctx context.Context, data []byte, contentType string)
 	}
 	sum := sha256.Sum256(data)
 	key := storage.AssetKey(hex.EncodeToString(sum[:]))
-	if _, err := s.blobs.Stat(ctx, key); err == nil {
-		if s.register != nil {
-			if err := s.register(ctx, key); err != nil {
-				return "", err
-			}
+	ensureBlob := func(ctx context.Context) error {
+		if _, err := s.blobs.Stat(ctx, key); err == nil {
+			return nil
+		} else if !errors.Is(err, storage.ErrNotFound) {
+			return err
 		}
-		return key, nil
-	} else if !errors.Is(err, storage.ErrNotFound) {
-		return "", err
+		if err := s.blobs.Put(ctx, key, bytes.NewReader(data), int64(len(data)), contentType); err != nil {
+			return err
+		}
+		if s.created != nil {
+			*s.created = append(*s.created, key)
+		}
+		return nil
 	}
-	if err := s.blobs.Put(ctx, key, bytes.NewReader(data), int64(len(data)), contentType); err != nil {
-		return "", err
-	}
-	if s.created != nil {
-		*s.created = append(*s.created, key)
-	}
-	if s.register != nil {
-		if err := s.register(ctx, key); err != nil {
+	if s.pin != nil {
+		if err := s.pin(ctx, key, ensureBlob); err != nil {
 			return "", err
 		}
+		return key, nil
+	}
+	if err := ensureBlob(ctx); err != nil {
+		return "", err
 	}
 	return key, nil
 }
@@ -322,10 +324,13 @@ func (w *Worker) handleImport(ctx context.Context, jobID string, args any) (any,
 		cleanupUpload()
 		return nil, err
 	}
-	sink := newBlobSink(ctx, w.Blobs, func(ctx context.Context, key string) error {
-		return w.Store.EnsureAsset(ctx, key)
+	sink := newBlobSink(ctx, w.Blobs, func(ctx context.Context, key string, ensureBlob func(context.Context) error) error {
+		return w.Store.ReserveAsset(ctx, uploadID, key, ensureBlob)
 	})
 	cleanupAssets := func() {
+		if err := w.Store.ReleaseAssetReservations(cleanupCtx, uploadID); err != nil {
+			log.Printf("import cleanup reservations %s: %q", uploadID, err)
+		}
 		for _, key := range sink.CreatedKeys() {
 			if _, err := w.Store.ReclaimAssetIfUnused(cleanupCtx, key, w.deleteAssetBlob); err != nil {
 				log.Printf("import cleanup asset %s: %q", key, err)
@@ -368,7 +373,13 @@ func (w *Worker) handleImport(ctx context.Context, jobID string, args any) (any,
 	tags := stringSliceArg(up.Metadata, "tags")
 	input := db.ImportBookInput{
 		Title: title, Author: author, FolderID: folderID, FolderPath: folderPath,
-		Tags: tags, Filename: up.Filename,
+		Tags: tags, Filename: up.Filename, ReservationID: uploadID,
+		VerifyAsset: func(ctx context.Context, key string) error {
+			if _, err := w.Blobs.Stat(ctx, key); err != nil {
+				return fmt.Errorf("asset %s missing: %w", key, err)
+			}
+			return nil
+		},
 	}
 	bookID, duplicate, err := w.Store.PersistImportedBook(ctx, input, parsed, sha)
 	if err != nil {
@@ -458,6 +469,13 @@ func (w *Worker) CleanupOnce(ctx context.Context) {
 	if err == nil {
 		for _, id := range old {
 			_ = w.Blobs.Delete(ctx, storage.ExportKey(id))
+		}
+	}
+	if keys, err := w.Store.ListAssetReclaimQueue(ctx, 100); err == nil {
+		for _, key := range keys {
+			if _, err := w.Store.ReclaimAssetIfUnused(ctx, key, w.deleteAssetBlob); err != nil {
+				log.Printf("cleanup queued asset %s: %q", key, err)
+			}
 		}
 	}
 	if keys, err := w.Store.ListDeletingAssets(ctx, 100); err == nil {
