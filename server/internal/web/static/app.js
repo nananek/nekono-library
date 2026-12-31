@@ -406,16 +406,23 @@ async function registerPasskey(label) {
   return pk;
 }
 
-function clampPageNumber(number, total = 0) {
+function normalizePageNumberValue(number) {
   const n = Math.trunc(Number(number));
-  if (!Number.isFinite(n) || n < 1) return 1;
+  if (Number.isNaN(n) || n < 1) return 1;
+  return n;
+}
+
+function clampPageNumber(number, total = 0) {
+  const n = normalizePageNumberValue(number);
+  if (n === Infinity) return total > 0 ? Math.trunc(total) : Infinity;
   if (total > 0 && n > total) return Math.trunc(total);
   return n;
 }
 
 function pageNumberFromIndex(index) {
   const idx = Math.trunc(Number(index));
-  if (!Number.isFinite(idx) || idx < 0) return 1;
+  if (Number.isNaN(idx) || idx < 0) return 1;
+  if (idx === Infinity) return Infinity;
   return idx + 1;
 }
 
@@ -4109,7 +4116,7 @@ async function renderViewer(bookId, requestedPage, query = '') {
       return;
     }
     const pageNumber = Number.parseInt(ev.target.value, 10);
-    if (!Number.isFinite(pageNumber)) {
+    if (Number.isNaN(pageNumber)) {
       ev.target.value = String(pageNumberFromIndex(targetPage));
       return;
     }
@@ -4119,7 +4126,7 @@ async function renderViewer(bookId, requestedPage, query = '') {
     el.addEventListener('click', (ev) => {
       if (!acceptInputEvent(ev)) return;
       const pageNumber = Number.parseInt(el.getAttribute('data-page') || '', 10);
-      if (Number.isFinite(pageNumber)) go(pageIndexFromNumber(pageNumber, total));
+      if (!Number.isNaN(pageNumber)) go(pageIndexFromNumber(pageNumber, total));
     });
   });
 
@@ -4640,7 +4647,7 @@ async function renderViewer(bookId, requestedPage, query = '') {
     });
   };
   async function loadViewerPage(nextPage) {
-    if (!Number.isFinite(nextPage)) return;
+    if (Number.isNaN(nextPage)) return;
     const bounded = pageIndexFromNumber(pageNumberFromIndex(nextPage), total);
     if (bounded === targetPage && (bounded === currentPage || loadingTargetPage === bounded)) return;
     clearActiveTouches();
@@ -4692,7 +4699,7 @@ async function renderViewer(bookId, requestedPage, query = '') {
   }
   const updateViewerPage = async (nextPage, nextQuery = viewerQuery) => {
     viewerQuery = nextQuery || '';
-    if (!Number.isFinite(nextPage)) return;
+    if (Number.isNaN(nextPage)) return;
     const bounded = pageIndexFromNumber(pageNumberFromIndex(nextPage), total);
     if (bounded === targetPage && (bounded === currentPage || loadingTargetPage === bounded)) {
       const hash = viewerDocHash(bookId, bounded, viewerQuery);

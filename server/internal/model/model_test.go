@@ -1,6 +1,8 @@
 package model
 
-import "testing"
+import (
+	"testing"
+)
 
 func TestPageNumberConversions(t *testing.T) {
 	cases := []struct {
@@ -61,5 +63,36 @@ func TestViewerURLUsesPageNumber(t *testing.T) {
 	}
 	if got := ViewerURL("book-1", 0); got != "#/doc/book-1/1" {
 		t.Errorf("ViewerURL zero page=%q", got)
+	}
+}
+
+func TestPageNumberFromIndexSaturatesAtMaxInt(t *testing.T) {
+	maxInt := int(^uint(0) >> 1)
+	if got := PageNumberFromIndex(PageIndex(maxInt)); got <= 0 || got != PageNumber(maxInt) {
+		t.Errorf("PageNumberFromIndex(MaxInt)=%d want %d (positive saturation)", got, maxInt)
+	}
+	if got := PageNumberFromIndex(PageIndex(maxInt - 1)); got != PageNumber(maxInt) {
+		t.Errorf("PageNumberFromIndex(MaxInt-1)=%d want %d", got, maxInt)
+	}
+}
+
+func TestPageIndexFromNumberForStorageBounds(t *testing.T) {
+	cases := []struct {
+		number PageNumber
+		index  PageIndex
+		ok     bool
+	}{
+		{0, 0, false},
+		{-1, 0, false},
+		{1, 0, true},
+		{33, 32, true},
+		{MaxStoredPageNumber, MaxStoredPageIndex, true},
+		{MaxStoredPageNumber + 1, 0, false},
+	}
+	for _, tc := range cases {
+		got, ok := PageIndexFromNumberForStorage(tc.number)
+		if ok != tc.ok || (ok && got != tc.index) {
+			t.Errorf("PageIndexFromNumberForStorage(%d)=(%d,%v) want (%d,%v)", tc.number, got, ok, tc.index, tc.ok)
+		}
 	}
 }

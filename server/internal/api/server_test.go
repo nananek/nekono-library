@@ -1005,6 +1005,19 @@ func TestLibraryEndpoints(t *testing.T) {
 	if rr.Code != 400 {
 		t.Fatalf("invalid page status=%d body=%s", rr.Code, rr.Body.String())
 	}
+	for _, path := range []string{
+		"/api/v1/books/" + bookID + "/pages/2147483649",
+		"/api/v1/books/" + bookID + "/pages/2147483649/image?w=100",
+	} {
+		rr = e.request(t, "GET", path, nil, cookie)
+		if rr.Code != 400 || decodeBody(t, rr)["error"].(map[string]any)["code"] != "invalid_request" {
+			t.Fatalf("huge page %s status=%d body=%s", path, rr.Code, rr.Body.String())
+		}
+	}
+	rr = e.request(t, "GET", "/api/v1/books/"+bookID+"/pages/2147483648", nil, cookie)
+	if rr.Code != 404 {
+		t.Fatalf("max storable page status=%d body=%s want 404", rr.Code, rr.Body.String())
+	}
 	rr = e.request(t, "GET", "/api/v1/books/"+bookID+"/outline", nil, cookie)
 	outlineBody := decodeBody(t, rr)
 	if rr.Code != 200 || len(outlineBody["outline"].([]any)) != 1 {

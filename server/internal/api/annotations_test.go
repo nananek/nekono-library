@@ -133,6 +133,13 @@ func TestPostOpsIdempotencyLWWDeleteAndSnapshot(t *testing.T) {
 	if rr.Code != 400 || decodeBody(t, rr)["error"].(map[string]any)["code"] != "invalid_request" {
 		t.Fatalf("page_idx=0 should be rejected: %d %s", rr.Code, rr.Body.String())
 	}
+	// Values whose zero-based index exceeds PostgreSQL int4 are rejected before storage.
+	hugePage := upsertOp(uuid.NewString(), elemID, "device-a", 2, "hhuge", strokeElement(elemID, 2.0, []float64{0, 0}))
+	hugePage["page_idx"] = 2147483649
+	rr = e.request(t, "POST", "/api/v1/books/"+bookID+"/ops", hugePage, cookie)
+	if rr.Code != 400 || decodeBody(t, rr)["error"].(map[string]any)["code"] != "invalid_request" {
+		t.Fatalf("huge page_idx should be rejected: %d %s", rr.Code, rr.Body.String())
+	}
 
 	// Page snapshot comes from the current elements state and defaults pressure to 1.
 	rr = e.request(t, "GET", "/api/v1/books/"+bookID+"/pages/1", nil, cookie)

@@ -591,11 +591,16 @@ func (s *Server) handleDeleteBook(w http.ResponseWriter, r *http.Request, _ mode
 
 func (s *Server) handleGetPage(w http.ResponseWriter, r *http.Request, _ model.Session) {
 	number, err := strconv.Atoi(r.PathValue("n"))
-	if err != nil || model.PageNumber(number) < 1 {
+	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request", "invalid page number")
 		return
 	}
-	idx := int(model.PageIndexFromNumber(model.PageNumber(number)))
+	pageIndex, ok := model.PageIndexFromNumberForStorage(model.PageNumber(number))
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid page number")
+		return
+	}
+	idx := int(pageIndex)
 	p, err := s.store.GetPage(r.Context(), r.PathValue("id"), idx)
 	if err != nil {
 		if errors.Is(err, db.ErrNotFound) {
@@ -1419,11 +1424,16 @@ func (s *Server) handlePageImage(w http.ResponseWriter, r *http.Request, _ model
 	started := time.Now()
 	bookID := r.PathValue("id")
 	number, err := strconv.Atoi(r.PathValue("n"))
-	if err != nil || model.PageNumber(number) < 1 {
+	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request", "invalid page number")
 		return
 	}
-	idx := int(model.PageIndexFromNumber(model.PageNumber(number)))
+	pageIndex, ok := model.PageIndexFromNumberForStorage(model.PageNumber(number))
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid page number")
+		return
+	}
+	idx := int(pageIndex)
 	wPx := 1200
 	if v := r.URL.Query().Get("w"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {

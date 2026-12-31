@@ -164,8 +164,9 @@ func parseOp(raw json.RawMessage) (model.OpInput, error) {
 	if wire.PageIdx == nil {
 		return model.OpInput{}, badRequest("invalid_request", "page_idx is required")
 	}
-	if model.PageNumber(*wire.PageIdx) < 1 {
-		return model.OpInput{}, badRequest("invalid_request", "page_idx must be at least 1")
+	pageIndex, ok := model.PageIndexFromNumberForStorage(model.PageNumber(*wire.PageIdx))
+	if !ok {
+		return model.OpInput{}, badRequest("invalid_request", "page_idx must be a valid page number")
 	}
 	if wire.ElemID == nil || strings.TrimSpace(*wire.ElemID) == "" {
 		return model.OpInput{}, badRequest("invalid_request", "elem_id is required")
@@ -197,7 +198,7 @@ func parseOp(raw json.RawMessage) (model.OpInput, error) {
 	}
 	op := model.OpInput{
 		OpID:     opUUID.String(),
-		PageIdx:  int(model.PageIndexFromNumber(model.PageNumber(*wire.PageIdx))),
+		PageIdx:  int(pageIndex),
 		ElemID:   elemUUID.String(),
 		Kind:     *wire.Kind,
 		LWW:      model.LWW{Counter: *wire.LWW.Counter, Hash: *wire.LWW.Hash},

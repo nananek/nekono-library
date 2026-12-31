@@ -117,7 +117,7 @@ test('page permalinks use 1-based URLs, normalize invalid values, and preserve h
     expect(new URL(page.url()).hash).toBe(`#/doc/${bookId}/33`);
 
     // Omitted/invalid/zero page numbers normalize to page 1; over-range clamps to the last page.
-    for (const suffix of ['', '/0', '/abc']) {
+    for (const suffix of ['', '/0', '/-1', '/abc', '/NaN']) {
       await page.goto(`${BASE_URL}/#/doc/${bookId}${suffix}`);
       await waitViewerReady(page, 1, 33);
       expect(new URL(page.url()).hash).toBe(`#/doc/${bookId}/1`);
@@ -129,6 +129,14 @@ test('page permalinks use 1-based URLs, normalize invalid values, and preserve h
     await page.goto(`${BASE_URL}/#/doc/${bookId}/999?q=keep`);
     await waitViewerReady(page, 33, 33);
     expect(new URL(page.url()).hash).toBe(`#/doc/${bookId}/33?q=keep`);
+
+    // Number overflow to +Infinity must still clamp to the last page and preserve the query.
+    await page.goto(`${BASE_URL}/#/doc/${bookId}/${'9'.repeat(30)}?q=big`);
+    await expect.poll(() => new URL(page.url()).hash).toBe(`#/doc/${bookId}/33?q=big`);
+    await waitViewerReady(page, 33, 33);
+    await page.goto(`${BASE_URL}/#/doc/${bookId}/${'9'.repeat(400)}?q=huge`);
+    await expect.poll(() => new URL(page.url()).hash).toBe(`#/doc/${bookId}/33?q=huge`);
+    await waitViewerReady(page, 33, 33);
 
     // Page turns update the URL with replaceState and keep query/history length.
     await page.goto(`${BASE_URL}/#/doc/${bookId}/1?q=keep`);
