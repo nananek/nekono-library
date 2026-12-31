@@ -1206,6 +1206,9 @@ func safeZipEntries(files []*zip.File) (map[string]*zip.File, error) {
 		if f.FileInfo().IsDir() || strings.HasSuffix(name, "/") {
 			continue
 		}
+		if strings.Contains(name, "//") || strings.HasPrefix(name, "./") {
+			return nil, fmt.Errorf("%w: non-canonical path %q", ErrInvalidArchive, name)
+		}
 		if _, dup := entries[name]; dup {
 			return nil, fmt.Errorf("%w: duplicate entry %q", ErrInvalidArchive, name)
 		}

@@ -233,6 +233,11 @@ func writeError(w http.ResponseWriter, status int, code, message string) {
 	writeJSON(w, status, map[string]any{"error": map[string]string{"code": code, "message": message}})
 }
 
+func writeInternalError(w http.ResponseWriter, err error) {
+	log.Printf("internal error: %q", err)
+	writeError(w, http.StatusInternalServerError, "internal", "internal server error")
+}
+
 func decodeJSON(r *http.Request, dst any) error {
 	ct := r.Header.Get("Content-Type")
 	if ct != "" && !strings.HasPrefix(ct, "application/json") {
@@ -272,7 +277,7 @@ func (s *Server) handlePasswordLogin(w http.ResponseWriter, r *http.Request) {
 		Password string `json:"password"`
 	}
 	if err := decodeJSON(r, &in); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		writeError(w, http.StatusBadRequest, "invalid_json", "invalid JSON body")
 		return
 	}
 	tok, _, err := s.auth.LoginPassword(r.Context(), in.Username, in.Password, r.UserAgent(), r.RemoteAddr)
@@ -285,7 +290,7 @@ func (s *Server) handlePasswordLogin(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, auth.ErrInvalidCredentials):
 			writeError(w, http.StatusUnauthorized, "invalid_credentials", "invalid username or password")
 		default:
-			log.Printf("password login: %v", err)
+			log.Printf("password login: %q", err)
 			writeError(w, http.StatusInternalServerError, "internal", "login failed")
 		}
 		return
@@ -328,7 +333,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handlePasskeyRegisterOptions(w http.ResponseWriter, r *http.Request, _ model.Session) {
 	opts, challengeID, err := s.auth.BeginRegistration(r.Context())
 	if err != nil {
-		log.Printf("passkey begin registration: %v", err)
+		log.Printf("passkey begin registration: %q", err)
 		writeError(w, http.StatusInternalServerError, "internal", "failed to create registration options")
 		return
 	}
@@ -344,7 +349,8 @@ func (s *Server) handlePasskeyRegisterVerify(w http.ResponseWriter, r *http.Requ
 	label := r.URL.Query().Get("label")
 	pk, err := s.auth.FinishRegistration(r.Context(), challengeID, r, label)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "registration_failed", err.Error())
+		log.Printf("passkey registration: %q", err)
+		writeError(w, http.StatusBadRequest, "registration_failed", "passkey registration failed")
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{
@@ -387,7 +393,7 @@ func (s *Server) handlePasskeyLoginVerify(w http.ResponseWriter, r *http.Request
 func (s *Server) handleListPasskeys(w http.ResponseWriter, r *http.Request, _ model.Session) {
 	list, err := s.auth.ListPasskeys(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", err.Error())
+		writeInternalError(w, err)
 		return
 	}
 	if list == nil {
@@ -403,7 +409,7 @@ func (s *Server) handleDeletePasskey(w http.ResponseWriter, r *http.Request, _ m
 			writeError(w, http.StatusNotFound, "not_found", "passkey not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "internal", err.Error())
+		writeInternalError(w, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -412,7 +418,7 @@ func (s *Server) handleDeletePasskey(w http.ResponseWriter, r *http.Request, _ m
 func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request, sess model.Session) {
 	list, err := s.auth.ListSessions(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", err.Error())
+		writeInternalError(w, err)
 		return
 	}
 	items := make([]map[string]any, 0, len(list))
@@ -432,7 +438,7 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request, ses
 			writeError(w, http.StatusNotFound, "not_found", "session not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "internal", err.Error())
+		writeInternalError(w, err)
 		return
 	}
 	if id == sess.ID {
@@ -459,7 +465,7 @@ func (s *Server) handleListBooks(w http.ResponseWriter, r *http.Request, _ model
 	}
 	books, err := s.store.ListBooks(r.Context(), q.Get("folder"), q.Get("tag"), q.Get("q"), q.Get("sort"), limit, offset)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", err.Error())
+		writeInternalError(w, err)
 		return
 	}
 	if books == nil {
@@ -475,7 +481,7 @@ func (s *Server) handleGetBook(w http.ResponseWriter, r *http.Request, _ model.S
 			writeError(w, http.StatusNotFound, "not_found", "book not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "internal", err.Error())
+		writeInternalError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, b)
@@ -484,7 +490,7 @@ func (s *Server) handleGetBook(w http.ResponseWriter, r *http.Request, _ model.S
 func (s *Server) handleUpdateBook(w http.ResponseWriter, r *http.Request, _ model.Session) {
 	var raw map[string]json.RawMessage
 	if err := decodeJSON(r, &raw); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		writeError(w, http.StatusBadRequest, "invalid_json", "invalid JSON body")
 		return
 	}
 	var title, author *string
@@ -537,12 +543,12 @@ func (s *Server) handleUpdateBook(w http.ResponseWriter, r *http.Request, _ mode
 			writeError(w, http.StatusNotFound, "not_found", "book not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "internal", err.Error())
+		writeInternalError(w, err)
 		return
 	}
 	b, err := s.store.GetBook(r.Context(), r.PathValue("id"))
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", err.Error())
+		writeInternalError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, b)
@@ -569,7 +575,7 @@ func (s *Server) handleDeleteBook(w http.ResponseWriter, r *http.Request, _ mode
 			writeError(w, http.StatusNotFound, "not_found", "book not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "internal", err.Error())
+		writeInternalError(w, err)
 		return
 	}
 	if s.blobs != nil {
@@ -595,7 +601,7 @@ func (s *Server) handleGetPage(w http.ResponseWriter, r *http.Request, _ model.S
 			writeError(w, http.StatusNotFound, "not_found", "page not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "internal", err.Error())
+		writeInternalError(w, err)
 		return
 	}
 	var pageRef struct {
@@ -611,12 +617,12 @@ func (s *Server) handleGetPage(w http.ResponseWriter, r *http.Request, _ model.S
 	// op already present here, which is harmless via LWW.
 	cursor, err := s.store.LatestOpCursor(r.Context(), p.BookID)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", err.Error())
+		writeInternalError(w, err)
 		return
 	}
 	elements, lww, err := s.store.ListPageAnnotationState(r.Context(), p.BookID, p.Idx)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", err.Error())
+		writeInternalError(w, err)
 		return
 	}
 	if elements == nil {
@@ -637,7 +643,7 @@ func (s *Server) handleGetPage(w http.ResponseWriter, r *http.Request, _ model.S
 func (s *Server) handleGetOutline(w http.ResponseWriter, r *http.Request, _ model.Session) {
 	nodes, err := s.store.ListOutlines(r.Context(), r.PathValue("id"))
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", err.Error())
+		writeInternalError(w, err)
 		return
 	}
 	if nodes == nil {
@@ -649,7 +655,7 @@ func (s *Server) handleGetOutline(w http.ResponseWriter, r *http.Request, _ mode
 func (s *Server) handleListFolders(w http.ResponseWriter, r *http.Request, _ model.Session) {
 	list, err := s.store.ListFolders(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", err.Error())
+		writeInternalError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"folders": buildFolderTree(list)})
@@ -697,12 +703,16 @@ func (s *Server) handleCreateFolder(w http.ResponseWriter, r *http.Request, _ mo
 		Name     string  `json:"name"`
 	}
 	if err := decodeJSON(r, &in); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		writeError(w, http.StatusBadRequest, "invalid_json", "invalid JSON body")
+		return
+	}
+	if strings.TrimSpace(in.Name) == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "folder name is required")
 		return
 	}
 	f, err := s.store.CreateFolder(r.Context(), in.ParentID, in.Name)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		writeInternalError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, f)
@@ -711,7 +721,7 @@ func (s *Server) handleCreateFolder(w http.ResponseWriter, r *http.Request, _ mo
 func (s *Server) handleUpdateFolder(w http.ResponseWriter, r *http.Request, _ model.Session) {
 	var raw map[string]json.RawMessage
 	if err := decodeJSON(r, &raw); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		writeError(w, http.StatusBadRequest, "invalid_json", "invalid JSON body")
 		return
 	}
 	var name *string
@@ -741,7 +751,8 @@ func (s *Server) handleUpdateFolder(w http.ResponseWriter, r *http.Request, _ mo
 			writeError(w, http.StatusNotFound, "not_found", "folder not found")
 			return
 		}
-		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		log.Printf("update folder: %q", err)
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid folder update")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -754,7 +765,8 @@ func (s *Server) handleDeleteFolder(w http.ResponseWriter, r *http.Request, _ mo
 			writeError(w, http.StatusNotFound, "not_found", "folder not found")
 			return
 		}
-		writeError(w, http.StatusConflict, "folder_not_empty", err.Error())
+		log.Printf("delete folder: %q", err)
+		writeError(w, http.StatusConflict, "folder_not_empty", "folder is not empty or cannot be deleted")
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -763,7 +775,7 @@ func (s *Server) handleDeleteFolder(w http.ResponseWriter, r *http.Request, _ mo
 func (s *Server) handleListTags(w http.ResponseWriter, r *http.Request, _ model.Session) {
 	tags, err := s.store.ListTags(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", err.Error())
+		writeInternalError(w, err)
 		return
 	}
 	if tags == nil {
@@ -792,7 +804,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, _ model.Se
 		Query: q.Get("q"), Folder: q.Get("folder"), Tag: q.Get("tag"), BookID: bookID, Limit: limit,
 	})
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", err.Error())
+		writeInternalError(w, err)
 		return
 	}
 	if hits == nil {
@@ -810,7 +822,7 @@ func (s *Server) handleCreateUpload(w http.ResponseWriter, r *http.Request, _ mo
 		SHA256   string `json:"sha256"`
 	}
 	if err := decodeJSON(r, &in); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		writeError(w, http.StatusBadRequest, "invalid_json", "invalid JSON body")
 		return
 	}
 	in.Filename = strings.TrimSpace(in.Filename)
@@ -836,7 +848,7 @@ func (s *Server) handleCreateUpload(w http.ResponseWriter, r *http.Request, _ mo
 	key := storage.UploadKey(id)
 	multipartID, err := s.blobs.CreateMultipartUpload(r.Context(), key, "application/octet-stream")
 	if err != nil {
-		log.Printf("create multipart upload: %v", err)
+		log.Printf("create multipart upload: %q", err)
 		writeError(w, http.StatusInternalServerError, "storage_error", "failed to start upload")
 		return
 	}
@@ -848,7 +860,7 @@ func (s *Server) handleCreateUpload(w http.ResponseWriter, r *http.Request, _ mo
 	}
 	if err := s.store.InsertUpload(r.Context(), u); err != nil {
 		_ = s.blobs.AbortMultipartUpload(r.Context(), key, multipartID)
-		writeError(w, http.StatusInternalServerError, "internal", err.Error())
+		writeInternalError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{
@@ -890,7 +902,7 @@ func (s *Server) handlePutUpload(w http.ResponseWriter, r *http.Request, _ model
 			writeError(w, http.StatusNotFound, "not_found", "upload not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "internal", err.Error())
+		writeInternalError(w, err)
 		return
 	}
 	if u.State != "open" {
@@ -911,7 +923,7 @@ func (s *Server) handlePutUpload(w http.ResponseWriter, r *http.Request, _ model
 	}
 	data, err := io.ReadAll(io.LimitReader(r.Body, u.ChunkSize+1))
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "read_error", err.Error())
+		writeError(w, http.StatusBadRequest, "read_error", "failed to read request body")
 		return
 	}
 	if int64(len(data)) == 0 {
@@ -922,7 +934,7 @@ func (s *Server) handlePutUpload(w http.ResponseWriter, r *http.Request, _ model
 		writeError(w, http.StatusRequestEntityTooLarge, "chunk_too_large", "chunk is larger than chunk_size")
 		return
 	}
-	if offset+int64(len(data)) > u.Size {
+	if offset > u.Size || int64(len(data)) > u.Size-offset {
 		writeError(w, http.StatusBadRequest, "out_of_range", "chunk exceeds declared file size")
 		return
 	}
@@ -933,14 +945,15 @@ func (s *Server) handlePutUpload(w http.ResponseWriter, r *http.Request, _ model
 		// lives outside the object store.
 		if len(u.Parts) > 0 {
 			if err := s.finalizeMultipartPrefix(r.Context(), u); err != nil {
-				writeError(w, http.StatusConflict, "invalid_offset", err.Error())
+				log.Printf("finalize multipart prefix: %q", err)
+				writeError(w, http.StatusConflict, "invalid_offset", "multipart parts are not contiguous")
 				return
 			}
 		} else if u.MultipartID != "" {
 			_ = s.blobs.AbortMultipartUpload(r.Context(), u.ObjectKey, u.MultipartID)
 		}
 		if err := s.store.SetUploadMultipartID(r.Context(), id, uploadStagedMode); err != nil {
-			writeError(w, http.StatusInternalServerError, "internal", err.Error())
+			writeInternalError(w, err)
 			return
 		}
 		u.MultipartID = uploadStagedMode
@@ -948,12 +961,16 @@ func (s *Server) handlePutUpload(w http.ResponseWriter, r *http.Request, _ model
 	var received int64
 	if u.MultipartID == uploadStagedMode {
 		if err := s.writeStagedObject(r.Context(), u.ObjectKey, offset, data); err != nil {
-			log.Printf("stage upload chunk: %v", err)
+			log.Printf("stage upload chunk: %q", err)
 			writeError(w, http.StatusInternalServerError, "storage_error", "failed to store chunk")
 			return
 		}
 		// Negative part keys keep staged chunks separate from multipart part keys.
-		partKey := -(int(offset) + 1)
+		if offset >= int64(^uint(0)>>1) {
+			writeError(w, http.StatusBadRequest, "invalid_offset", "offset is too large")
+			return
+		}
+		partKey := -int(offset + 1)
 		received, err = s.store.SetUploadPart(r.Context(), id, partKey, model.UploadPartInfo{
 			ETag: "staged", Size: int64(len(data)), Offset: offset,
 		})
@@ -965,7 +982,7 @@ func (s *Server) handlePutUpload(w http.ResponseWriter, r *http.Request, _ model
 		part := int(offset/u.ChunkSize) + 1
 		etag, err := s.blobs.UploadPart(r.Context(), u.ObjectKey, u.MultipartID, int32(part), bytes.NewReader(data), int64(len(data)))
 		if err != nil {
-			log.Printf("upload part: %v", err)
+			log.Printf("upload part: %q", err)
 			writeError(w, http.StatusInternalServerError, "storage_error", "failed to store chunk")
 			return
 		}
@@ -974,7 +991,7 @@ func (s *Server) handlePutUpload(w http.ResponseWriter, r *http.Request, _ model
 		})
 	}
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", err.Error())
+		writeInternalError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"upload_id": id, "received": received, "size": u.Size})
@@ -983,11 +1000,26 @@ func (s *Server) handlePutUpload(w http.ResponseWriter, r *http.Request, _ model
 // finalizeMultipartPrefix completes uploaded S3 multipart parts into uploads/<id>
 // so a later arbitrary-offset chunk can continue from the object store.
 func (s *Server) finalizeMultipartPrefix(ctx context.Context, u model.Upload) error {
+	if u.Size <= 0 || u.Size > maxUploadSize {
+		return errors.New("upload size out of range")
+	}
+	chunk := u.ChunkSize
+	if chunk <= 0 {
+		chunk = uploadChunkSize
+	}
+	maxAllowedPart64 := (u.Size + chunk - 1) / chunk
+	if maxAllowedPart64 > 1<<20 {
+		return errors.New("multipart part count out of range")
+	}
+	maxAllowedPart := int(maxAllowedPart64)
 	maxPart := 0
 	for k := range u.Parts {
 		n, err := strconv.Atoi(k)
 		if err != nil || n < 1 {
 			continue
+		}
+		if n > maxAllowedPart {
+			return errors.New("multipart part number out of range")
 		}
 		if n > maxPart {
 			maxPart = n
@@ -1089,7 +1121,7 @@ func (s *Server) handleCompleteUpload(w http.ResponseWriter, r *http.Request, _ 
 			writeError(w, http.StatusNotFound, "not_found", "upload not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "internal", err.Error())
+		writeInternalError(w, err)
 		return
 	}
 	if u.State != "open" {
@@ -1103,7 +1135,7 @@ func (s *Server) handleCompleteUpload(w http.ResponseWriter, r *http.Request, _ 
 	var meta map[string]any
 	if r.ContentLength != 0 {
 		if err := decodeJSON(r, &meta); err != nil && !errors.Is(err, io.EOF) {
-			writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+			writeError(w, http.StatusBadRequest, "invalid_json", "invalid JSON body")
 			return
 		}
 	}
@@ -1140,6 +1172,10 @@ func (s *Server) handleCompleteUpload(w http.ResponseWriter, r *http.Request, _ 
 		type span struct{ off, size int64 }
 		spans := make([]span, 0, len(u.Parts))
 		for _, p := range u.Parts {
+			if p.Size < 0 || p.Offset < 0 || p.Offset > u.Size || p.Size > u.Size-p.Offset {
+				writeError(w, http.StatusConflict, "incomplete_upload", "uploaded byte ranges are invalid")
+				return
+			}
 			if p.Size > 0 {
 				spans = append(spans, span{p.Offset, p.Size})
 			}
@@ -1166,14 +1202,23 @@ func (s *Server) handleCompleteUpload(w http.ResponseWriter, r *http.Request, _ 
 			return
 		}
 	} else {
+		if u.Size <= 0 || u.Size > maxUploadSize {
+			writeError(w, http.StatusConflict, "incomplete_upload", "upload size is invalid")
+			return
+		}
 		chunk := u.ChunkSize
 		if chunk <= 0 {
 			chunk = uploadChunkSize
 		}
-		required := int((u.Size + chunk - 1) / chunk)
-		if required < 1 {
-			required = 1
+		required64 := (u.Size + chunk - 1) / chunk
+		if required64 < 1 {
+			required64 = 1
 		}
+		if required64 > 1<<20 {
+			writeError(w, http.StatusConflict, "incomplete_upload", "upload part count is invalid")
+			return
+		}
+		required := int(required64)
 		parts := make([]storage.CompletedPart, 0, required)
 		var total int64
 		for i := 1; i <= required; i++ {
@@ -1194,18 +1239,18 @@ func (s *Server) handleCompleteUpload(w http.ResponseWriter, r *http.Request, _ 
 			return
 		}
 		if err := s.blobs.CompleteMultipartUpload(r.Context(), u.ObjectKey, u.MultipartID, parts); err != nil {
-			log.Printf("complete multipart upload: %v", err)
+			log.Printf("complete multipart upload: %q", err)
 			writeError(w, http.StatusInternalServerError, "storage_error", "failed to complete upload")
 			return
 		}
 	}
 	jobID, err := s.store.CreateJob(r.Context(), "import_upload", map[string]any{"upload_id": id})
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", err.Error())
+		writeInternalError(w, err)
 		return
 	}
 	if err := s.store.CompleteUpload(r.Context(), id, meta, jobID); err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", err.Error())
+		writeInternalError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{"upload_id": id, "job_id": jobID, "state": "pending"})
@@ -1219,7 +1264,7 @@ func (s *Server) handleDeleteUpload(w http.ResponseWriter, r *http.Request, _ mo
 			writeError(w, http.StatusNotFound, "not_found", "upload not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "internal", err.Error())
+		writeInternalError(w, err)
 		return
 	}
 	if u.MultipartID != "" && u.MultipartID != uploadStagedMode {
@@ -1227,7 +1272,7 @@ func (s *Server) handleDeleteUpload(w http.ResponseWriter, r *http.Request, _ mo
 	}
 	_ = s.blobs.Delete(r.Context(), u.ObjectKey)
 	if err := s.store.DeleteUpload(r.Context(), id); err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", err.Error())
+		writeInternalError(w, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -1241,7 +1286,7 @@ func (s *Server) handleCreateExport(w http.ResponseWriter, r *http.Request, _ mo
 	}
 	if r.ContentLength != 0 {
 		if err := decodeJSON(r, &in); err != nil && !errors.Is(err, io.EOF) {
-			writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+			writeError(w, http.StatusBadRequest, "invalid_json", "invalid JSON body")
 			return
 		}
 	}
@@ -1251,12 +1296,12 @@ func (s *Server) handleCreateExport(w http.ResponseWriter, r *http.Request, _ mo
 			writeError(w, http.StatusNotFound, "not_found", "book not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "internal", err.Error())
+		writeInternalError(w, err)
 		return
 	}
 	jobID, err := s.store.CreateJob(r.Context(), "export_pdf", map[string]any{"book_id": bookID, "annotations": in.Annotations})
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", err.Error())
+		writeInternalError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{"job_id": jobID, "state": "pending"})
@@ -1269,7 +1314,7 @@ func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request, _ model.Se
 			writeError(w, http.StatusNotFound, "not_found", "job not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "internal", err.Error())
+		writeInternalError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, j)
@@ -1283,7 +1328,7 @@ func (s *Server) handleExportFile(w http.ResponseWriter, r *http.Request, _ mode
 			writeError(w, http.StatusNotFound, "not_found", "export not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "internal", err.Error())
+		writeInternalError(w, err)
 		return
 	}
 	if j.Kind != "export_pdf" || j.State != "done" {
@@ -1297,12 +1342,12 @@ func (s *Server) handleExportFile(w http.ResponseWriter, r *http.Request, _ mode
 			writeError(w, http.StatusNotFound, "not_found", "export file not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "internal", err.Error())
+		writeInternalError(w, err)
 		return
 	}
 	rc, err := s.blobs.Get(r.Context(), key)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", err.Error())
+		writeInternalError(w, err)
 		return
 	}
 	defer rc.Close()
@@ -1374,7 +1419,7 @@ func (s *Server) handlePageImage(w http.ResponseWriter, r *http.Request, _ model
 			writeError(w, http.StatusNotFound, "not_found", "page not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "internal", err.Error())
+		writeInternalError(w, err)
 		return
 	}
 	var ref struct {
@@ -1404,7 +1449,7 @@ func (s *Server) handlePageImage(w http.ResponseWriter, r *http.Request, _ model
 				writeError(w, http.StatusNotFound, "not_found", "book not found")
 				return
 			}
-			writeError(w, http.StatusInternalServerError, "internal", err.Error())
+			writeInternalError(w, err)
 			return
 		}
 		thumbKey := strings.ToLower(strings.TrimSpace(book.SHA256))
@@ -1457,7 +1502,7 @@ func (s *Server) handlePageImage(w http.ResponseWriter, r *http.Request, _ model
 					writeError(w, http.StatusNotFound, "not_found", "background image not found")
 					return
 				}
-				writeError(w, http.StatusInternalServerError, "internal", err.Error())
+				writeInternalError(w, err)
 				return
 			}
 			if r.Context().Err() != nil {
@@ -1477,7 +1522,7 @@ func (s *Server) handlePageImage(w http.ResponseWriter, r *http.Request, _ model
 				if r.Context().Err() != nil {
 					return
 				}
-				log.Printf("render scan image %s/%d: %v", bookID, idx, err)
+				log.Printf("render scan image %s/%d: %q", bookID, idx, err)
 				writeError(w, http.StatusInternalServerError, "render_failed", "failed to render page")
 				return
 			}
@@ -1552,7 +1597,7 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 	if name == "" {
 		name = "index.html"
 	}
-	if strings.Contains(name, "..") || strings.HasPrefix(name, "/") {
+	if !fs.ValidPath(name) || strings.Contains(name, "\\") {
 		http.NotFound(w, r)
 		return
 	}

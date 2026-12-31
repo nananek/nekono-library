@@ -222,3 +222,24 @@ func TestIndexAndServiceWorkerBrandingReferences(t *testing.T) {
 		}
 	}
 }
+
+func TestStaticJSAvoidsInsecureRandomAndDynamicAnnotationsHTML(t *testing.T) {
+	app := string(readStaticFile(t, "app.js"))
+	if strings.Contains(app, "Math.random") {
+		t.Error("app.js must not use Math.random")
+	}
+	for _, want := range []string{"escapeHtml", "safeViewerHref", "crypto.getRandomValues"} {
+		if !strings.Contains(app, want) {
+			t.Errorf("app.js missing %s", want)
+		}
+	}
+	annotations := string(readStaticFile(t, "annotations.js"))
+	if strings.Contains(annotations, "Math.random") {
+		t.Error("annotations.js must not use Math.random")
+	}
+	for _, line := range strings.Split(annotations, "\n") {
+		if strings.Contains(line, "innerHTML") && strings.Contains(line, "${") {
+			t.Errorf("annotations.js innerHTML must not interpolate dynamic HTML: %s", strings.TrimSpace(line))
+		}
+	}
+}
