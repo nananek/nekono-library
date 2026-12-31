@@ -916,23 +916,31 @@ func hexEscapedRTF(hexBytes string) string {
 	return b.String()
 }
 
-const goodNotesPage33Sample = `e1xydGYxXGFuc2lcYW5zaWNwZzEyNTJcY29jb2FydGYyODIyClxjb2NvYXRleHRzY2FsaW5nMVxjb2NvYXBsYXRmb3JtMXtcZm9udHRibFxmMFxmbmlsXGZjaGFyc2V0MTI4IEhpcmFNaW5Qcm9OLVczO30Ke1xjb2xvcnRibDtccmVkMjU1XGdyZWVuMjU1XGJsdWUyNTU7XHJlZDBcZ3JlZW4wXGJsdWUwO30Ke1wqXGV4cGFuZGVkY29sb3J0Ymw7O1xjc3NyZ2JcYzBcYzBcYzA7fQpccGFyZFx0eDU2MFx0eDExMjBcdHgxNjgwXHR4MjI0MFx0eDI4MDBcdHgzMzYwXHR4MzkyMFx0eDQ0ODBcdHg1MDQwXHR4NTYwMFx0eDYxNjBcdHg2NzIwXHNsLTI0MFxwYXJ0aWdodGVuZmFjdG9yMAoKXGYwXGZzMjQgXGNmMiBcJzkwXCc1ZVwnOGVcJ2MwXCc5NFwnYWRcJzhjXCdhOVwnODJcJ2M2XCc5MFwnNmNcJzhjXCdhMFwnOTVcJ2RiXCc4ZlwnZTF9`
+const (
+	syntheticNoteText             = "合成テキスト確認"
+	syntheticNoteShiftJISHex      = "8d8790ac8365834c835883678a6d9446"
+	syntheticNoteLine1Text        = "合成入力の一例"
+	syntheticNoteLine1ShiftJISHex = "8d8790ac93fc97cd82cc88ea97e1"
+	syntheticNoteLine2Text        = "二番目の合成文字列です"
+	syntheticNoteLine2ShiftJISHex = "93f194d496da82cc8d8790ac95b68e9a97f182c582b7"
+)
 
-func TestGoodNotesRTFSampleCP932(t *testing.T) {
-	raw, err := base64.StdEncoding.DecodeString(goodNotesPage33Sample)
-	if err != nil {
-		t.Fatal(err)
+func syntheticNoteRTF(hexBytes string) string {
+	return `{\rtf1\ansi\ansicpg1252{\fonttbl\f0\fnil\fcharset128 HiraginoMinchoProN-W3;}{\colortbl;\red255\green255\blue255;\red0\green0\blue0;}\pard\f0\fs24\cf2 ` + hexEscapedRTF(hexBytes) + `}`
+}
+
+func TestGoodNotesRTFCP932Decoding(t *testing.T) {
+	raw := syntheticNoteRTF(syntheticNoteShiftJISHex)
+	if got := rtfToText(raw); got != syntheticNoteText {
+		t.Fatalf("text=%q want %q", got, syntheticNoteText)
 	}
-	if got := rtfToText(string(raw)); got != "真実発見と人権保障" {
-		t.Fatalf("page33 text=%q", got)
-	}
-	if got := extractNotesText(append([]byte{0, 1, 2}, raw...)); got != "真実発見と人権保障" {
-		t.Fatalf("extractNotesText page33=%q", got)
+	if got := extractNotesText(append([]byte{0, 1, 2}, raw...)); got != syntheticNoteText {
+		t.Fatalf("extractNotesText=%q want %q", got, syntheticNoteText)
 	}
 
 	wantTexts := map[string]string{
-		`94c68ddf82cc8fd896be82aa82a082c182bd82c682ab82be82af974c8ddf82e78cb491a596b38ddf`:                                                                 "犯罪の証明があったときだけ有罪ら原則無罪",
-		`917b8db894e497e182cc8cb491a582e091c3939682b782e982aa814192ca8fed82cd82b182ea82e782c98b7a8efb82b382ea82e982bd82df96e291e882c982c882e782c882a28142`: "捜査比例の原則も妥当するが、通常はこれらに吸収されるため問題にならない。",
+		syntheticNoteLine1ShiftJISHex: syntheticNoteLine1Text,
+		syntheticNoteLine2ShiftJISHex: syntheticNoteLine2Text,
 	}
 	for hexBytes, want := range wantTexts {
 		rtf := `{\rtf1\ansi{\fonttbl\f0\fnil\fcharset128 HiraginoMinchoProN-W3;}\fs24 ` + hexEscapedRTF(hexBytes) + `}`
@@ -988,10 +996,10 @@ func parseGNTextElementData(t *testing.T, elemID, rtf string, field10, field27 f
 	t.Helper()
 	ver := append(pbFieldBytes(1, []byte(elemID)), pbFieldBytes(2, append(pbFieldVarint(1, 1), pbFieldVarint(2, 55)...))...)
 	payload := pbFieldBytes(1, []byte(elemID))
-	payload = append(payload, pbFieldBytes(2, gnFrameFloat64(203.35, 237.30, 69.82, 20.73))...)
-	payload = append(payload, pbFieldBytes(3, gnFrameFloat64(208.81, 242.76, 58.91, 9.82))...)
-	// Field 4 is a partial GoodNotes color structure in real samples and must
-	// not be used for text color.
+	payload = append(payload, pbFieldBytes(2, gnFrameFloat64(120.5, 180.25, 96.0, 32.0))...)
+	payload = append(payload, pbFieldBytes(3, gnFrameFloat64(132.0, 190.0, 72.0, 16.0))...)
+	// Field 4 is a partial GoodNotes color structure and must not be used for
+	// text color.
 	weirdColor := append(pbFieldFixed32(1, 1.0), pbFieldFixed32(4, 1.0)...)
 	payload = append(payload, pbFieldBytes(4, weirdColor)...)
 	payload = append(payload, pbFieldBytes(6, []byte(rtf))...)
@@ -1038,20 +1046,17 @@ func assertGNTextStyle(t *testing.T, data map[string]any, wantText, wantFont, wa
 	}
 }
 
-func TestGoodNotesTextStyleFromRTFSamples(t *testing.T) {
+func TestGoodNotesTextStyleFromSyntheticRTF(t *testing.T) {
 	wantSize := (24.0 / 2.0) * 6.0 / 11.0
 	black := [4]float64{0, 0, 0, 1}
-	page33, err := base64.StdEncoding.DecodeString(goodNotesPage33Sample)
-	if err != nil {
-		t.Fatal(err)
-	}
-	data := parseGNTextElementData(t, "33333333-3333-4333-8333-333333333333", string(page33), 10, 24)
-	assertGNTextStyle(t, data, "真実発見と人権保障", "serif", "left", wantSize, black)
+	rtf := syntheticNoteRTF(syntheticNoteShiftJISHex)
+	data := parseGNTextElementData(t, "33333333-3333-4333-8333-333333333333", rtf, 10, 24)
+	assertGNTextStyle(t, data, syntheticNoteText, "serif", "left", wantSize, black)
 	frame := data["frame"].([]float64)
-	wantFrame := []float64{203.35 * 6.0 / 11.0, 237.30 * 6.0 / 11.0, 69.82 * 6.0 / 11.0, 20.73 * 6.0 / 11.0}
+	wantFrame := []float64{120.5 * 6.0 / 11.0, 180.25 * 6.0 / 11.0, 96.0 * 6.0 / 11.0, 32.0 * 6.0 / 11.0}
 	for i := range wantFrame {
 		if math.Abs(frame[i]-wantFrame[i]) > 1e-6 {
-			t.Fatalf("page33 frame=%v want %v", frame, wantFrame)
+			t.Fatalf("text frame=%v want %v", frame, wantFrame)
 		}
 	}
 
@@ -1062,13 +1067,13 @@ func TestGoodNotesTextStyleFromRTFSamples(t *testing.T) {
 	}{
 		{
 			id:   "34343434-3434-4434-8434-343434343434",
-			hex:  `94c68ddf82cc8fd896be82aa82a082c182bd82c682ab82be82af974c8ddf82e78cb491a596b38ddf`,
-			want: "犯罪の証明があったときだけ有罪ら原則無罪",
+			hex:  syntheticNoteLine1ShiftJISHex,
+			want: syntheticNoteLine1Text,
 		},
 		{
 			id:   "35353535-3535-4535-8535-353535353535",
-			hex:  `917b8db894e497e182cc8cb491a582e091c3939682b782e982aa814192ca8fed82cd82b182ea82e782c98b7a8efb82b382ea82e982bd82df96e291e882c982c882e782c882a28142`,
-			want: "捜査比例の原則も妥当するが、通常はこれらに吸収されるため問題にならない。",
+			hex:  syntheticNoteLine2ShiftJISHex,
+			want: syntheticNoteLine2Text,
 		},
 	}
 	for _, sample := range samples {
@@ -1217,13 +1222,13 @@ func TestGoodNotesRTFUnicodeAndCharsetFallback(t *testing.T) {
 		},
 		{
 			name: "unknown charset cp932 fallback",
-			rtf:  `{\rtf1\ansi{\fonttbl\f0\fnil\fcharset999 Unknown;}` + hexEscapedRTF("905e8ec094ad8ca982c6906c8ca095db8fe1") + `}`,
-			want: "真実発見と人権保障",
+			rtf:  `{\rtf1\ansi{\fonttbl\f0\fnil\fcharset999 Unknown;}` + hexEscapedRTF(syntheticNoteShiftJISHex) + `}`,
+			want: syntheticNoteText,
 		},
 		{
 			name: "no font table cp932 fallback",
-			rtf:  `{\rtf1\ansi ` + hexEscapedRTF("905e8ec094ad8ca982c6906c8ca095db8fe1") + `}`,
-			want: "真実発見と人権保障",
+			rtf:  `{\rtf1\ansi ` + hexEscapedRTF(syntheticNoteShiftJISHex) + `}`,
+			want: syntheticNoteText,
 		},
 		{
 			name: "unknown charset cp1252 fallback",
@@ -1232,8 +1237,8 @@ func TestGoodNotesRTFUnicodeAndCharsetFallback(t *testing.T) {
 		},
 		{
 			name: "font switching",
-			rtf:  `{\rtf1\ansi{\fonttbl\f0\fnil\fcharset0 Helvetica;\f1\fnil\fcharset128 Hiragino;}Caf\'e9 \f1 ` + hexEscapedRTF("905e8ec094ad8ca982c6906c8ca095db8fe1") + `}`,
-			want: "Café 真実発見と人権保障",
+			rtf:  `{\rtf1\ansi{\fonttbl\f0\fnil\fcharset0 Helvetica;\f1\fnil\fcharset128 Hiragino;}Caf\'e9 \f1 ` + hexEscapedRTF(syntheticNoteShiftJISHex) + `}`,
+			want: "Café " + syntheticNoteText,
 		},
 		{
 			name: "utf8 fallback",
@@ -1252,8 +1257,8 @@ func TestGoodNotesRTFUnicodeAndCharsetFallback(t *testing.T) {
 
 func TestParseGNFrameFieldPriorityAndCenterFallback(t *testing.T) {
 	sub := append(
-		pbFieldBytes(2, gnFrameFloat64(203.35, 237.30, 69.82, 20.73)),
-		pbFieldBytes(3, gnFrameFloat64(208.81, 242.76, 58.91, 9.82))...,
+		pbFieldBytes(2, gnFrameFloat64(120.5, 180.25, 96.0, 32.0)),
+		pbFieldBytes(3, gnFrameFloat64(132.0, 190.0, 72.0, 16.0))...,
 	)
 	subFields, err := parsePBFields(sub)
 	if err != nil {
@@ -1263,14 +1268,14 @@ func TestParseGNFrameFieldPriorityAndCenterFallback(t *testing.T) {
 	if !ok || len(frame) != 4 {
 		t.Fatalf("parseGNFrame=%v ok=%v", frame, ok)
 	}
-	want := []float64{203.35 * 6.0 / 11.0, 237.30 * 6.0 / 11.0, 69.82 * 6.0 / 11.0, 20.73 * 6.0 / 11.0}
+	want := []float64{120.5 * 6.0 / 11.0, 180.25 * 6.0 / 11.0, 96.0 * 6.0 / 11.0, 32.0 * 6.0 / 11.0}
 	for i := range want {
 		if math.Abs(frame[i]-want[i]) > 1e-6 {
 			t.Fatalf("field2 frame[%d]=%v want %v (all=%v)", i, frame[i], want[i], frame)
 		}
 	}
 
-	centerOnly := pbFieldBytes(3, gnFrameFloat64(208.81, 242.76, 58.91, 9.82))
+	centerOnly := pbFieldBytes(3, gnFrameFloat64(132.0, 190.0, 72.0, 16.0))
 	centerFields, err := parsePBFields(centerOnly)
 	if err != nil {
 		t.Fatal(err)
@@ -1279,27 +1284,12 @@ func TestParseGNFrameFieldPriorityAndCenterFallback(t *testing.T) {
 	if !ok || len(frame) != 4 {
 		t.Fatalf("field3 frame=%v ok=%v", frame, ok)
 	}
-	want = []float64{(208.81 - 58.91/2) * 6.0 / 11.0, (242.76 - 9.82/2) * 6.0 / 11.0, 58.91 * 6.0 / 11.0, 9.82 * 6.0 / 11.0}
+	want = []float64{(132.0 - 72.0/2) * 6.0 / 11.0, (190.0 - 16.0/2) * 6.0 / 11.0, 72.0 * 6.0 / 11.0, 16.0 * 6.0 / 11.0}
 	for i := range want {
 		if math.Abs(frame[i]-want[i]) > 1e-6 {
 			t.Fatalf("field3 frame[%d]=%v want %v (all=%v)", i, frame[i], want[i], frame)
 		}
 	}
-}
-
-const (
-	bv41Page38None2617 = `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`
-	bv41Page38None802  = `YnY0MdoDAAASAwAA8wF0cGwA2gMAAHZBKHYpQSh1BAAADAAABAAEEAAECABwdikAAgAHAAEAFwECAPEMAwAAAOaWA0QUC0NDTa5IPyQAAABMHAREeBJHEAD1fGtEBERVCUlD4udNPwhgBERuY0pDdiFTP6CeBERw60xDPH1ZPzfdBERzc09DA9lfP07zBETp1FBDHDVoP2YJBURfNlJDNJFwP30fBUTsXFND0fZ1P5Q1BUR4g1RDblx7P6BABUQcb1VD0G+BPyJRBURAz1ZDajGFP8FABURmL1hDP6gxPwYAAAAHAAUCABAgxQBjAAIAAgADBgATAAwADwoAF/AlDAAAAFZqA0RIZ0NDKBMERBpFSUO7awRE9TdNQ666BEQNCFFDSuQERHSfU0PIAAVEe5lVQ3cA8WRUAAAAPZADRGGMREMitQNE47NFQ+fWA0QD4UZDV+0DRBOpR0MPAwREMnRIQzoTBET8RUlD22IEREbpR0NSSwREeRBHQ+syBESCOkZD8Q8ERM8HRUMu6gNEOtpDQ3XDA0TcrkJDDy0ERK6aSkNYTARE/elLmADxTPc3TUMEsQRESVdLQ+qQBER1EkpDOnUEROrHSEO0iQRE7HZOQ+KnBET6uk9DrboERAoIUUNvEwVE4jtPQ13yBETI6U1DKdEERDObTEM8xwREc+ZRQ9/UBETuw1LoAPhxcp9TQ0xJBUT7P1JD4zkFRCJsUUNJKwVEbpdQQ+vvBEQHRVRDEvoERMbsVEOsAAVE1JZVQ551BUTsfVRDgWgFRAvHU0MRWgVEIBJTQwkKBUSfeFZDsBAFRHtZV0NwFAVELztYQw6HBURSd1dDj44FRNpQVkP5fwVEFDpVQzwAAABoAoj07DVAjT2jvpgCiC539L6tgipAeAKIqwwyQO93wb48AIi5iaW+rDY2QIgCiKDaOkCuLYm+PAAAOABIOA0yQJgCiL+IN0BsNp6+PACI7zGJvpTZOkCoAogkND9AUOhdvjwAiHE0nr4/iDdAuAKIMtBEQBVV3j48AICcQlO+Aoo+QIACBoYDBQIAUAABAAEAYnY0JA==`
-	bv41Page39Raw322   = `YnY0MXoBAAAyAQAA8wZ0cGwAegEAAHZ1QSh2KUEoUyh1dSkIAAAKAOB2QShmKQACAAAAwEESAAEAHwECABDxKgAAzGQBRDUEHUQRAAAASSMDREBmHESzAwRE2j0cROidBEQYIhxE/MUFRJXqG0QP7gZEErMbRJqUBwgAMSQ7CAgA8UQuzwhE5qwbRDdjCUS7phtEFvEJRJCgG0T0fgpEZZobRKgGC0QOjhtEXI4LRLiBG0QPFgxEjXsbRMKdDERidRtESh8NRDdvG0TToA1EDGkbRIYoDggAIjqwCAAxwjEPEAAiS7MIADHTNBAQACJbtggAMY4rERAAIsCgCAAxxw8SEAAizn4IACJU2wgAMdo3ExgAIt+BCAAi5MsIAPAP5vATRN89G0T4JRRE9P8aRD4CFEQeHRpEAQAAAAAAYnY0JA==`
-)
-
-func decodeBV41Sample(t *testing.T, b64 string) []byte {
-	t.Helper()
-	b, err := base64.StdEncoding.DecodeString(b64)
-	if err != nil {
-		t.Fatalf("base64: %v", err)
-	}
-	return b
 }
 
 func gnStrokeNotesForBlob(elemID string, blob []byte) []byte {
@@ -1320,6 +1310,7 @@ func makeBV41Blob(width float32, body ...float32) []byte {
 	blob.WriteString("vA(f)")
 	blob.Write([]byte{0, 2, 0})
 	_ = binary.Write(&blob, binary.LittleEndian, width)
+	blob.Write([]byte{0xFF, 0xFF, 0xFF, 0xFF})
 	for _, v := range body {
 		_ = binary.Write(&blob, binary.LittleEndian, v)
 	}
@@ -1327,51 +1318,72 @@ func makeBV41Blob(width float32, body ...float32) []byte {
 	return blob.Bytes()
 }
 
-func TestParseBV41RealSamples(t *testing.T) {
+func makeBV41UnsupportedBlob(size int) []byte {
+	blob := make([]byte, size)
+	copy(blob, "bv41")
+	copy(blob[16:], "vA(v)A(u")
+	binary.LittleEndian.PutUint32(blob[64:], math.Float32bits(200))
+	binary.LittleEndian.PutUint32(blob[68:], math.Float32bits(300))
+	return blob
+}
+
+func TestParseBV41SyntheticBlobs(t *testing.T) {
 	noneBlobs := []struct {
 		name string
-		b64  string
+		size int
 	}{
-		{"2617B", bv41Page38None2617},
-		{"802B", bv41Page38None802},
+		{"small", 512},
+		{"large", 768},
 	}
 	for _, tc := range noneBlobs {
-		t.Run("page38_"+tc.name, func(t *testing.T) {
-			blob := decodeBV41Sample(t, tc.b64)
+		t.Run("unsupported_"+tc.name, func(t *testing.T) {
+			blob := makeBV41UnsupportedBlob(tc.size)
 			if len(blob) < 400 {
 				t.Fatalf("unexpected sample length %d", len(blob))
 			}
 			pts, _ := parseBV41(blob)
 			if len(pts) != 0 {
-				t.Fatalf("None blob produced points: %v", pts)
+				t.Fatalf("unsupported blob produced points: %v", pts)
 			}
 			elems, _ := parseGNNotes(gnStrokeNotesForBlob("44444444-4444-4444-8444-444444444444", blob), 0, func(string) (string, bool) { return "", false })
 			if len(elems) != 0 {
-				t.Fatalf("None blob must not produce an element: %+v", elems)
+				t.Fatalf("unsupported blob must not produce an element: %+v", elems)
 			}
 		})
 	}
 
-	blob := decodeBV41Sample(t, bv41Page39Raw322)
+	const pointCount = 19
+	body := make([]float32, 0, pointCount*2)
+	var wantFirst, wantLast [2]float64
+	for i := 0; i < pointCount; i++ {
+		x := float32(500 + i*5)
+		y := float32(620 + i%4)
+		if i == 0 {
+			wantFirst = [2]float64{float64(x), float64(y)}
+		}
+		if i == pointCount-1 {
+			wantLast = [2]float64{float64(x), float64(y)}
+		}
+		body = append(body, x, y)
+	}
+	blob := makeBV41Blob(24, body...)
 	pts, width := parseBV41(blob)
 	if math.Abs(width-24.0) > 1e-4 {
-		t.Fatalf("page39 width=%v", width)
+		t.Fatalf("raw stroke width=%v", width)
 	}
-	if len(pts) != 19 {
-		t.Fatalf("page39 points=%d want 19: %v", len(pts), pts)
+	if len(pts) != pointCount {
+		t.Fatalf("raw stroke points=%d want %d: %v", len(pts), pointCount, pts)
 	}
-	wantFirst := [2]float64{517.574951171875, 628.0657348632812}
-	wantLast := [2]float64{592.0350341796875, 616.4549560546875}
 	if math.Abs(pts[0][0]-wantFirst[0]) > 1e-4 || math.Abs(pts[0][1]-wantFirst[1]) > 1e-4 {
-		t.Fatalf("page39 first=%v want %v", pts[0], wantFirst)
+		t.Fatalf("raw stroke first=%v want %v", pts[0], wantFirst)
 	}
 	if math.Abs(pts[len(pts)-1][0]-wantLast[0]) > 1e-4 || math.Abs(pts[len(pts)-1][1]-wantLast[1]) > 1e-4 {
-		t.Fatalf("page39 last=%v want %v", pts[len(pts)-1], wantLast)
+		t.Fatalf("raw stroke last=%v want %v", pts[len(pts)-1], wantLast)
 	}
 	maxManhattan := 0.0
 	for i, p := range pts {
 		if p[0] < 10 || p[0] > 1300 || p[1] < 10 || p[1] > 1300 {
-			t.Fatalf("page39 point %d out of range: %v", i, p)
+			t.Fatalf("raw stroke point %d out of range: %v", i, p)
 		}
 		if i > 0 {
 			step := math.Abs(p[0]-pts[i-1][0]) + math.Abs(p[1]-pts[i-1][1])
@@ -1379,27 +1391,27 @@ func TestParseBV41RealSamples(t *testing.T) {
 				maxManhattan = step
 			}
 			if step > 50 {
-				t.Fatalf("page39 abnormal jump at %d: %v -> %v (step=%v)", i, pts[i-1], p, step)
+				t.Fatalf("raw stroke abnormal jump at %d: %v -> %v (step=%v)", i, pts[i-1], p, step)
 			}
 		}
 	}
 	if maxManhattan > 50 || !bv41IsSmooth(pts, 40) {
-		t.Fatalf("page39 segment not smooth: maxManhattan=%v smooth=%v", maxManhattan, bv41IsSmooth(pts, 40))
+		t.Fatalf("raw stroke segment not smooth: maxManhattan=%v smooth=%v", maxManhattan, bv41IsSmooth(pts, 40))
 	}
 	elems, _ := parseGNNotes(gnStrokeNotesForBlob("45454545-4545-4545-8545-454545454545", blob), 0, func(string) (string, bool) { return "", false })
 	if len(elems) != 1 {
-		t.Fatalf("page39 elements=%+v", elems)
+		t.Fatalf("raw stroke elements=%+v", elems)
 	}
 	data := elems[0].Data.(map[string]any)
 	outPts := data["points"].([][]float64)
-	if len(outPts) != 19 {
-		t.Fatalf("page39 output points=%d", len(outPts))
+	if len(outPts) != pointCount {
+		t.Fatalf("raw stroke output points=%d", len(outPts))
 	}
 	if math.Abs(outPts[0][0]-wantFirst[0]*6.0/11.0) > 1e-4 || math.Abs(outPts[0][1]-wantFirst[1]*6.0/11.0) > 1e-4 {
-		t.Fatalf("page39 output first=%v", outPts[0])
+		t.Fatalf("raw stroke output first=%v", outPts[0])
 	}
 	if math.Abs(data["width"].(float64)-24.0*6.0/11.0) > 1e-4 {
-		t.Fatalf("page39 output width=%v", data["width"])
+		t.Fatalf("raw stroke output width=%v", data["width"])
 	}
 }
 
@@ -1458,12 +1470,12 @@ func TestParseGoodNotesMarkerPackedCoordinates(t *testing.T) {
 	blob.Write([]byte{0, 2, 0})
 	_ = binary.Write(&blob, binary.LittleEndian, float32(24.0))
 	blob.Write([]byte{0xFF, 0xFF, 0xFF, 0xFF})
-	_ = binary.Write(&blob, binary.LittleEndian, float32(189.931900))
-	_ = binary.Write(&blob, binary.LittleEndian, float32(677.281738))
+	_ = binary.Write(&blob, binary.LittleEndian, float32(240.0))
+	_ = binary.Write(&blob, binary.LittleEndian, float32(360.0))
 	blob.Write([]byte{0x08, 0x00, 0x31})
 	blob.Write(make([]byte, 12))
-	_ = binary.Write(&blob, binary.LittleEndian, float32(210.0))
-	_ = binary.Write(&blob, binary.LittleEndian, float32(690.0))
+	_ = binary.Write(&blob, binary.LittleEndian, float32(300.0))
+	_ = binary.Write(&blob, binary.LittleEndian, float32(420.0))
 	blob.Write([]byte{0xFE, 0xFF, 0xFF, 0xFF})
 	blob.WriteString("bv4$")
 
@@ -1499,7 +1511,7 @@ func TestParseGoodNotesMarkerPackedCoordinates(t *testing.T) {
 	if len(pts) < 2 {
 		t.Fatalf("points=%v", pts)
 	}
-	if math.Abs(pts[0][0]-103.60) > 0.05 || math.Abs(pts[0][1]-369.43) > 0.05 {
-		t.Fatalf("point0=%v want x~103.60 y~369.43 (all=%v)", pts[0], pts)
+	if math.Abs(pts[0][0]-240.0*6.0/11.0) > 0.05 || math.Abs(pts[0][1]-360.0*6.0/11.0) > 0.05 {
+		t.Fatalf("point0=%v want x~%v y~%v (all=%v)", pts[0], 240.0*6.0/11.0, 360.0*6.0/11.0, pts)
 	}
 }
