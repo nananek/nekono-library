@@ -218,6 +218,46 @@ func TestIntegrationWorkerImportExport(t *testing.T) {
 		t.Fatalf("export is not PDF: %q", out.Bytes()[:min(10, out.Len())])
 	}
 
+	// Annotated export: the worker loads live elements from the DB and embeds
+	// them before writing the PDF.
+	if _, _, err := store.RegisterDevice(ctx, "it-export-device", "IT"); err != nil {
+		t.Fatalf("register device: %v", err)
+	}
+	elemID := uuid.NewString()
+	elemJSON, _ := json.Marshal(map[string]any{
+		"id": elemID, "type": "stroke", "tool": "pen",
+		"color": []float64{0.1, 0.2, 0.8, 1}, "width": 2.0,
+		"points": [][]float64{{20, 20, 1}, {80, 40, 1}},
+	})
+	if _, err := store.AppendOps(ctx, bookID, []model.OpInput{{
+		OpID: uuid.NewString(), PageIdx: 0, ElemID: elemID, Kind: "upsert",
+		Element: elemJSON, ElementKind: "stroke",
+		LWW: model.LWW{Counter: 1, Hash: "it-export-1"}, DeviceID: "it-export-device",
+	}}); err != nil {
+		t.Fatalf("append annotation op: %v", err)
+	}
+	annotatedJob, err := store.CreateJob(ctx, "export_pdf", map[string]any{"book_id": bookID, "annotations": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := worker.RunOnce(ctx); err != nil || !ok {
+		t.Fatalf("RunOnce annotated export: %v %v", ok, err)
+	}
+	aj, err := store.GetJob(ctx, annotatedJob)
+	if err != nil || aj.State != "done" {
+		t.Fatalf("annotated export job=%+v err=%v", aj, err)
+	}
+	arc, err := blobs.Get(ctx, storage.ExportKey(annotatedJob))
+	if err != nil {
+		t.Fatalf("annotated export object missing: %v", err)
+	}
+	var aout bytes.Buffer
+	_, _ = aout.ReadFrom(arc)
+	arc.Close()
+	if !bytes.HasPrefix(aout.Bytes(), []byte("%PDF-")) {
+		t.Fatalf("annotated export is not PDF: %q", aout.Bytes()[:min(10, aout.Len())])
+	}
+
 	// Scan book ZIP import and image-based PDF export.
 	var imgBuf bytes.Buffer
 	img := image.NewRGBA(image.Rect(0, 0, 40, 60))

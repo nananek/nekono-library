@@ -21,6 +21,12 @@
 - `bv41` の生ストロークは `vA(f)` 以降で座標域 10〜1300 の float32 `(x, y)` を探し、直前の点からマンハッタン距離 50 以内の次の点を 80 バイト窓で再同期しながら連結します。パック形式は始点と終点が読める場合だけ直線近似し、点が 2 点未満の退化ブロブや座標が取れないストロークは要素を生成しません。
 - 形式解析で例外が出たページは警告を残してスキップし、取り込み全体は継続します。共有される添付ファイルは展開バジェットを共有し、1回だけ読み込みます。
 
+### 1.1 注釈付き PDF 書き出しとの対応
+
+`.goodnotes` 取り込みで保存した `elements` は、そのまま注釈付き PDF 書き出しの入力になります。ストロークは `pen` / `marker` の種別・色（`color[3]` が 1 未満なら marker）・幅・点列、テキストボックスは RTF 由来の `text`・`frame`・`font`（sans/serif/rounded）・`font_size`（PDF pt）・`color`・`align`、画像は `attachment` の sha256 と `frame` を使います。書き出しはページ順と要素順を保ち、背景のページ画像の上にベクターで重ねます。
+
+`.goodnotes` への書き戻しは行いません。実サンプルの `.goodnotes` と、GoodNotes から注釈付きで書き出した PDF の比較はリポジトリにファイルを置かず、`KEISO_GOODNOTES` と `KEISO_PDF` を指定した `go test ./internal/jobs -run TestRealSampleAnnotatedExportCompare -v` で行います。同一 DPI でラスタライズし、ページ数・ページ寸法・注釈領域の位置/色/太さ/文字を許容閾値で比較します。詳細は `README.md` のテスト節と `docs/design.md` の「PDF 書き出し」を参照してください。
+
 ## 2. スキャン本 ZIP
 
 `source_kind=images` として取り込みます。ZIP ルートの `meta.json` に `"format": "nekono-library-scan/1"` が必要です。

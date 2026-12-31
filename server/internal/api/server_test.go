@@ -1362,8 +1362,15 @@ func TestExportEndpoints(t *testing.T) {
 	bookID := uuid.NewString()
 	e.store.bookByID[bookID] = model.Book{ID: bookID, Title: "B", SourceKind: "pdf"}
 	rr := e.request(t, "POST", "/api/v1/books/"+bookID+"/exports", map[string]any{"annotations": true}, cookie)
-	if rr.Code != 400 {
-		t.Fatalf("annotations true status=%d", rr.Code)
+	if rr.Code != 202 {
+		t.Fatalf("annotations true status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	annotatedJobID := decodeBody(t, rr)["job_id"].(string)
+	e.store.mu.Lock()
+	annotatedArgs, _ := e.store.jobs[annotatedJobID].Args.(map[string]any)
+	e.store.mu.Unlock()
+	if annotatedArgs["annotations"] != true {
+		t.Fatalf("annotated export args=%v want annotations=true", annotatedArgs)
 	}
 	rr = e.request(t, "POST", "/api/v1/books/"+bookID+"/exports", map[string]any{"annotations": false}, cookie)
 	if rr.Code != 202 {
