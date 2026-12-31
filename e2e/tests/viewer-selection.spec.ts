@@ -1,5 +1,6 @@
 import { test, expect, Page } from '@playwright/test';
 import path from 'node:path';
+import { versionRoute } from './version-route';
 
 const BASE_URL = process.env.E2E_BASE_URL || 'http://localhost:8080';
 const USERNAME = process.env.E2E_USERNAME || 'owner';
@@ -133,6 +134,45 @@ test('viewer chrome and body reject selection except editable controls', async (
     await pageInput.press('Enter');
     await expect(pageInput).toHaveValue('2');
 
+    // All valid contenteditable values (empty attribute and plaintext-only) share the editable exception.
+    await page.evaluate(() => {
+      const viewer = document.querySelector('.viewer')!;
+      for (const [id, value, text] of [
+        ['pen-test-ce-empty', '', '空属性編集'],
+        ['pen-test-ce-plain', 'plaintext-only', 'プレーンテキスト編集'],
+      ]) {
+        const el = document.createElement('div');
+        el.id = id;
+        el.setAttribute('contenteditable', value);
+        el.textContent = text;
+        el.style.cssText = 'position:fixed;left:24px;top:180px;z-index:1001;background:#fff;padding:4px;';
+        viewer.append(el);
+      }
+    });
+    for (const [id, text] of [['pen-test-ce-empty', '空属性編集'], ['pen-test-ce-plain', 'プレーンテキスト編集']] as const) {
+      const el = page.locator(`#${id}`);
+      expect(await el.evaluate((node) => getComputedStyle(node).userSelect), `${id} user-select`).toBe('text');
+      const selectAllowed = await el.evaluate((node) => {
+        const ev = new Event('selectstart', { bubbles: true, cancelable: true });
+        return node.dispatchEvent(ev);
+      });
+      expect(selectAllowed, `${id} selectstart allowed`).toBe(true);
+      const dragAllowed = await el.evaluate((node) => {
+        const ev = new Event('dragstart', { bubbles: true, cancelable: true });
+        return node.dispatchEvent(ev);
+      });
+      expect(dragAllowed, `${id} dragstart allowed`).toBe(true);
+      await clearSelection(page);
+      await dragBox(page, `#${id}`);
+      const selected = await page.evaluate(() => window.getSelection()?.toString() ?? '');
+      expect(selected, `${id} drag selection`).not.toBe('');
+      await el.evaluate((node: HTMLElement) => node.focus());
+      await page.keyboard.press('End');
+      await page.keyboard.type('!');
+      await expect(el).toContainText(`${text.slice(-1)}!`);
+      await page.evaluate((targetId) => document.getElementById(targetId)?.remove(), id);
+    }
+
     await page.click('#close-viewer');
     await expect(page.locator('#upload-button')).toBeVisible();
     const librarySelection = await page.evaluate(() => {
@@ -192,5 +232,68 @@ test('pen drag from page toward the title does not select viewer text', async ({
     expect(titleUserSelect).toBe('none');
   } finally {
     await deleteBook(page, bookId);
+  }
+});
+
+
+test('overlays and legacy error remain selectable while viewer is open', async ({ page }) => {
+  test.setTimeout(180_000);
+  const handler = versionRoute({ clientVersion: 'rel-old', serverVersion: 'rel-new' });
+  await page.route('**/*', handler);
+  await login(page);
+  let bookId = '';
+  const legacyRoute = async (route: import('@playwright/test').Route) => {
+    if (route.request().method() === 'GET') {
+      await route.fulfill({
+        status: 409,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: { code: 'legacy_pdf_background', message: '旧形式の本です。削除して取り込み直してください' } }),
+      });
+      return;
+    }
+    await route.continue();
+  };
+  try {
+    bookId = await uploadAndOpen(page, 'Overlay Selection Guard Book');
+    const banner = page.locator('[data-update-banner]');
+    await expect(banner).toBeVisible();
+    const bannerMessage = page.locator('[data-update-banner] .update-banner-message');
+    expect(await bannerMessage.evaluate((el) => getComputedStyle(el).userSelect)).not.toBe('none');
+    await clearSelection(page);
+    await dragBox(page, '[data-update-banner] .update-banner-message');
+    let state = await selectionState(page);
+    expect(state.text).toContain('バージョン');
+    expect(state.inViewer).toBe(false);
+
+    await clearSelection(page);
+    await page.click('#notification-button');
+    await expect(page.locator('#notification-panel')).toBeVisible();
+    const notificationTitle = page.locator('#notification-panel-title');
+    expect(await notificationTitle.evaluate((el) => getComputedStyle(el).userSelect)).not.toBe('none');
+    await dragBox(page, '#notification-panel-title');
+    state = await selectionState(page);
+    expect(state.text).toContain('通知');
+    expect(state.inViewer).toBe(false);
+    await page.keyboard.press('Escape');
+    await expect(page.locator('#notification-panel')).toBeHidden();
+
+    await page.unroute('**/*', handler);
+    await page.click('#close-viewer');
+    await expect(page.locator('#upload-button')).toBeVisible();
+    const pagePattern = new RegExp(`/api/v1/books/${bookId}/pages/\\d+$`);
+    await page.route(pagePattern, legacyRoute);
+    await page.locator(`.book-card[data-book-id="${bookId}"] .book-card-link`).click();
+    const legacyMessage = page.locator('.legacy-viewer-message');
+    await expect(legacyMessage).toBeVisible();
+    expect(await legacyMessage.evaluate((el) => getComputedStyle(el).userSelect)).not.toBe('none');
+    await clearSelection(page);
+    await dragBox(page, '.legacy-viewer-message');
+    state = await selectionState(page);
+    expect(state.text).toContain('本です');
+    expect(state.inViewer).toBe(false);
+    await page.unroute(pagePattern, legacyRoute);
+  } finally {
+    await page.unroute('**/*', handler);
+    if (bookId) await deleteBook(page, bookId);
   }
 });

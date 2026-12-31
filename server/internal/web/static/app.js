@@ -1,4 +1,4 @@
-import { initAnnotationEditor } from './annotations.js';
+import { initAnnotationEditor, isEditableTarget } from './annotations.js';
 
 const root = document.getElementById('app');
 let currentAnnotationEditor = null;
@@ -66,15 +66,11 @@ const escapeHtml = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
 }[c]));
 
-function isEditableTarget(target) {
-  const el = target?.nodeType === 1 ? target : target?.parentElement;
-  if (!el || typeof el.closest !== 'function') return false;
-  return !!el.closest('input, textarea, select, [contenteditable="true"]');
-}
-
 function blockViewerTextSelection(ev) {
   if (!document.body.classList.contains('viewer-open')) return;
   if (isEditableTarget(ev.target)) return;
+  const el = ev.target?.nodeType === 1 ? ev.target : ev.target?.parentElement;
+  if (!el || typeof el.closest !== 'function' || !el.closest('.viewer, .topbar-viewer')) return;
   ev.preventDefault();
 }
 

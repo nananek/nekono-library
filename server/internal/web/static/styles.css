@@ -406,8 +406,8 @@ body.viewer-open {
   -webkit-touch-callout: none;
   -webkit-user-drag: none;
 }
-.viewer :is(input, textarea, select, [contenteditable="true"]),
-.topbar-viewer :is(input, textarea, select, [contenteditable="true"]) {
+.viewer :is(input, textarea, select, [contenteditable]:not([contenteditable="false"])),
+.topbar-viewer :is(input, textarea, select, [contenteditable]:not([contenteditable="false"])) {
   user-select: text;
   -webkit-user-select: text;
   -webkit-touch-callout: default;
