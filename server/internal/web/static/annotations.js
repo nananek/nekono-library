@@ -680,9 +680,6 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
     const showDrawOptions = drawOptionsVisible();
     if (paletteGroupEl) paletteGroupEl.classList.toggle('hidden', !showDrawOptions);
     if (widthPresetsEl) widthPresetsEl.classList.toggle('hidden', !showDrawOptions);
-    toolbar?.querySelectorAll('.annot-options-divider').forEach((el) => {
-      el.classList.toggle('hidden', !showDrawOptions);
-    });
     if (textSizeControl) textSizeControl.classList.toggle('hidden', editor.tool !== 'text');
     if (toolbar) toolbar.dataset.activeTool = editor.tool;
     toolbar?.querySelectorAll('[data-tool]').forEach((btn) => {
