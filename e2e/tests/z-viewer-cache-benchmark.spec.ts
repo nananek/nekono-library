@@ -812,3 +812,39 @@ test('legacy PDF error screen delete also clears local page cache', async ({ pag
   expect(consistency.actualKeys).toEqual([]);
   await page.unroute(pagePattern, fulfillLegacy);
 });
+
+test('cache job notification clears the cancel action when a running job is cancelled', async ({ page }) => {
+  await login(page);
+  const bookId = (await uploadBook(page, path.join(FIXTURES, 'many-pages.pdf'), 'Notification Cancel Book', 'notif-cancel'))!;
+  await expect(page.locator('#page-image')).toHaveAttribute('data-quality', 'high', { timeout: 15_000 });
+  await closeViewer(page);
+
+  const highPattern = /\/api\/v1\/books\/[^/]+\/pages\/\d+\/image\?w=1600$/;
+  const delayHigh = async (route: Route) => {
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    await route.continue();
+  };
+  await page.route(highPattern, delayHigh);
+
+  const card = page.locator(`.book-card[data-book-id="${bookId}"]`);
+  await card.click({ button: 'right', position: { x: 40, y: 40 } });
+  await page.locator('#book-context-menu [data-action="cache-high"]').click();
+  await page.click('#confirm-ok');
+
+  await page.click('#notification-button');
+  const panel = page.locator('#notification-panel');
+  await expect(panel).toBeVisible();
+  const item = panel.locator('.notification-item[data-notification-type="cache-job"]')
+    .filter({ hasText: 'Notification Cancel Book' })
+    .filter({ hasText: '高画質' });
+  await expect(item).toBeVisible();
+  await expect(item.locator('[data-notification-status]')).toHaveText('実行中');
+  await expect(item.locator('[data-notification-action="cancel"]')).toBeVisible();
+  await item.locator('[data-notification-action="cancel"]').click();
+  await expect(item.locator('[data-notification-status]')).toHaveText('キャンセル', { timeout: 20_000 });
+  await expect(item).toHaveAttribute('data-status', 'cancelled');
+  await expect(item.locator('[data-notification-action="cancel"]')).toHaveCount(0);
+
+  await page.unroute(highPattern, delayHigh);
+  await deleteBookViaApi(page, bookId);
+});

@@ -2108,9 +2108,10 @@ function createNotification(input = {}) {
 function updateNotification(id, patch = {}) {
   const existing = notifications.find((n) => n.id === id);
   if (!existing) return false;
-  Object.assign(existing, patch);
+  const { cache, ...rest } = patch;
+  Object.assign(existing, rest);
   if (patch.actions) existing.actions = Array.isArray(patch.actions) ? patch.actions : [];
-  if (patch.cache) existing.cache = { ...existing.cache, ...patch.cache };
+  if (cache) existing.cache = { ...existing.cache, ...cache };
   existing.updatedAt = Date.now();
   renderNotificationPanel();
   syncNotificationUi();
@@ -2413,23 +2414,9 @@ function updateCacheJobNotification(info) {
     actions,
     cache: { bookId: info.bookId, quality: info.quality, label },
   };
-  const existing = notifications.find((n) => n.id === id);
-  if (existing) {
-    Object.assign(existing, patch);
-    existing.updatedAt = Date.now();
-    renderNotificationPanel();
-    syncNotificationUi();
-    return;
+  if (!updateNotification(id, patch)) {
+    createNotification({ id, ...patch });
   }
-  const created = {
-    id,
-    ...patch,
-    createdAt: Date.now(),
-    read: false,
-  };
-  notifications.unshift(created);
-  renderNotificationPanel();
-  syncNotificationUi();
 }
 
 const LOWRES_CACHE_NAME = 'nekono-lowres-pages-v1';
@@ -2764,10 +2751,6 @@ async function readLowResBlobFromCache(bookId, quality, page) {
 function isPageInCacheMeta(bookId, quality, page) {
   const book = loadLowResMeta().books[bookId];
   return !!book && Object.prototype.hasOwnProperty.call(book.qualities?.[quality]?.pages || {}, page);
-}
-
-function isLowResPageInMeta(bookId, page) {
-  return isPageInCacheMeta(bookId, 'low', page);
 }
 
 function cancelLocalCacheJob(bookId, quality = '') {
@@ -3903,7 +3886,6 @@ async function renderViewer(bookId, requestedPage, query = '') {
   const total = book.page_count;
   const page = pageIndexFromNumber(pageNumberFromIndex(requestedPage), total);
   let viewerQuery = query;
-  const lowResImgUrl = `/api/v1/books/${encodeURIComponent(bookId)}/pages/${pageNumberFromIndex(page)}/image?w=450`;
   const highResImgUrl = `/api/v1/books/${encodeURIComponent(bookId)}/pages/${pageNumberFromIndex(page)}/image?w=1600`;
   const annotations = pageData.elements || [];
   const outlineCollapsed = storedOutlineCollapsed();

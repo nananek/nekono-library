@@ -19,7 +19,6 @@ const STYLUS_DETECTED_KEY = 'nekono-stylus-detected';
 const TEXT_FONT_SANS = '"Noto Sans JP", -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Yu Gothic", sans-serif';
 const TEXT_FONT_SERIF = '"Noto Serif JP", "Hiragino Mincho ProN", "Yu Mincho", serif';
 const TEXT_FONT_ROUNDED = '"M PLUS Rounded 1c", "Hiragino Maru Gothic ProN", "Yu Gothic", "Meiryo", sans-serif';
-const MARKER_DEFAULT_COLOR = '#ffff00';
 const MARKER_ALPHA = 0.5;
 const PEN_ALPHA = 1;
 const TOOL_DEFAULT_COLORS = {
@@ -1785,12 +1784,6 @@ export function initAnnotationEditor({
     if (next) editor.selectedImageId = null;
     if (next) syncTextToolbarControls();
     updateTextSelectionOverlay();
-  }
-
-  function clearTextSelection() {
-    editor.selectedTextId = null;
-    updateTextSelectionOverlay();
-    syncTextToolbarControls();
   }
 
   function selectImage(id) {
