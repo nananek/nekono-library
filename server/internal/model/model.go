@@ -104,12 +104,18 @@ type Upload struct {
 	ChunkSize   int64                     `json:"chunk_size"`
 	MultipartID string                    `json:"-"`
 	Parts       map[string]UploadPartInfo `json:"-"`
+	Mode        string                    `json:"-"`
+	Version     int64                     `json:"-"`
+	BaseSize    int64                     `json:"-"`
 }
 
 type UploadPartInfo struct {
 	ETag   string `json:"etag"`
 	Size   int64  `json:"size"`
 	Offset int64  `json:"offset"`
+	SHA256 string `json:"sha256,omitempty"`
+	Key    string `json:"key,omitempty"`
+	Seq    int64  `json:"seq,omitempty"`
 }
 
 type Passkey struct {

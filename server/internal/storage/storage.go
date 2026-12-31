@@ -49,6 +49,7 @@ func ValidateKey(key string) error {
 	return nil
 }
 
-func AssetKey(sha string) string       { return "assets/" + sha }
-func ExportKey(jobID string) string    { return "exports/" + jobID + ".pdf" }
-func UploadKey(uploadID string) string { return "uploads/" + uploadID }
+func AssetKey(sha string) string                   { return "assets/" + sha }
+func ExportKey(jobID string) string                { return "exports/" + jobID + ".pdf" }
+func UploadKey(uploadID string) string             { return "uploads/" + uploadID }
+func UploadVersionKey(uploadID, ver string) string { return "uploads/" + uploadID + ".v-" + ver }
