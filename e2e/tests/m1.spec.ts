@@ -10,8 +10,12 @@ const FIXTURES = path.resolve(__dirname, '..', 'fixtures');
 
 test.use({ serviceWorkers: 'block' });
 
+const M1_BOOK_TITLES = new Set(['E2E スキャン本', 'E2E PDF 本', 'E2E PDF 本 改']);
+const M1_BOOK_TAGS = new Set(['e2e-scan', 'e2e-pdf']);
+
 let scanBookId: string | null = null;
 let pdfBookId: string | null = null;
+let uploadMayExist = false;
 let passkeyMayExist = false;
 let passkeyCleared = false;
 let pdfBookDeleted = false;
@@ -34,6 +38,7 @@ async function uploadBook(
   if (meta.author) await page.fill('#up-author', meta.author);
   await page.fill('#up-folder', meta.folder);
   await page.fill('#up-tags', meta.tags);
+  uploadMayExist = true;
   await page.click('#up-start');
   await expect(page.locator('#up-status')).toContainText('取り込み完了', { timeout: 90_000 });
   const complete = page.locator('#up-complete');
@@ -156,6 +161,7 @@ test.describe('M1 browser E2E', () => {
   test.beforeEach(() => {
     scanBookId = null;
     pdfBookId = null;
+    uploadMayExist = false;
     passkeyMayExist = false;
     passkeyCleared = false;
     pdfBookDeleted = false;
@@ -163,10 +169,13 @@ test.describe('M1 browser E2E', () => {
   });
 
   test.afterEach(async ({ page }) => {
-    if (!scanBookId && !pdfBookId && !passkeyMayExist) return;
-    const needsAuth = (!!scanBookId && !scanBookDeleted)
-      || (!!pdfBookId && !pdfBookDeleted)
-      || (passkeyMayExist && !passkeyCleared);
+    const hasTrackedBookToDelete = (!!scanBookId && !scanBookDeleted)
+      || (!!pdfBookId && !pdfBookDeleted);
+    const needsBookReconcile = uploadMayExist && !(scanBookDeleted && pdfBookDeleted);
+    const needsPasskeyCleanup = passkeyMayExist && !passkeyCleared;
+    if (!hasTrackedBookToDelete && !needsBookReconcile && !needsPasskeyCleanup) return;
+
+    const needsAuth = hasTrackedBookToDelete || needsBookReconcile || needsPasskeyCleanup;
     if (needsAuth) {
       const meResp = await page.request.get(`${BASE_URL}/api/v1/auth/me`);
       expect(meResp.ok()).toBeTruthy();
@@ -183,9 +192,19 @@ test.describe('M1 browser E2E', () => {
         await expect(page.locator('#upload-button')).toBeVisible();
       }
     }
-    const booksToDelete: string[] = [];
-    if (scanBookId && !scanBookDeleted) booksToDelete.push(scanBookId);
-    if (pdfBookId && !pdfBookDeleted) booksToDelete.push(pdfBookId);
+    const booksToDelete = new Set<string>();
+    if (scanBookId && !scanBookDeleted) booksToDelete.add(scanBookId);
+    if (pdfBookId && !pdfBookDeleted) booksToDelete.add(pdfBookId);
+    if (needsBookReconcile) {
+      const listResp = await page.request.get(`${BASE_URL}/api/v1/books`);
+      expect(listResp.ok(), 'cleanup GET books').toBeTruthy();
+      const body = await listResp.json() as { books?: Array<{ id: string; title?: string; tags?: string[] }> };
+      for (const book of body.books || []) {
+        const matchesTitle = M1_BOOK_TITLES.has(book.title || '');
+        const matchesTag = (book.tags || []).some((tag) => M1_BOOK_TAGS.has(tag));
+        if (matchesTitle || matchesTag) booksToDelete.add(book.id);
+      }
+    }
     for (const bookId of booksToDelete) {
       const deleteResp = await page.request.delete(`${BASE_URL}/api/v1/books/${encodeURIComponent(bookId)}`);
       expect([204, 404], `cleanup DELETE book ${bookId}`).toContain(deleteResp.status());

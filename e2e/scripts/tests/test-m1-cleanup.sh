@@ -32,6 +32,15 @@ require("scanBookDeleted = true" in src and "pdfBookDeleted = true" in src and "
         "cleanup must record successful inline deletions to stay idempotent")
 require("scanBookId = await uploadBook(" in src and "pdfBookId = await uploadBook(" in src,
         "uploadBook must return tracked book ids for cleanup")
+after_start = src.find("test.afterEach(")
+after_end = src.find("test('login", after_start)
+after_block = src[after_start:after_end]
+require(re.search(r"request\.get\s*\([^\n]*/api/v1/books", after_block) is not None,
+        "afterEach must reconcile books via GET /api/v1/books when uploadBook failed before returning its id")
+require("M1_BOOK_TITLES.has(" in after_block and "M1_BOOK_TAGS.has(" in after_block,
+        "afterEach reconciliation must be limited to m1-specific titles and tags")
+require("uploadMayExist = true" in src,
+        "uploadBook must mark that a server-side book may exist before starting upload")
 
-print("OK: m1 cleanup is failure-safe, idempotent, and checks DELETE statuses")
+print("OK: m1 cleanup is failure-safe, idempotent, checks DELETE statuses, and reconciles mid-upload failures")
 PY
