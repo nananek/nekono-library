@@ -1,4 +1,4 @@
-import { initAnnotationEditor, isEditableTarget } from './annotations.js';
+import { initAnnotationEditor, isEditableTarget, configureAnnotationSync, suspendAnnotationSync, flushPendingAnnotationOps } from './annotations.js';
 
 const root = document.getElementById('app');
 let currentAnnotationEditor = null;
@@ -331,17 +331,33 @@ function serializeCredential(cred) {
   return out;
 }
 
+let bootOnlineRetry = null;
+function clearBootOnlineRetry() {
+  if (!bootOnlineRetry) return;
+  window.removeEventListener('online', bootOnlineRetry);
+  bootOnlineRetry = null;
+}
+
 async function boot() {
+  clearBootOnlineRetry();
   try {
     state.me = await api('/api/v1/auth/me');
   } catch (e) {
     root.innerHTML = `<div class="loading">起動に失敗しました: ${escapeHtml(e.message)}</div>`;
+    if (!bootOnlineRetry) {
+      bootOnlineRetry = () => {
+        bootOnlineRetry = null;
+        if (!state.me?.authenticated) void boot();
+      };
+      window.addEventListener('online', bootOnlineRetry);
+    }
     return;
   }
   if (!state.me.authenticated) {
     renderLogin();
     return;
   }
+  configureAnnotationSync({ api, userId: state.me.user_id || state.me.username || '' });
   route();
 }
 
@@ -497,6 +513,7 @@ async function route() {
     state.folder = r.folder || null;
     await renderLibrary();
   }
+  void flushPendingAnnotationOps();
 }
 
 function notificationButtonHtml() {
@@ -564,6 +581,7 @@ function bindTopbar() {
       await api('/api/v1/auth/logout', { method: 'POST' });
     } finally {
       destroyAnnotationEditor();
+      suspendAnnotationSync();
       state.me = { authenticated: false, has_passkeys: state.me.has_passkeys };
       renderLogin();
     }
@@ -4614,6 +4632,7 @@ async function renderViewer(bookId, requestedPage, query = '') {
       initialTool,
       pageNumberFromIndex,
       pageIndexFromNumber,
+      userId: state.me?.user_id || state.me?.username || '',
       onDataChanged: () => invalidatePageData(bookId, idx),
       onToolChange: (tool) => {
         clearActiveTouches();
