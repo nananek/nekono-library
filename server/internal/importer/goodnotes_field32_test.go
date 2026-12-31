@@ -1,6 +1,7 @@
 package importer
 
 import (
+	"bytes"
 	"encoding/binary"
 	"math"
 	"strings"
@@ -176,5 +177,52 @@ func TestDecodeGNTextBlobRejectsMalformedHeaders(t *testing.T) {
 	binary.LittleEndian.PutUint32(blob[4:8], 16)
 	if _, ok := decodeGNTextBlob(blob); ok {
 		t.Fatal("empty compressed payload accepted")
+	}
+}
+
+func TestGoodNotesField32NestedFieldLimits(t *testing.T) {
+	many := bytes.Repeat([]byte{0x0a, 0x00}, maxGNTextField32NestedFields+1)
+	if _, _, status := parseGNTextField32WithBudget([]pbField{{Num: 32, Wire: 2, Bytes: many}}, newGNTextField32Budget()); status != gnTextField32Invalid {
+		t.Fatalf("field 32 nested amplification status=%v want invalid", status)
+	}
+
+	textField := f32TestTextField(f32TestRunRecord("A", 12, "Helvetica"))
+	normalF32 := pbFieldBytes(2, append(pbFieldFixed32(1, 100), pbFieldFixed32(2, 100)...))
+	normalF32 = append(normalF32, pbFieldBytes(10, append(append(pbFieldFixed32(1, 10), pbFieldFixed32(2, 10)...), append(pbFieldFixed32(3, 10), pbFieldFixed32(4, 10)...)...))...)
+	normalF32 = append(normalF32, textField...)
+	styleAmp := append([]byte(nil), many...)
+	withStyleAmp := append(pbFieldBytes(5, pbFieldBytes(1, styleAmp)), normalF32...)
+	sub := []pbField{
+		{Num: 20, Wire: 2, Bytes: pbFieldBytes(1, append(pbFieldFixed32(1, 10), pbFieldFixed32(2, 10)...))},
+		{Num: 21, Wire: 2, Bytes: pbFieldBytes(2, pbFieldFixed32(1, 120))},
+		{Num: 32, Wire: 2, Bytes: withStyleAmp},
+	}
+	if _, _, status := parseGNTextField32WithBudget(sub, newGNTextField32Budget()); status != gnTextField32Invalid {
+		t.Fatalf("field 32.5.1 nested amplification status=%v want invalid", status)
+	}
+}
+
+func TestDecodeGNTextBlobFailedAttemptChargesBudget(t *testing.T) {
+	// Header declares 64 bytes; LZ4 literals produce only 1 byte so decoding
+	// fails at the final length check. Each attempt must still charge 64 bytes.
+	blob := make([]byte, 12+2+4)
+	copy(blob, "bv41")
+	binary.LittleEndian.PutUint32(blob[4:8], 64)
+	binary.LittleEndian.PutUint32(blob[8:12], 2)
+	blob[12] = 0x10
+	blob[13] = 'A'
+	copy(blob[14:], "bv4$")
+
+	budget := &gnTextField32Budget{expanded: zipReadBudget{limit: 128}}
+	for i := 0; i < 2; i++ {
+		if _, status := decodeGNTextBlobWithBudget(blob, budget); status != gnBlobInvalid {
+			t.Fatalf("attempt %d status=%v want invalid", i, status)
+		}
+		if budget.expanded.used != int64((i+1)*64) {
+			t.Fatalf("attempt %d used=%d want %d", i, budget.expanded.used, (i+1)*64)
+		}
+	}
+	if _, status := decodeGNTextBlobWithBudget(blob, budget); status != gnBlobLimit {
+		t.Fatalf("exhausted budget status=%v want limit", status)
 	}
 }
