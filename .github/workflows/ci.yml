@@ -54,6 +54,9 @@ jobs:
         working-directory: server
     steps:
       - uses: actions/checkout@v4
+      - name: Test E2E helper scripts
+        working-directory: .
+        run: bash e2e/scripts/tests/run.sh
       - uses: actions/setup-go@v5
         with:
           go-version-file: server/go.mod
@@ -95,41 +98,11 @@ jobs:
             --entrypoint /bin/sh \
             ghcr.io/versity/versitygw:v1.12.0 \
             -c 'umask 000; exec /usr/local/bin/docker-entrypoint.sh'
-          pg_ready() {
-            test -S "$PG_SOCKET_DIR/.s.PGSQL.5432" || return 1
-            # initdb 用の一時サーバーではなく、最終的な postgres が PID 1 になるまで待つ。
-            [ "$(docker exec library-pg cat /proc/1/comm 2>/dev/null || true)" = "postgres" ] || return 1
-            docker exec library-pg pg_isready -U library -d library -h /var/run/postgresql >/dev/null 2>&1 || return 1
-            docker exec library-pg psql -U library -d library -h /var/run/postgresql \
-              -v ON_ERROR_STOP=1 -Atc 'SELECT 1' >/dev/null 2>&1 || return 1
-          }
-          sgw_ready() {
-            test -S "$SGW_SOCKET_DIR/s3.sock" || return 1
-            curl --silent --max-time 2 --unix-socket "$SGW_SOCKET_DIR/s3.sock" \
-              http://localhost/ >/dev/null 2>&1 || return 1
-          }
-          for i in $(seq 1 90); do
-            if pg_ready; then
-              break
-            fi
-            sleep 1
-          done
-          for i in $(seq 1 60); do
-            if sgw_ready; then
-              break
-            fi
-            sleep 1
-          done
-          if ! pg_ready; then
-            echo "PostgreSQL + PGroonga is not ready" >&2
-            docker logs library-pg >&2 || true
-            exit 1
-          fi
-          if ! sgw_ready; then
-            echo "VersityGW is not ready" >&2
-            docker logs library-sgw >&2 || true
-            exit 1
-          fi
+          # 待機は e2e/scripts/wait-services.sh に集約（PG は seq 1 90、
+          # SGW は seq 1 60 の有界ループ、SGW の curl は --max-time 2。
+          # 未準備なら "PostgreSQL + PGroonga is not ready"/"VersityGW is not ready" を
+          # 出力して exit 1）。
+          bash e2e/scripts/wait-services.sh library-pg library-sgw "$PG_SOCKET_DIR" "$SGW_SOCKET_DIR"
       - name: Fetch embedded fonts for annotated PDF tests
         working-directory: server
         run: bash scripts/fetch-fonts.sh
@@ -213,6 +186,20 @@ jobs:
       - name: Cleanup E2E services
         if: always()
         run: docker ps -aq --filter name=nekono-e2e- | xargs -r docker rm -f
+
+  e2e-required:
+    name: Browser E2E (Playwright)
+    needs: e2e
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require all E2E shards to succeed
+        run: |
+          if [ "${{ needs.e2e.result }}" != "success" ]; then
+            echo "Browser E2E matrix result: ${{ needs.e2e.result }}" >&2
+            exit 1
+          fi
 
   docker:
     name: Docker image
