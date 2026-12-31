@@ -269,7 +269,7 @@ func convertScanOutline(in []scanOutline, pageCount int) ([]OutlineInput, error)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, OutlineInput{Title: n.Title, PageIdx: n.Page - 1, Children: children})
+		out = append(out, OutlineInput{Title: n.Title, PageIdx: int(model.PageIndexFromNumber(model.PageNumber(n.Page))), Children: children})
 	}
 	return out, nil
 }

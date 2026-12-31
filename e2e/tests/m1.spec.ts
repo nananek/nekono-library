@@ -40,7 +40,7 @@ async function uploadBook(
   await expect(openBtn).toHaveClass(/primary/);
   await openBtn.click();
   await expect(page.locator('.modal-backdrop')).toHaveCount(0);
-  await page.waitForURL(/#\/doc\/.+\/0$/);
+  await page.waitForURL(/#\/doc\/.+\/1$/);
   await page.click('#close-viewer');
   await expect(page.locator('#upload-button')).toBeVisible();
   await expect(page.locator('.book-card .title').filter({ hasText: meta.title })).toBeVisible();
@@ -439,18 +439,18 @@ test.describe('M1 browser E2E', () => {
     };
     await page.route(highImagePattern, holdHighImage);
     const prefetchPageDataPromise = page.waitForResponse(
-      (resp) => /\/api\/v1\/books\/[^/]+\/pages\/1$/.test(resp.url()) && resp.request().method() === 'GET' && resp.status() === 200,
+      (resp) => /\/api\/v1\/books\/[^/]+\/pages\/2$/.test(resp.url()) && resp.request().method() === 'GET' && resp.status() === 200,
       { timeout: 20_000 },
     );
     await hit.click();
 
     // Viewer: title and close button only, page image, outline, page navigation.
-    await page.waitForURL(/#\/doc\/.+\/0$/);
+    await page.waitForURL(/#\/doc\/.+\/1$/);
     await waitForPageImage(page, 1);
     const pageImage = page.locator('#page-image');
     await expect(pageImage).toHaveAttribute('decoding', 'async');
     await expect(pageImage).toHaveAttribute('data-quality', 'low');
-    expect(await pageImage.getAttribute('src')).toMatch(/^(blob:|.*\/pages\/0\/image\?w=450$)/);
+    expect(await pageImage.getAttribute('src')).toMatch(/^(blob:|.*\/pages\/1\/image\?w=450$)/);
     const lowNaturalWidth = await pageImage.evaluate((el: HTMLImageElement) => el.naturalWidth);
     expect(lowNaturalWidth).toBeGreaterThan(0);
     expect(lowNaturalWidth).toBeLessThan(1600);
@@ -464,7 +464,7 @@ test.describe('M1 browser E2E', () => {
     const layoutBeforeHigh = await fitMetrics(page);
     releaseHighImage();
     await expect(pageImage).toHaveAttribute('data-quality', 'high', { timeout: 15_000 });
-    await expect(pageImage).toHaveAttribute('data-high-src', /\/pages\/0\/image\?w=1600$/);
+    await expect(pageImage).toHaveAttribute('data-high-src', /\/pages\/1\/image\?w=1600$/);
     await expect(pageImage).toHaveAttribute('src', /^blob:/);
     await expect.poll(async () => pageImage.evaluate((el: HTMLImageElement) => el.naturalWidth)).toBeGreaterThanOrEqual(1590);
     const highNaturalWidth = await pageImage.evaluate((el: HTMLImageElement) => el.naturalWidth);
@@ -490,8 +490,8 @@ test.describe('M1 browser E2E', () => {
     await expect(page.locator('.viewer-toolbar')).toHaveCount(0);
     await expect(page.locator('#export-btn')).toHaveCount(0);
     await expect(page.locator('.page-text')).toHaveCount(0);
-    await expect(page.locator('.viewer-side [data-page="0"]')).toContainText('第1章 検索対象');
-    await expect(page.locator('.viewer-side [data-page="1"]')).toContainText('第2章 次のページ');
+    await expect(page.locator('.viewer-side [data-page="1"]')).toContainText('第1章 検索対象');
+    await expect(page.locator('.viewer-side [data-page="2"]')).toContainText('第2章 次のページ');
 
     const urlMatch = page.url().match(/#\/doc\/([^/]+)\/(\d+)/);
     expect(urlMatch).toBeTruthy();
@@ -523,7 +523,7 @@ test.describe('M1 browser E2E', () => {
     const unexpectedPageNavRequests: string[] = [];
     const trackPageNavRequest = (req: import('@playwright/test').Request) => {
       const u = req.url();
-      if (/\/api\/v1\/books\/[^/]+$/.test(u) || /\/api\/v1\/books\/[^/]+\/outline$/.test(u) || /\/api\/v1\/books\/[^/]+\/pages\/1$/.test(u)) {
+      if (/\/api\/v1\/books\/[^/]+$/.test(u) || /\/api\/v1\/books\/[^/]+\/outline$/.test(u) || /\/api\/v1\/books\/[^/]+\/pages\/2$/.test(u)) {
         unexpectedPageNavRequests.push(u);
       }
     };
@@ -543,7 +543,7 @@ test.describe('M1 browser E2E', () => {
     await expect(page.locator('#page-indicator')).toHaveText('1 / 2');
     await page.click('#next-btn');
     await waitForPageImage(page, 2);
-    await page.locator('.viewer-side [data-page="0"]').click();
+    await page.locator('.viewer-side [data-page="1"]').click();
     await waitForPageImage(page, 1);
 
     // The outline sidebar stays within the viewport and only its list scrolls.
@@ -1089,7 +1089,7 @@ test.describe('M1 browser E2E', () => {
     let releaseSlowLow!: () => void;
     const slowLowGate = new Promise<void>((resolve) => { releaseSlowLow = resolve; });
     let slowLowRequests = 0;
-    const slowLowPattern = /\/api\/v1\/books\/[^/]+\/pages\/1\/image\?w=450$/;
+    const slowLowPattern = /\/api\/v1\/books\/[^/]+\/pages\/2\/image\?w=450$/;
     const holdSlowLow = async (route: Route) => {
       slowLowRequests++;
       await slowLowGate;
@@ -1103,12 +1103,12 @@ test.describe('M1 browser E2E', () => {
     await waitForPageImage(page, 2);
     await expect.poll(() => slowLowRequests).toBeGreaterThan(0);
     await expect(page.locator('#page-image')).toHaveAttribute('data-quality', 'high');
-    await expect(page.locator('#page-image')).toHaveAttribute('data-high-src', /\/pages\/1\/image\?w=1600$/);
+    await expect(page.locator('#page-image')).toHaveAttribute('data-high-src', /\/pages\/2\/image\?w=1600$/);
     await expect(page.locator('#page-image')).toHaveAttribute('src', /^blob:/);
     releaseSlowLow();
     await page.waitForTimeout(350);
     await expect(page.locator('#page-image')).toHaveAttribute('data-quality', 'high');
-    await expect(page.locator('#page-image')).toHaveAttribute('data-high-src', /\/pages\/1\/image\?w=1600$/);
+    await expect(page.locator('#page-image')).toHaveAttribute('data-high-src', /\/pages\/2\/image\?w=1600$/);
     await expect(page.locator('#page-image')).toHaveAttribute('src', /^blob:/);
     await page.unroute(slowLowPattern, holdSlowLow);
     await page.click('#open-books-btn');
@@ -1124,7 +1124,7 @@ test.describe('M1 browser E2E', () => {
     await page.keyboard.press('Enter');
     await expect(page.locator('#open-books-menu')).toBeVisible();
     await page.locator('#open-books-menu .open-book-link').filter({ hasText: 'E2E スキャン本' }).click();
-    await page.waitForURL(new RegExp(`#/doc/${bookId}/0$`));
+    await page.waitForURL(new RegExp(`#/doc/${bookId}/1$`));
     await waitForPageImage(page, 1);
     await expect(page.locator('#topbar-title')).toHaveText('E2E スキャン本');
     await expect(page.locator('#annot-count')).toHaveAttribute('data-count', '3');
@@ -1253,7 +1253,7 @@ test.describe('M1 browser E2E', () => {
     await expect(page.locator('.book-card')).toHaveCount(1);
     const scanCard = page.locator('.book-card').filter({ hasText: 'E2E スキャン本' });
     await scanCard.locator('.book-card-link').click();
-    await page.waitForURL(/#\/doc\/.+\/0$/);
+    await page.waitForURL(/#\/doc\/.+\/1$/);
     await waitForPageImage(page, 1);
     await page.waitForFunction(() => document.getElementById('annot-drawing')?.getAttribute('data-ready') === '1');
     await expect(page.locator('.topbar .brand')).toHaveCount(0);

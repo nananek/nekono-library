@@ -228,7 +228,7 @@ func textScore(s string) int {
 func convertBookmarks(bms []pdfcpu.Bookmark, pageCount int) []Outline {
 	out := make([]Outline, 0, len(bms))
 	for _, b := range bms {
-		idx := b.PageFrom - 1
+		idx := int(model.PageIndexFromNumber(model.PageNumber(b.PageFrom)))
 		if idx < 0 {
 			idx = 0
 		}

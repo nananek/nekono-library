@@ -105,7 +105,7 @@ func TestPageImageCanceledRequestDoesNotWriteCache(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	e.srv.blobs = &cancelOnGetBlobStore{BlobStore: e.blobs, cancel: cancel}
-	req := httptest.NewRequest("GET", "/api/v1/books/"+bookID+"/pages/0/image?w=1600", nil).WithContext(ctx)
+	req := httptest.NewRequest("GET", "/api/v1/books/"+bookID+"/pages/1/image?w=1600", nil).WithContext(ctx)
 	req.Header.Set("Cookie", cookie)
 	rr := httptest.NewRecorder()
 	e.srv.ServeHTTP(rr, req)
@@ -145,7 +145,7 @@ func TestPageImageCanceledWaiterSkipsQueuedRender(t *testing.T) {
 
 	firstDone := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
-		req := httptest.NewRequest("GET", "/api/v1/books/"+bookID+"/pages/0/image?w=1600", nil)
+		req := httptest.NewRequest("GET", "/api/v1/books/"+bookID+"/pages/1/image?w=1600", nil)
 		req.Header.Set("Cookie", cookie)
 		rr := httptest.NewRecorder()
 		e.srv.ServeHTTP(rr, req)
@@ -160,7 +160,7 @@ func TestPageImageCanceledWaiterSkipsQueuedRender(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	secondDone := make(chan struct{}, 1)
 	go func() {
-		req := httptest.NewRequest("GET", "/api/v1/books/"+bookID+"/pages/0/image?w=450", nil).WithContext(ctx)
+		req := httptest.NewRequest("GET", "/api/v1/books/"+bookID+"/pages/1/image?w=450", nil).WithContext(ctx)
 		req.Header.Set("Cookie", cookie)
 		rr := httptest.NewRecorder()
 		e.srv.ServeHTTP(rr, req)

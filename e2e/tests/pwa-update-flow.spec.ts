@@ -191,7 +191,7 @@ test('legacy SW update flow reloads to the new shell and keeps cached images fro
   await page.click('#up-start');
   await expect(page.locator('#up-status')).toContainText('取り込み完了', { timeout: 90_000 });
   await page.click('#up-open');
-  await page.waitForURL(/#\/doc\/.+\/0$/);
+  await page.waitForURL(/#\/doc\/.+\/1$/);
   const bookId = decodeURIComponent(page.url().match(/#\/doc\/([^/]+)/)![1]);
   const image = page.locator('#page-image');
   await expect(image).toHaveAttribute('data-quality', 'high', { timeout: 20_000 });
@@ -218,7 +218,7 @@ test('legacy SW update flow reloads to the new shell and keeps cached images fro
     ]);
     await expect(page.locator('meta[name="app-version"]')).toHaveAttribute('content', 'new-2');
     await expect(page.locator('#page-input')).toHaveValue('2');
-    expect(new URL(page.url()).hash).toBe(`#/doc/${bookId}/1`);
+    expect(new URL(page.url()).hash).toBe(`#/doc/${bookId}/2`);
     await expect(image).toHaveAttribute('data-quality', 'high', { timeout: 20_000 });
     await page.waitForTimeout(300);
     await expect(page.locator('[data-update-banner]')).toHaveCount(0);
@@ -258,7 +258,7 @@ test('legacy SW update flow reloads to the new shell and keeps cached images fro
     await expect(page.locator('meta[name="app-version"]')).toHaveAttribute('content', 'new-3');
     const navigatedUrl = navigationRequests.find((url) => new URL(url).searchParams.has('_v'));
     expect(navigatedUrl).toBeTruthy();
-    expect(new URL(page.url()).hash).toBe(`#/doc/${bookId}/1`);
+    expect(new URL(page.url()).hash).toBe(`#/doc/${bookId}/2`);
     await expect(page.locator('#page-input')).toHaveValue('2');
     await expect(image).toHaveAttribute('data-quality', 'high', { timeout: 20_000 });
     await page.waitForTimeout(300);

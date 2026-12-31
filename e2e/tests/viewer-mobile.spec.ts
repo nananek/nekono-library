@@ -39,7 +39,7 @@ async function uploadScan(page: Page, title: string, tag: string, touch = false)
 
 async function openBookFromUpload(page: Page, touch = false) {
   if (touch) await page.locator('#up-open').tap(); else await page.locator('#up-open').click();
-  await page.waitForURL(/#\/doc\/.+\/0$/);
+  await page.waitForURL(/#\/doc\/.+\/1$/);
   await expect(page.locator('#page-image')).toHaveAttribute('data-quality', 'high', { timeout: 15_000 });
   await page.waitForFunction(() => document.getElementById('annot-drawing')?.getAttribute('data-ready') === '1');
 }
@@ -214,7 +214,7 @@ test.describe('viewer desktop regressions', () => {
     const lowGate = new Promise<void>((resolve) => { releaseLow = resolve; });
     const highGate = new Promise<void>((resolve) => { releaseHigh = resolve; });
     const counts = { low: 0, high: 0 };
-    const imagePattern = /\/api\/v1\/books\/[^/]+\/pages\/0\/image\?w=(450|1600)$/;
+    const imagePattern = /\/api\/v1\/books\/[^/]+\/pages\/1\/image\?w=(450|1600)$/;
     const holdImage = async (route: Route) => {
       const url = route.request().url();
       if (url.endsWith('w=450')) {
@@ -228,7 +228,7 @@ test.describe('viewer desktop regressions', () => {
     };
     await page.route(imagePattern, holdImage);
     await page.click('#up-open');
-    await page.waitForURL(/#\/doc\/.+\/0$/);
+    await page.waitForURL(/#\/doc\/.+\/1$/);
     await expect(page.locator('#annot-toolbar')).toBeVisible();
 
     // Loading is an absolute, non-interactive overlay and must not shift controls.
@@ -271,7 +271,7 @@ test.describe('viewer desktop regressions', () => {
 
     releaseHigh();
     await expect(image).toHaveAttribute('data-quality', 'high', { timeout: 15_000 });
-    await expect(image).toHaveAttribute('data-high-src', /\/pages\/0\/image\?w=1600$/);
+    await expect(image).toHaveAttribute('data-high-src', /\/pages\/1\/image\?w=1600$/);
     await expect(image).toHaveAttribute('src', /^blob:/);
     await expect.poll(() => image.evaluate((el: HTMLImageElement) => el.naturalWidth)).toBeGreaterThanOrEqual(1590);
     const highNaturalWidth = await image.evaluate((el: HTMLImageElement) => el.naturalWidth);
@@ -376,7 +376,7 @@ test.describe('viewer desktop regressions', () => {
     await opsPromise;
     await waitAnnotationSaved(page);
     const bookId = decodeURIComponent(page.url().match(/#\/doc\/([^/]+)/)![1]);
-    const snapshotResp = await page.request.get(`${process.env.E2E_BASE_URL || 'http://localhost:8080'}/api/v1/books/${bookId}/pages/0`);
+    const snapshotResp = await page.request.get(`${process.env.E2E_BASE_URL || 'http://localhost:8080'}/api/v1/books/${bookId}/pages/1`);
     const snapshot = await snapshotResp.json();
     const penStroke = snapshot.elements.find((el: any) => el.type === 'stroke' && el.tool === 'pen');
     expect(penStroke).toBeTruthy();
@@ -499,7 +499,7 @@ test.describe('viewer mobile layout and touch', () => {
     let releaseHigh!: () => void;
     const lowGate = new Promise<void>((resolve) => { releaseLow = resolve; });
     const highGate = new Promise<void>((resolve) => { releaseHigh = resolve; });
-    const imagePattern = /\/api\/v1\/books\/[^/]+\/pages\/0\/image\?w=(450|1600)$/;
+    const imagePattern = /\/api\/v1\/books\/[^/]+\/pages\/1\/image\?w=(450|1600)$/;
     const holdImages = async (route: Route) => {
       if (route.request().url().endsWith('w=450')) await lowGate;
       else await highGate;
@@ -507,7 +507,7 @@ test.describe('viewer mobile layout and touch', () => {
     };
     await page.route(imagePattern, holdImages);
     await page.locator('#up-open').tap();
-    await page.waitForURL(/#\/doc\/.+\/0$/);
+    await page.waitForURL(/#\/doc\/.+\/1$/);
     await expect(page.locator('#annot-toolbar')).toBeVisible();
     await expect(page.locator('#page-loading')).toBeVisible({ timeout: 5_000 });
     const mobileButtonsDuringLoading = await buttonRects(page);

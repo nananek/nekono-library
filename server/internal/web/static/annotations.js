@@ -154,7 +154,10 @@ export function isEditableTarget(target) {
   return value === null || String(value).trim().toLowerCase() !== 'false';
 }
 
-export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements, onDataChanged, initialTool, onToolChange, onSwipePage }) {
+export function initAnnotationEditor({
+  api, bookId, pageIdx, pageData, elements, onDataChanged, initialTool, onToolChange, onSwipePage,
+  pageNumberFromIndex, pageIndexFromNumber,
+}) {
   const $ = (id) => document.getElementById(id);
   const notifyDataChanged = () => {
     try { onDataChanged?.(); } catch { /* ignore callback errors */ }
@@ -1092,7 +1095,7 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
   function enqueueOp(kind, elemId, element) {
     const op = {
       op_id: newUuid(),
-      page_idx: pageIdx,
+      page_idx: pageNumberFromIndex(pageIdx),
       elem_id: elemId,
       kind,
       lww: { counter: nextCounter(), hash: '' },
@@ -1333,7 +1336,7 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
           if (!wins) continue;
           editor.serverLww.set(op.elem_id, { ...lww, deleted: op.kind === 'delete' });
           editor.stateVersion += 1;
-          if (op.page_idx !== pageIdx) continue;
+          if (pageIndexFromNumber(op.page_idx) !== pageIdx) continue;
           if (op.kind === 'upsert' && op.element) {
             editor.elements.set(op.elem_id, clone(op.element));
             changedPage = true;
@@ -1369,7 +1372,7 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
     if (!force && (editor.active || editor.textEditing || editor.pendingOps.length)) return;
     editor.refreshingSnapshot = true;
     try {
-      const data = await api(`/api/v1/books/${encodeURIComponent(bookId)}/pages/${pageIdx}`);
+      const data = await api(`/api/v1/books/${encodeURIComponent(bookId)}/pages/${pageNumberFromIndex(pageIdx)}`);
       if (editor.destroyed) return;
       if (!force && (editor.active || editor.textEditing || editor.pendingOps.length)) return;
       const next = new Map((data.elements || []).filter((el) => el && el.id).map((el) => [el.id, el]));

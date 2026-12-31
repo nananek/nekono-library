@@ -28,7 +28,7 @@ async function uploadAndOpen(page: Page, title: string, fixture = 'sample.pdf') 
   await page.click('#up-start');
   await expect(page.locator('#up-status')).toContainText('取り込み完了', { timeout: 90_000 });
   await page.click('#up-open');
-  await page.waitForURL(/#\/doc\/.+\/0$/);
+  await page.waitForURL(/#\/doc\/.+\/1$/);
   await expect(page.locator('#page-image')).toHaveAttribute('data-quality', /^(low|high|low-fallback)$/, { timeout: 15_000 });
   await page.waitForFunction(() => document.getElementById('annot-drawing')?.getAttribute('data-ready') === '1');
   return decodeURIComponent(page.url().match(/#\/doc\/([^/]+)/)![1]);
@@ -139,7 +139,7 @@ test('rapid page navigation does not select pagebar or indicator text', async ({
       { width: 320, height: 640, name: '320' },
     ]) {
       await page.setViewportSize({ width: viewport.width, height: viewport.height });
-      await page.goto(`${BASE_URL}/#/doc/${encodeURIComponent(bookId)}/0`);
+      await page.goto(`${BASE_URL}/#/doc/${encodeURIComponent(bookId)}/1`);
       await waitViewerReady(page);
       await page.waitForTimeout(100);
 

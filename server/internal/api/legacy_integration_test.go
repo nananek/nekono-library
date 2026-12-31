@@ -97,8 +97,8 @@ func TestIntegrationLegacyPDFBackgroundRejectedAndDeleted(t *testing.T) {
 		t.Fatalf("get legacy book status=%d body=%s", w.Code, w.Body.String())
 	}
 	for _, path := range []string{
-		"/api/v1/books/" + bookID + "/pages/0",
-		"/api/v1/books/" + bookID + "/pages/0/image?w=450",
+		"/api/v1/books/" + bookID + "/pages/1",
+		"/api/v1/books/" + bookID + "/pages/1/image?w=450",
 	} {
 		w = req("GET", path)
 		if w.Code != http.StatusConflict {

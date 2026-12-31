@@ -79,7 +79,7 @@ document.addEventListener('dragstart', blockViewerTextSelection, true);
 let localTokenSeq = 0;
 function safeViewerHref(value) {
   const href = String(value ?? '');
-  return /^#\/doc\/[^/]+\/\d+$/.test(href) ? href : '#/';
+  return /^#\/doc\/[^/]+\/\d+(?:\?.*)?$/.test(href) ? href : '#/';
 }
 
 function randomToken() {
@@ -417,14 +417,59 @@ async function registerPasskey(label) {
   return pk;
 }
 
+function normalizePageNumberValue(number) {
+  const n = Math.trunc(Number(number));
+  if (Number.isNaN(n) || n < 1) return 1;
+  return n;
+}
+
+function clampPageNumber(number, total = 0) {
+  const n = normalizePageNumberValue(number);
+  if (n === Infinity) return total > 0 ? Math.trunc(total) : Infinity;
+  if (total > 0 && n > total) return Math.trunc(total);
+  return n;
+}
+
+function pageNumberFromIndex(index) {
+  const idx = Math.trunc(Number(index));
+  if (Number.isNaN(idx) || idx < 0) return 1;
+  if (idx === Infinity) return Infinity;
+  return idx + 1;
+}
+
+function pageIndexFromNumber(number, total = 0) {
+  const clamped = clampPageNumber(number, total);
+  return clamped === 1 ? 0 : clamped - 1;
+}
+
+function displayPageNumber(number) {
+  return pageNumberFromIndex(pageIndexFromNumber(number));
+}
+
+function viewerDocHash(bookId, pageIndex, query = '') {
+  const suffix = query ? (query.startsWith('?') ? query : `?${query}`) : '';
+  return `#/doc/${encodeURIComponent(bookId)}/${pageNumberFromIndex(pageIndex)}${suffix}`;
+}
+
 function parseHash() {
   const h = location.hash || '#/';
-  let m = h.match(/^#\/settings(?:\/|$)/);
-  if (m) return { name: 'settings' };
-  m = h.match(/^#\/doc\/([^/]+)(?:\/(\d+))?/);
-  if (m) return { name: 'viewer', bookId: decodeURIComponent(m[1]), page: Math.max(0, parseInt(m[2] || '0', 10)) };
-  m = h.match(/^#\/lib\/(.+)$/);
-  if (m) return { name: 'library', folder: decodeURIComponent(m[1]) };
+  const settingsMatch = h.match(/^#\/settings(?:\/|\?|$)/);
+  if (settingsMatch) return { name: 'settings' };
+  const viewerMatch = h.match(/^#\/doc\/([^/?#]+)(?:\/([^/?#]*))?(\?.*)?$/);
+  if (viewerMatch) {
+    let bookId = viewerMatch[1];
+    try { bookId = decodeURIComponent(bookId); } catch { /* use raw segment */ }
+    const rawPage = viewerMatch[2] ?? '';
+    const pageNum = /^\d+$/.test(rawPage) ? Number(rawPage) : 1;
+    return {
+      name: 'viewer',
+      bookId,
+      page: pageIndexFromNumber(pageNum),
+      query: viewerMatch[3] || '',
+    };
+  }
+  const libMatch = h.match(/^#\/lib\/([^?#]+)(?:\?.*)?$/);
+  if (libMatch) return { name: 'library', folder: decodeURIComponent(libMatch[1]) };
   return { name: 'library', folder: null };
 }
 
@@ -447,7 +492,7 @@ async function route() {
   if (r.name === 'settings') {
     await renderSettings();
   } else if (r.name === 'viewer') {
-    await renderViewer(r.bookId, r.page);
+    await renderViewer(r.bookId, r.page, r.query);
   } else {
     state.folder = r.folder || null;
     await renderLibrary();
@@ -477,7 +522,7 @@ function viewerTopbarHtml(bookId, book, openBooks) {
     const active = b.id === bookId;
     return `
       <li class="open-book-item${active ? ' active' : ''}">
-        <a class="open-book-link" href="#/doc/${encodeURIComponent(b.id)}/0"${active ? ' aria-current="page"' : ''}>
+        <a class="open-book-link" href="${escapeHtml(viewerDocHash(b.id, 0))}"${active ? ' aria-current="page"' : ''}>
           <span class="open-book-title">${escapeHtml(title)}</span>
           ${b.author ? `<span class="open-book-author">${escapeHtml(b.author)}</span>` : ''}
         </a>
@@ -895,7 +940,7 @@ async function renderSettings() {
       }
       if (books.length) {
         const book = books[0];
-        const imageUrl = `/api/v1/books/${encodeURIComponent(book.id)}/pages/0/image?w=400&_=${Date.now()}-${randomToken()}`;
+        const imageUrl = `/api/v1/books/${encodeURIComponent(book.id)}/pages/${pageNumberFromIndex(0)}/image?w=400&_=${Date.now()}-${randomToken()}`;
         const start = performance.now();
         const res = await fetch(imageUrl, { credentials: 'same-origin', cache: 'no-store' });
         observeVersionResponse(res);
@@ -1227,7 +1272,7 @@ function tagsHtml(tags) {
 }
 
 function bookCardHtml(b) {
-  const href = `#/doc/${encodeURIComponent(b.id)}/0`;
+  const href = viewerDocHash(b.id, 0);
   const legacy = !!b.legacy_pdf_background;
   const legacyNotice = legacy ? '<div class="legacy-notice" role="note">旧形式の本です。削除して取り込み直してください</div>' : '';
   const menuButton = `<button type="button" class="book-menu-btn" aria-label="${escapeHtml(b.title)} の操作メニュー" title="操作メニュー" aria-haspopup="menu" aria-expanded="false" data-book-menu="${escapeHtml(b.id)}">⋯</button>`;
@@ -1235,7 +1280,7 @@ function bookCardHtml(b) {
     return `
       <article class="book-card book-row${legacy ? ' book-legacy' : ''}" data-book-id="${escapeHtml(b.id)}"${legacy ? ' data-legacy-pdf="true"' : ''}>
         <a class="book-card-link" href="${escapeHtml(href)}">
-          ${legacy ? '<div class="book-thumb book-thumb-legacy" aria-hidden="true">旧形式</div>' : `<img class="book-thumb" loading="lazy" src="${escapeHtml(`/api/v1/books/${encodeURIComponent(b.id)}/pages/0/image?w=120`)}" alt="">`}
+          ${legacy ? '<div class="book-thumb book-thumb-legacy" aria-hidden="true">旧形式</div>' : `<img class="book-thumb" loading="lazy" src="${escapeHtml(`/api/v1/books/${encodeURIComponent(b.id)}/pages/${pageNumberFromIndex(0)}/image?w=120`)}" alt="">`}
           <div class="row-main">
             <div class="title">${escapeHtml(b.title)}</div>
             <div class="row-meta">
@@ -1252,7 +1297,7 @@ function bookCardHtml(b) {
   return `
     <article class="book-card${legacy ? ' book-legacy' : ''}" data-book-id="${escapeHtml(b.id)}"${legacy ? ' data-legacy-pdf="true"' : ''}>
       <a class="book-card-link" href="${escapeHtml(href)}">
-        ${legacy ? '<div class="book-thumb book-thumb-legacy" aria-hidden="true">旧形式</div>' : `<img loading="lazy" src="${escapeHtml(`/api/v1/books/${encodeURIComponent(b.id)}/pages/0/image?w=400`)}" alt="">`}
+        ${legacy ? '<div class="book-thumb book-thumb-legacy" aria-hidden="true">旧形式</div>' : `<img loading="lazy" src="${escapeHtml(`/api/v1/books/${encodeURIComponent(b.id)}/pages/${pageNumberFromIndex(0)}/image?w=400`)}" alt="">`}
         <div class="meta">
           <div class="title">${escapeHtml(b.title)}</div>
           <div class="sub">${escapeHtml(b.author || '著者不明')} · ${escapeHtml(b.page_count)} ページ</div>
@@ -1339,7 +1384,7 @@ async function renderLibrary() {
           <h2>検索結果: ${escapeHtml(hits.length)} 件</h2>
           ${hits.length ? `<div class="search-results">${hits.map((h) => `
             <a class="search-hit" href="${escapeHtml(safeViewerHref(h.viewer_url))}">
-              <div class="search-title">${escapeHtml(h.book_title)} <span class="muted">p.${escapeHtml(Number(h.page) + 1)}</span></div>
+              <div class="search-title">${escapeHtml(h.book_title)} <span class="muted">p.${escapeHtml(displayPageNumber(h.page))}</span></div>
               <div class="search-snippet">${escapeHtml(h.snippet || h.text || '')}</div>
               <div class="muted">${escapeHtml(h.viewer_url)}</div>
             </a>`).join('')}</div>` : '<div class="empty">一致する本文はありません。</div>'}
@@ -1561,7 +1606,7 @@ function openContextMenu(book, opts = {}) {
     const action = btn.getAttribute('data-action');
     closeContextMenu();
     if (action === 'open') {
-      location.hash = `#/doc/${encodeURIComponent(book.id)}/0`;
+      location.hash = viewerDocHash(book.id, 0);
     } else if (action === 'edit') {
       openBookEditModal(book);
     } else if (action === 'export') {
@@ -1857,7 +1902,7 @@ function openUploadModal(file) {
   $('up-open').addEventListener('click', () => {
     const bookId = completedBookId;
     closeModal({ deleteUpload: false });
-    if (bookId) location.hash = `#/doc/${encodeURIComponent(bookId)}/0`;
+    if (bookId) location.hash = viewerDocHash(bookId, 0);
   });
   $('up-pause').addEventListener('click', () => {
     paused = !paused;
@@ -3179,7 +3224,7 @@ function fetchPageImageBlob(bookId, quality, page, signal) {
   if (!entry) {
     const controller = new AbortController();
     const width = CACHE_QUALITY_WIDTH[quality] || 450;
-    const url = `/api/v1/books/${encodeURIComponent(bookId)}/pages/${page}/image?w=${width}`;
+    const url = `/api/v1/books/${encodeURIComponent(bookId)}/pages/${pageNumberFromIndex(page)}/image?w=${width}`;
     const options = { credentials: 'same-origin', signal: controller.signal };
     if (quality === 'low') options.priority = 'low';
     entry = { controller, waiters: 0, promise: null };
@@ -3475,7 +3520,7 @@ function cancelReader(reader) {
 }
 
 function startHighResPreload(bookId, page, signal, { delayMs } = {}) {
-  const highUrl = `/api/v1/books/${encodeURIComponent(bookId)}/pages/${page}/image?w=1600`;
+  const highUrl = `/api/v1/books/${encodeURIComponent(bookId)}/pages/${pageNumberFromIndex(page)}/image?w=1600`;
   const seq = ++highResPreloadSeq;
   const cached = signal?.aborted ? null : takeHighResDecodedPage(bookId, page);
   if (cached) {
@@ -3500,7 +3545,7 @@ function startHighResPreload(bookId, page, signal, { delayMs } = {}) {
     : delayMs;
   const img = new Image();
   img.decoding = 'async';
-  img.alt = `ページ ${page + 1}`;
+  img.alt = `ページ ${pageNumberFromIndex(page)}`;
   img.setAttribute('decoding', 'async');
   img.setAttribute('fetchpriority', 'high');
   let state = 'pending';
@@ -3760,7 +3805,7 @@ async function takePageData(bookId, page, signal) {
     pageDataCache.delete(key);
     return { data, cached: true };
   }
-  const data = await api(`/api/v1/books/${encodeURIComponent(bookId)}/pages/${page}`, { signal });
+  const data = await api(`/api/v1/books/${encodeURIComponent(bookId)}/pages/${pageNumberFromIndex(page)}`, { signal });
   return { data, cached: false };
 }
 
@@ -3769,7 +3814,7 @@ function prefetchPageData(bookId, page, total) {
   const key = pageDataKey(bookId, page);
   if (pageDataCache.has(key)) return;
   if (viewerShell?.bookId === bookId && viewerShell.page === page) return;
-  api(`/api/v1/books/${encodeURIComponent(bookId)}/pages/${page}`).then((data) => {
+  api(`/api/v1/books/${encodeURIComponent(bookId)}/pages/${pageNumberFromIndex(page)}`).then((data) => {
     if (viewerShell?.bookId === bookId && viewerShell.page === page) return;
     if (!pageDataCache.has(key)) cachePageData(bookId, page, data);
   }).catch(() => { /* prefetch failures are harmless */ });
@@ -3802,23 +3847,30 @@ function storedOutlineCollapsed() {
 }
 
 function outlineHtml(nodes, current) {
-  return (nodes || []).map((n) => `
+  return (nodes || []).map((n) => {
+    const pageIdx = pageIndexFromNumber(n.page_idx);
+    const pageNum = pageNumberFromIndex(pageIdx);
+    return `
     <li>
-      <button data-page="${escapeHtml(n.page_idx)}" class="${n.page_idx === current ? 'active' : ''}">${escapeHtml(n.title)} <span class="muted">${escapeHtml(Number(n.page_idx) + 1)}</span></button>
+      <button data-page="${escapeHtml(pageNum)}" class="${pageIdx === current ? 'active' : ''}">${escapeHtml(n.title)} <span class="muted">${escapeHtml(pageNum)}</span></button>
       ${n.children?.length ? `<ul class="outline-list outline-children">${outlineHtml(n.children, current)}</ul>` : ''}
-    </li>`).join('');
+    </li>`}).join('');
 }
 
-async function renderViewer(bookId, page) {
+async function renderViewer(bookId, requestedPage, query = '') {
   if (viewerShell && viewerShell.bookId === bookId && viewerShell.updatePage) {
-    return viewerShell.updatePage(page);
+    return viewerShell.updatePage(requestedPage, query);
   }
   const version = ++renderSeq;
   let book, pageData, outline;
   try {
-    [book, pageData, outline] = await Promise.all([
-      api(`/api/v1/books/${encodeURIComponent(bookId)}`),
-      api(`/api/v1/books/${encodeURIComponent(bookId)}/pages/${page}`),
+    book = await api(`/api/v1/books/${encodeURIComponent(bookId)}`);
+    if (version !== renderSeq) return;
+    const resolvedPage = pageIndexFromNumber(pageNumberFromIndex(requestedPage), book.page_count);
+    const canonicalHash = viewerDocHash(bookId, resolvedPage, query);
+    if (location.hash !== canonicalHash) history.replaceState(null, '', canonicalHash);
+    [pageData, outline] = await Promise.all([
+      api(`/api/v1/books/${encodeURIComponent(bookId)}/pages/${pageNumberFromIndex(resolvedPage)}`),
       api(`/api/v1/books/${encodeURIComponent(bookId)}/outline`),
     ]);
   } catch (e) {
@@ -3849,8 +3901,10 @@ async function renderViewer(bookId, page) {
   if (version !== renderSeq) return;
   document.title = `${book.title} - nekono-library`;
   const total = book.page_count;
-  const lowResImgUrl = `/api/v1/books/${encodeURIComponent(bookId)}/pages/${page}/image?w=450`;
-  const highResImgUrl = `/api/v1/books/${encodeURIComponent(bookId)}/pages/${page}/image?w=1600`;
+  const page = pageIndexFromNumber(pageNumberFromIndex(requestedPage), total);
+  let viewerQuery = query;
+  const lowResImgUrl = `/api/v1/books/${encodeURIComponent(bookId)}/pages/${pageNumberFromIndex(page)}/image?w=450`;
+  const highResImgUrl = `/api/v1/books/${encodeURIComponent(bookId)}/pages/${pageNumberFromIndex(page)}/image?w=1600`;
   const annotations = pageData.elements || [];
   const outlineCollapsed = storedOutlineCollapsed();
   const outlineToggleLabel = outlineCollapsed ? '目次を表示' : '目次を隠す';
@@ -3924,9 +3978,9 @@ async function renderViewer(bookId, page) {
             <button type="button" id="outline-toggle" class="icon-button${outlineCollapsed ? '' : ' active'}" aria-label="${outlineToggleLabel}" title="${outlineToggleLabel}" aria-expanded="${!outlineCollapsed}" aria-controls="viewer-side">${ICON.panelLeft}</button>
             <span class="pagebar-sep" aria-hidden="true"></span>
             <button type="button" id="prev-btn" class="icon-button page-nav-btn" aria-label="前のページ" title="前のページ" ${page <= 0 ? 'disabled' : ''}>${ICON.chevronLeft}</button>
-            <span class="page-indicator" id="page-indicator" aria-live="polite">${escapeHtml(page + 1)} / ${escapeHtml(total)}</span>
+            <span class="page-indicator" id="page-indicator" aria-live="polite">${escapeHtml(pageNumberFromIndex(page))} / ${escapeHtml(total)}</span>
             <button type="button" id="next-btn" class="icon-button page-nav-btn" aria-label="次のページ" title="次のページ" ${page >= total - 1 ? 'disabled' : ''}>${ICON.chevronRight}</button>
-            <input id="page-input" type="number" min="1" max="${escapeHtml(total)}" value="${escapeHtml(page + 1)}" aria-label="ページ番号">
+            <input id="page-input" type="number" min="1" max="${escapeHtml(total)}" value="${escapeHtml(pageNumberFromIndex(page))}" aria-label="ページ番号">
             <span class="pagebar-sep" aria-hidden="true"></span>
             <div class="zoom-controls" role="group" aria-label="ズーム">
               <button type="button" id="zoom-out-btn" class="icon-button" aria-label="縮小" title="縮小">${ICON.minus}</button>
@@ -3941,7 +3995,7 @@ async function renderViewer(bookId, page) {
           <div class="page-stage" id="page-stage">
             <div class="page-stage-inner">
             <div class="page-canvas-wrap" id="page-canvas-wrap">
-              <img id="page-image" data-high-src="${escapeHtml(highResImgUrl)}" alt="ページ ${escapeHtml(page + 1)}" decoding="async" fetchpriority="high">
+              <img id="page-image" data-high-src="${escapeHtml(highResImgUrl)}" alt="ページ ${escapeHtml(pageNumberFromIndex(page))}" decoding="async" fetchpriority="high">
               <canvas id="annot-committed" class="annot-canvas" aria-hidden="true"></canvas>
               <canvas id="annot-drawing" class="annot-canvas" aria-label="注釈キャンバス"></canvas>
               <div id="text-selection-box" class="text-selection-box hidden">
@@ -3986,7 +4040,7 @@ async function renderViewer(bookId, page) {
       const remaining = removeOpenBook(id);
       if (id === (book.id || bookId)) {
         const next = remaining[0];
-        location.hash = next ? `#/doc/${encodeURIComponent(next.id)}/0` : '#/';
+        location.hash = next ? viewerDocHash(next.id, 0) : '#/';
         return;
       }
       closeBtn.closest('.open-book-item')?.remove();
@@ -4034,7 +4088,7 @@ async function renderViewer(bookId, page) {
   };
   const go = (n) => {
     clearPagebarSelectionIfNeeded();
-    const bounded = Math.max(0, Math.min(total - 1, n));
+    const bounded = pageIndexFromNumber(pageNumberFromIndex(n), total);
     if (bounded === targetPage && (bounded === currentPage || loadingTargetPage === bounded)) return;
     if (bounded === targetPage && loadingTargetPage !== null) return;
     void loadViewerPage(bounded);
@@ -4068,16 +4122,21 @@ async function renderViewer(bookId, page) {
   });
   document.getElementById('page-input')?.addEventListener('change', (ev) => {
     if (!acceptInputEvent(ev)) {
-      ev.target.value = String(targetPage + 1);
+      ev.target.value = String(pageNumberFromIndex(targetPage));
       return;
     }
-    const n = parseInt(ev.target.value, 10) - 1;
-    if (!Number.isNaN(n)) go(Math.max(0, Math.min(total - 1, n)));
+    const pageNumber = Number.parseInt(ev.target.value, 10);
+    if (Number.isNaN(pageNumber)) {
+      ev.target.value = String(pageNumberFromIndex(targetPage));
+      return;
+    }
+    go(pageIndexFromNumber(pageNumber, total));
   });
   document.querySelectorAll('.viewer-side [data-page]').forEach((el) => {
     el.addEventListener('click', (ev) => {
       if (!acceptInputEvent(ev)) return;
-      go(parseInt(el.getAttribute('data-page'), 10));
+      const pageNumber = Number.parseInt(el.getAttribute('data-page') || '', 10);
+      if (!Number.isNaN(pageNumber)) go(pageIndexFromNumber(pageNumber, total));
     });
   });
 
@@ -4303,7 +4362,7 @@ async function renderViewer(bookId, page) {
       return;
     }
     const releaseBackgroundHold = signal.aborted ? () => {} : acquireBackgroundCacheHold();
-    const highUrl = `/api/v1/books/${encodeURIComponent(bookId)}/pages/${idx}/image?w=1600`;
+    const highUrl = `/api/v1/books/${encodeURIComponent(bookId)}/pages/${pageNumberFromIndex(idx)}/image?w=1600`;
     let lowState = 'pending';
     let highState = 'pending';
     let highShown = false;
@@ -4531,12 +4590,16 @@ async function renderViewer(bookId, page) {
   function commitDisplayedPage(idx) {
     currentPage = idx;
     if (loadingTargetPage === idx) loadingTargetPage = null;
-    if (viewerShell && viewerShell.bookId === bookId) viewerShell.page = idx;
-    if (pageIndicatorEl) pageIndicatorEl.textContent = `${idx + 1} / ${total}`;
-    if (pageInputEl) pageInputEl.value = String(idx + 1);
-    outlinePageButtons.forEach((btn) => btn.classList.toggle('active', Number(btn.getAttribute('data-page')) === idx));
-    const hash = `#/doc/${encodeURIComponent(bookId)}/${idx}`;
-    if (location.hash !== hash) location.hash = hash;
+    if (viewerShell && viewerShell.bookId === bookId) {
+      viewerShell.page = idx;
+      viewerShell.query = viewerQuery;
+    }
+    const pageNum = pageNumberFromIndex(idx);
+    if (pageIndicatorEl) pageIndicatorEl.textContent = `${pageNum} / ${total}`;
+    if (pageInputEl) pageInputEl.value = String(pageNum);
+    outlinePageButtons.forEach((btn) => btn.classList.toggle('active', Number(btn.getAttribute('data-page')) === pageNum));
+    const hash = viewerDocHash(bookId, idx, viewerQuery);
+    if (location.hash !== hash) history.replaceState(null, '', hash);
   }
   const mountPage = (idx, data, usedCache, preload = {}) => {
     currentPageData = data;
@@ -4552,7 +4615,7 @@ async function renderViewer(bookId, page) {
     if (previousPageImage && highResCachedImages.has(previousPageImage)) {
       const placeholder = new Image();
       placeholder.id = 'page-image';
-      placeholder.alt = `ページ ${idx + 1}`;
+      placeholder.alt = `ページ ${pageNumberFromIndex(idx)}`;
       placeholder.decoding = 'async';
       placeholder.setAttribute('decoding', 'async');
       placeholder.setAttribute('fetchpriority', 'high');
@@ -4567,6 +4630,8 @@ async function renderViewer(bookId, page) {
       pageData: data,
       elements,
       initialTool,
+      pageNumberFromIndex,
+      pageIndexFromNumber,
       onDataChanged: () => invalidatePageData(bookId, idx),
       onToolChange: (tool) => {
         clearActiveTouches();
@@ -4592,8 +4657,8 @@ async function renderViewer(bookId, page) {
     });
   };
   async function loadViewerPage(nextPage) {
-    if (nextPage < 0 || nextPage >= total) return;
-    const bounded = Math.max(0, Math.min(total - 1, nextPage));
+    if (Number.isNaN(nextPage)) return;
+    const bounded = pageIndexFromNumber(pageNumberFromIndex(nextPage), total);
     if (bounded === targetPage && (bounded === currentPage || loadingTargetPage === bounded)) return;
     clearActiveTouches();
     const releaseBackgroundHold = acquireBackgroundCacheHold();
@@ -4642,13 +4707,18 @@ async function renderViewer(bookId, page) {
       endLoading();
     }
   }
-  const updateViewerPage = async (nextPage) => {
-    if (nextPage < 0 || nextPage >= total) return;
-    const bounded = Math.max(0, Math.min(total - 1, nextPage));
-    if (bounded === targetPage && (bounded === currentPage || loadingTargetPage === bounded)) return;
+  const updateViewerPage = async (nextPage, nextQuery = viewerQuery) => {
+    viewerQuery = nextQuery || '';
+    if (Number.isNaN(nextPage)) return;
+    const bounded = pageIndexFromNumber(pageNumberFromIndex(nextPage), total);
+    if (bounded === targetPage && (bounded === currentPage || loadingTargetPage === bounded)) {
+      const hash = viewerDocHash(bookId, bounded, viewerQuery);
+      if (location.hash !== hash) history.replaceState(null, '', hash);
+      return;
+    }
     await loadViewerPage(bounded);
   };
-  viewerShell = { bookId, page, updatePage: updateViewerPage, tool: 'hand' };
+  viewerShell = { bookId, page, query: viewerQuery, updatePage: updateViewerPage, tool: 'hand' };
   mountPage(page, currentPageData, false);
   requestAnimationFrame(() => {
     if (!viewerUiSignal.aborted) applyLayout();
