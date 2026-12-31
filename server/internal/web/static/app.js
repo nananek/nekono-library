@@ -2108,9 +2108,10 @@ function createNotification(input = {}) {
 function updateNotification(id, patch = {}) {
   const existing = notifications.find((n) => n.id === id);
   if (!existing) return false;
-  Object.assign(existing, patch);
+  const { cache, ...rest } = patch;
+  Object.assign(existing, rest);
   if (patch.actions) existing.actions = Array.isArray(patch.actions) ? patch.actions : [];
-  if (patch.cache) existing.cache = { ...existing.cache, ...patch.cache };
+  if (cache) existing.cache = { ...existing.cache, ...cache };
   existing.updatedAt = Date.now();
   renderNotificationPanel();
   syncNotificationUi();
