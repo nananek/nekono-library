@@ -537,8 +537,8 @@ a { color: var(--accent); }
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 2px 4px;
-  padding: 4px 5px;
+  gap: 2px 1px;
+  padding: 4px 4px;
   background: var(--surface);
   border: 1px solid var(--line);
   border-radius: 10px;
@@ -546,7 +546,7 @@ a { color: var(--accent); }
 }
 .annot-tool-group { display: inline-flex; align-items: center; gap: 2px; min-width: 0; }
 .annot-toolbar .annot-tool, .annot-toolbar .annot-icon-btn, .annot-toolbar .annot-width-btn {
-  width: 34px; height: 34px;
+  width: 32px; height: 32px;
   display: inline-flex; align-items: center; justify-content: center;
   padding: 0; border-radius: 8px; border: 1px solid transparent;
   background: transparent; color: var(--ink); flex: 0 0 auto;
@@ -565,9 +565,9 @@ a { color: var(--accent); }
 .annot-toolbar svg line.width-thick { stroke-width: 4.5; }
 .annot-divider { width: 1px; align-self: stretch; min-height: 22px; background: var(--line); margin: 4px 2px; }
 .annot-palette { display: inline-flex; align-items: center; gap: 6px; padding: 0 4px; }
-.annot-width-presets { gap: 6px; padding: 0 4px; }
+.annot-width-presets { gap: 6px; padding: 0 2px; }
 .annot-palette-btn {
-  width: 22px; height: 22px; padding: 0; border-radius: 50%;
+  width: 20px; height: 20px; padding: 0; border-radius: 50%;
   border: 1px solid rgba(36, 34, 31, 0.25); flex: 0 0 auto;
 }
 @media (hover: hover) and (pointer: fine) {

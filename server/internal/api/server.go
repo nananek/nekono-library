@@ -162,6 +162,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("DELETE /api/v1/books/{id}", s.authed(s.handleDeleteBook))
 	s.mux.HandleFunc("GET /api/v1/books/{id}/pages/{n}", s.authed(s.handleGetPage))
 	s.mux.HandleFunc("GET /api/v1/books/{id}/pages/{n}/image", s.authed(s.handlePageImage))
+	s.mux.HandleFunc("POST /api/v1/books/{id}/assets", s.authed(s.handleUploadBookAsset))
+	s.mux.HandleFunc("GET /api/v1/books/{id}/assets/{sha256}", s.authed(s.handleGetBookAsset))
 	s.mux.HandleFunc("GET /api/v1/bench/payload", s.authed(s.handleBenchPayload))
 	s.mux.HandleFunc("GET /api/v1/books/{id}/outline", s.authed(s.handleGetOutline))
 	s.mux.HandleFunc("GET /api/v1/folders", s.authed(s.handleListFolders))

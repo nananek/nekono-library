@@ -10,6 +10,7 @@ import (
 	"math"
 
 	xdraw "golang.org/x/image/draw"
+	_ "golang.org/x/image/webp"
 )
 
 func renderImageJPEG(ctx context.Context, data []byte, width int) ([]byte, error) {

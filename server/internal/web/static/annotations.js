@@ -45,7 +45,9 @@ const LONG_PRESS_MOVE_PX = 8;
 const SWIPE_MIN_DISTANCE_PX = 60;
 const SWIPE_HORIZONTAL_RATIO = 1.5;
 const SWIPE_MAX_DURATION_MS = 900;
-const TOOL_NAMES = ['pen', 'marker', 'text', 'eraser', 'hand'];
+const TOOL_NAMES = ['pen', 'marker', 'text', 'image', 'eraser', 'hand'];
+const IMAGE_MIME_TYPES = ['image/png', 'image/jpeg', 'image/webp'];
+const PASTE_IMAGE_OFFSET_PT = 12;
 
 function isHexColor(value) {
   return /^#[0-9a-f]{6}$/i.test(String(value || ''));
@@ -170,6 +172,7 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
   const textEditBtn = $('text-edit-btn');
   const textDeleteBtn = $('text-delete-btn');
   const textInlineEditor = $('text-inline-editor');
+  const imageInput = $('annot-image-input');
 
   if (!committedCanvas || !drawingCanvas || !wrap) {
     return { destroy() {} };
@@ -207,6 +210,8 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
     textColor: '#24221f',
     textAlign: 'left',
     selectedTextId: null,
+    selectedImageId: null,
+    assetImages: new Map(),
     consumeNextTextPointer: false,
     deviceId: getOrCreateDeviceId(),
     devicePromise: null,
@@ -559,6 +564,7 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
   function renderBrushCursor() {
     if (drawingCanvas) {
       if (editor.tool === 'text') drawingCanvas.style.cursor = 'text';
+      else if (editor.tool === 'image') drawingCanvas.style.cursor = 'default';
       else if (editor.tool === 'hand') drawingCanvas.style.cursor = editor.active?.mode === 'pan' ? 'grabbing' : 'grab';
       else if (brushToolActive()) drawingCanvas.style.cursor = 'none';
       else drawingCanvas.style.cursor = 'cell';
@@ -645,6 +651,7 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
       btn.setAttribute('aria-pressed', btn.dataset.tool === editor.tool ? 'true' : 'false');
     });
     wrap.classList.toggle('tool-text', editor.tool === 'text');
+    wrap.classList.toggle('tool-image', editor.tool === 'image');
     wrap.classList.toggle('tool-eraser', editor.tool === 'eraser');
     wrap.classList.toggle('tool-hand', editor.tool === 'hand');
     updateTextSelectionOverlay();
@@ -809,6 +816,42 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
     ctx.restore();
   }
 
+  function ensureAssetImage(attachment) {
+    const key = String(attachment || '').toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(key)) return null;
+    let entry = editor.assetImages.get(key);
+    if (entry) return entry;
+    entry = { status: 'loading', element: null, image: null };
+    editor.assetImages.set(key, entry);
+    const image = new Image();
+    image.decoding = 'async';
+    image.onload = () => {
+      if (editor.destroyed) return;
+      entry.status = 'loaded';
+      entry.image = image;
+      redrawCommitted();
+      updateTextSelectionOverlay();
+    };
+    image.onerror = () => {
+      if (editor.destroyed) return;
+      entry.status = 'error';
+      entry.image = null;
+      redrawCommitted();
+    };
+    entry.element = image;
+    image.src = `/api/v1/books/${encodeURIComponent(bookId)}/assets/${encodeURIComponent(key)}`;
+    return entry;
+  }
+
+  function drawImagePlaceholder(ctx, x, y, w, h) {
+    ctx.save();
+    ctx.strokeStyle = 'rgba(36,34,31,0.25)';
+    ctx.lineWidth = 1;
+    ctx.setLineDash([4, 3]);
+    ctx.strokeRect(x, y, w, h);
+    ctx.restore();
+  }
+
   function drawElement(ctx, el) {
     if (!el) return;
     if (el.type === 'stroke') {
@@ -817,12 +860,14 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
       drawText(ctx, el);
     } else if (el.type === 'image') {
       const [x, y, w, h] = Array.isArray(el.frame) ? el.frame.map(Number) : [0, 0, 0, 0];
-      ctx.save();
-      ctx.strokeStyle = 'rgba(36,34,31,0.25)';
-      ctx.lineWidth = 1;
-      ctx.setLineDash([4, 3]);
-      ctx.strokeRect(x, y, w, h);
-      ctx.restore();
+      const entry = ensureAssetImage(el.attachment);
+      if (entry?.status === 'loaded' && entry.image && entry.image.complete && entry.image.naturalWidth > 0) {
+        ctx.save();
+        ctx.drawImage(entry.image, x, y, w, h);
+        ctx.restore();
+      } else {
+        drawImagePlaceholder(ctx, x, y, w, h);
+      }
     }
   }
 
@@ -978,6 +1023,14 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
         font_size: Math.max(0.1, Number(el.font_size) || 12),
         color: el.color.map((v) => clamp01(Number(v) || 0)),
         align: el.align === 'center' || el.align === 'right' ? el.align : 'left',
+      };
+    }
+    if (el.type === 'image') {
+      return {
+        id: el.id,
+        type: 'image',
+        attachment: String(el.attachment || '').toLowerCase(),
+        frame: el.frame.map((v) => Number(v) || 0),
       };
     }
     return el;
@@ -1312,12 +1365,219 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
     const prior = before || editor.elements.get(elemId);
     if (!prior) return;
     if (editor.selectedTextId === elemId) editor.selectedTextId = null;
+    if (editor.selectedImageId === elemId) editor.selectedImageId = null;
     editor.elements.delete(elemId);
     notifyDataChanged();
     pushHistory({ elemId, before: clone(prior), after: null });
     redrawCommitted();
     updateUI();
     enqueueOp('delete', elemId);
+  }
+
+  async function uploadAnnotationImage(blob) {
+    const blobType = String(blob?.type || '').toLowerCase();
+    const contentType = IMAGE_MIME_TYPES.includes(blobType) ? blobType : 'application/octet-stream';
+    return api(`/api/v1/books/${encodeURIComponent(bookId)}/assets`, {
+      method: 'POST',
+      headers: { 'Content-Type': contentType },
+      body: blob,
+    });
+  }
+
+  async function insertImageBlob(blob, offsetIndex) {
+    let meta;
+    try {
+      meta = await uploadAnnotationImage(blob);
+    } catch (e) {
+      setStatus(`画像の追加に失敗しました: ${e?.message || e}`);
+      return null;
+    }
+    const attachment = String(meta?.attachment || '').toLowerCase();
+    const widthPx = Number(meta?.width_px);
+    const heightPx = Number(meta?.height_px);
+    if (!/^[0-9a-f]{64}$/.test(attachment) || !(widthPx > 0) || !(heightPx > 0)) {
+      setStatus('画像の追加に失敗しました: 応答が不正です');
+      return null;
+    }
+    const maxWidth = Math.max(1, pageWidth * 0.8);
+    const maxHeight = Math.max(1, pageHeight * 0.8);
+    const scale = Math.min(1, maxWidth / widthPx, maxHeight / heightPx);
+    const width = Math.max(1, widthPx * scale);
+    const height = Math.max(1, heightPx * scale);
+    const offset = (offsetIndex % 12) * PASTE_IMAGE_OFFSET_PT;
+    const x = clamp((pageWidth - width) / 2 + offset, 0, Math.max(0, pageWidth - width));
+    const y = clamp((pageHeight - height) / 2 + offset, 0, Math.max(0, pageHeight - height));
+    const id = newUuid();
+    const element = elementForStorage({
+      id,
+      type: 'image',
+      attachment,
+      frame: [x, y, width, height],
+    });
+    commitUpsert(element, null);
+    return element;
+  }
+
+  async function addImageBlobs(blobs) {
+    const list = Array.from(blobs || []).filter(Boolean);
+    if (!list.length) return;
+    const existingImages = Array.from(editor.elements.values()).filter((el) => el?.type === 'image').length;
+    let added = null;
+    let count = 0;
+    for (let i = 0; i < list.length; i++) {
+      setStatus(`画像を追加中… (${i + 1}/${list.length})`);
+      const element = await insertImageBlob(list[i], existingImages + i);
+      if (element) {
+        added = element;
+        count += 1;
+      }
+    }
+    if (added) {
+      setTool('image');
+      selectImage(added.id);
+      showStatusWithFailures(count > 1 ? `画像を${count}件追加しました` : '画像を追加しました');
+    }
+  }
+
+  function currentPasteTextStyle() {
+    const source = editor.textEditing || selectedTextEl();
+    const fontSize = Number(source?.font_size ?? editor.fontSize);
+    return {
+      font: normalizeTextFont(source?.font ?? editor.textFont),
+      fontSize: Number.isFinite(fontSize) && fontSize > 0 ? fontSize : 16,
+      color: Array.isArray(source?.color) ? [...source.color] : [...hexToRgb(editor.textColor), 1],
+    };
+  }
+
+  function measurePastedTextLayout(text, font, fontSize, maxWidth) {
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      const lineCount = String(text).split('\n').length;
+      return {
+        width: Math.min(maxWidth, Math.max(1, fontSize * 8)),
+        height: Math.max(fontSize * 1.25, lineCount * fontSize * 1.25),
+      };
+    }
+    ctx.font = `${fontSize}px ${textFontStack(font)}`;
+    const lines = wrapText(ctx, text, maxWidth);
+    let maxLineWidth = 1;
+    for (const line of lines) {
+      maxLineWidth = Math.max(maxLineWidth, ctx.measureText(line).width);
+    }
+    return {
+      width: Math.min(maxWidth, maxLineWidth + 2),
+      height: Math.max(fontSize * 1.25, lines.length * fontSize * 1.25),
+    };
+  }
+
+  function addPastedText(rawText) {
+    const text = String(rawText ?? '');
+    if (!text.trim()) return false;
+    const style = currentPasteTextStyle();
+    const maxWidth = Math.max(1, pageWidth * 0.8);
+    const maxHeight = Math.max(1, pageHeight * 0.8);
+    let fontSize = style.fontSize;
+    let metrics = measurePastedTextLayout(text, style.font, fontSize, maxWidth);
+    while (metrics.height > maxHeight && fontSize > 4) {
+      fontSize = Math.max(4, fontSize * 0.9);
+      metrics = measurePastedTextLayout(text, style.font, fontSize, maxWidth);
+    }
+    const width = Math.min(maxWidth, Math.max(1, metrics.width));
+    const height = Math.min(maxHeight, Math.max(1, metrics.height));
+    const x = clamp((pageWidth - width) / 2, 0, Math.max(0, pageWidth - width));
+    const y = clamp((pageHeight - height) / 2, 0, Math.max(0, pageHeight - height));
+    const id = newUuid();
+    const element = elementForStorage({
+      id,
+      type: 'text',
+      frame: [x, y, width, height],
+      text,
+      font: style.font,
+      font_size: fontSize,
+      color: style.color,
+      align: 'left',
+    });
+    commitUpsert(element, null);
+    showStatusWithFailures('テキストを貼り付けました');
+    return true;
+  }
+
+  function isEditablePasteTarget(target) {
+    if (!target || typeof target.closest !== 'function') return false;
+    const tag = String(target.tagName || '').toUpperCase();
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+    if (target.isContentEditable) return true;
+    return !!target.closest('[contenteditable="true"], [contenteditable=""]');
+  }
+
+  async function pasteFromClipboardButton() {
+    const readTypes = ['image/png', 'image/jpeg', 'image/webp'];
+    const images = [];
+    let text = '';
+    try {
+      if (navigator.clipboard?.read) {
+        const items = await navigator.clipboard.read();
+        for (const item of items || []) {
+          const types = Array.from(item?.types || []);
+          const imageType = readTypes.find((t) => types.includes(t));
+          if (!imageType) continue;
+          const blob = await item.getType(imageType);
+          if (blob) images.push(blob);
+        }
+        if (!images.length) {
+          for (const item of items || []) {
+            const types = Array.from(item?.types || []);
+            if (!types.includes('text/plain')) continue;
+            const blob = await item.getType('text/plain');
+            if (blob) text = await blob.text();
+            if (text) break;
+          }
+        }
+      }
+    } catch {
+      // Fall back to readText below.
+    }
+    if (images.length) {
+      await addImageBlobs(images);
+      return;
+    }
+    if (!text && navigator.clipboard?.readText) {
+      try { text = await navigator.clipboard.readText(); } catch { text = ''; }
+    }
+    if (text && text.trim()) {
+      addPastedText(text);
+      return;
+    }
+    setStatus('クリップボードから画像またはテキストを読み取れませんでした');
+  }
+
+  function handlePasteEvent(ev) {
+    if (isEditablePasteTarget(ev.target)) return;
+    const clipboard = ev.clipboardData;
+    if (!clipboard) return;
+    const files = [];
+    for (const file of Array.from(clipboard.files || [])) {
+      if (IMAGE_MIME_TYPES.includes(String(file?.type || '').toLowerCase())) files.push(file);
+    }
+    if (!files.length) {
+      for (const item of Array.from(clipboard.items || [])) {
+        if (item?.kind !== 'file') continue;
+        if (!IMAGE_MIME_TYPES.includes(String(item.type || '').toLowerCase())) continue;
+        const file = item.getAsFile();
+        if (file) files.push(file);
+      }
+    }
+    if (files.length) {
+      ev.preventDefault();
+      void addImageBlobs(files);
+      return;
+    }
+    const text = clipboard.getData?.('text/plain') || '';
+    if (text && text.trim()) {
+      ev.preventDefault();
+      addPastedText(text);
+    }
   }
 
   function applyHistoryTarget(target, elemId, drawOnly = false) {
@@ -1403,11 +1663,24 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
     return el && el.type === 'text' ? el : null;
   }
 
+  function selectedImageEl() {
+    if (!editor.selectedImageId) return null;
+    const el = editor.elements.get(editor.selectedImageId);
+    return el && el.type === 'image' ? el : null;
+  }
+
   function updateTextSelectionOverlay() {
     if (!textSelectionBox) return;
-    const el = selectedTextEl();
-    if (!el || editor.tool !== 'text' || editor.textEditing) {
+    const textEl = selectedTextEl();
+    const imageEl = selectedImageEl();
+    const el = textEl || imageEl;
+    const visible = !!el && (
+      (textEl && editor.tool === 'text' && !editor.textEditing) ||
+      (imageEl && editor.tool === 'image')
+    );
+    if (!visible) {
       textSelectionBox.classList.add('hidden');
+      textEditBtn?.classList.add('hidden');
       return;
     }
     const rect = wrap.getBoundingClientRect();
@@ -1422,6 +1695,12 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
     textSelectionBox.style.top = `${y * sy}px`;
     textSelectionBox.style.width = `${Math.max(1, w * sx)}px`;
     textSelectionBox.style.height = `${Math.max(1, h * sy)}px`;
+    if (textEditBtn) textEditBtn.classList.toggle('hidden', !textEl);
+    if (textDeleteBtn) {
+      const label = textEl ? 'テキストを削除' : '画像を削除';
+      textDeleteBtn.setAttribute('aria-label', label);
+      textDeleteBtn.setAttribute('title', label);
+    }
     textSelectionBox.classList.remove('hidden');
   }
 
@@ -1461,6 +1740,7 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
   function selectText(id) {
     const next = id && editor.elements.get(id)?.type === 'text' ? id : null;
     editor.selectedTextId = next;
+    if (next) editor.selectedImageId = null;
     if (next) syncTextToolbarControls();
     updateTextSelectionOverlay();
   }
@@ -1469,6 +1749,13 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
     editor.selectedTextId = null;
     updateTextSelectionOverlay();
     syncTextToolbarControls();
+  }
+
+  function selectImage(id) {
+    const next = id && editor.elements.get(id)?.type === 'image' ? id : null;
+    editor.selectedImageId = next;
+    if (next) editor.selectedTextId = null;
+    updateTextSelectionOverlay();
   }
 
   function openInlineEditor(existing, point) {
@@ -1656,7 +1943,7 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
     if (!active) return;
     editor.active = null;
     if (active.mode === 'erasing') editor.erasing = null;
-    if (active.mode === 'text-move' && active.original) {
+    if ((active.mode === 'text-move' || active.mode === 'image-move') && active.original) {
       editor.elements.set(active.id, clone(active.original));
       redrawCommitted();
     }
@@ -1724,6 +2011,32 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
         scrollY: window.scrollY,
       };
       renderBrushCursor();
+      return;
+    }
+
+    if (editor.tool === 'image') {
+      ev.preventDefault();
+      if (editor.textEditing) finishInlineEditing();
+      const hit = hitTest(pt, 'image');
+      if (!hit) {
+        selectImage(null);
+        return;
+      }
+      editor.selectedTextId = null;
+      editor.selectedImageId = hit.id;
+      updateTextSelectionOverlay();
+      try { drawingCanvas.setPointerCapture(ev.pointerId); } catch { /* ignore */ }
+      editor.active = {
+        mode: 'image-move',
+        pointerId: ev.pointerId,
+        pointerType: ev.pointerType,
+        id: hit.id,
+        startClientX: ev.clientX,
+        startClientY: ev.clientY,
+        frame: hit.frame.map(Number),
+        original: clone(hit),
+        moved: false,
+      };
       return;
     }
 
@@ -1821,7 +2134,7 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
       return;
     }
 
-    if (active.mode === 'text-move') {
+    if (active.mode === 'text-move' || active.mode === 'image-move') {
       ev.preventDefault();
       const dx = ev.clientX - active.startClientX;
       const dy = ev.clientY - active.startClientY;
@@ -1916,6 +2229,23 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
       }
       return;
     }
+    if (active.mode === 'image-move') {
+      const state = active;
+      editor.active = null;
+      try {
+        if (drawingCanvas.hasPointerCapture?.(state.pointerId)) drawingCanvas.releasePointerCapture(state.pointerId);
+      } catch { /* ignore */ }
+      updateUI();
+      if (state.moved) {
+        const el = editor.elements.get(state.id);
+        if (el) {
+          editor.selectedImageId = state.id;
+          commitUpsert(elementForStorage(clone(el)), state.original);
+        }
+        updateTextSelectionOverlay();
+      }
+      return;
+    }
     if (active.mode === 'erasing') {
       abortActivePointer();
       return;
@@ -1938,6 +2268,7 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
       if (editor.textEditing) finishInlineEditing();
       editor.selectedTextId = null;
     }
+    if (tool !== 'image') editor.selectedImageId = null;
     editor.tool = tool;
     if (tool === 'pen' || tool === 'marker') {
       editor.lastDrawTool = tool;
@@ -1981,8 +2312,17 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
   }
 
   toolbar?.addEventListener('click', (ev) => {
+    if (ev.target.closest?.('#annot-paste-btn')) {
+      void pasteFromClipboardButton();
+      return;
+    }
     const toolBtn = ev.target.closest?.('[data-tool]');
     if (toolBtn) {
+      if (toolBtn.dataset.tool === 'image') {
+        setTool('image');
+        imageInput?.click();
+        return;
+      }
       setTool(toolBtn.dataset.tool);
       return;
     }
@@ -2081,13 +2421,21 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
   textDeleteBtn?.addEventListener('click', (ev) => {
     ev.preventDefault();
     ev.stopPropagation();
-    const el = selectedTextEl();
+    const el = selectedTextEl() || selectedImageEl();
     if (!el) return;
     const before = clone(el);
     editor.selectedTextId = null;
+    editor.selectedImageId = null;
     updateTextSelectionOverlay();
     commitDelete(el.id, before);
   }, { signal });
+
+  imageInput?.addEventListener('change', () => {
+    const files = Array.from(imageInput.files || []);
+    imageInput.value = '';
+    if (files.length) void addImageBlobs(files);
+  }, { signal });
+  document.addEventListener('paste', handlePasteEvent, { signal });
 
   document.addEventListener('pointerdown', (ev) => {
     if (!editor.textEditing) return;
@@ -2238,6 +2586,13 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
       editor.resizeObserver?.disconnect();
       editor.active = null;
       editor.textEditing = null;
+      for (const entry of editor.assetImages.values()) {
+        if (!entry?.element) continue;
+        entry.element.onload = null;
+        entry.element.onerror = null;
+        entry.element.src = '';
+      }
+      editor.assetImages.clear();
     },
     refresh: () => syncChanges(),
     cancelActive() {

@@ -1972,6 +1972,8 @@ Object.assign(ICON, (() => {
     pen: wrap('<path d="M3 21l3.5-1 11-11a2.1 2.1 0 0 0-3-3l-11 11L3 21z"/><path d="M14 6l4 4"/>'),
     marker: wrap('<path d="M9 11l-4 4v4h4l4-4"/><path d="M14 4l6 6-8 8-6-6z"/>'),
     text: wrap('<path d="M4 6h16"/><path d="M12 6v13"/><path d="M8 19h8"/>'),
+    image: wrap('<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="M21 16l-5-5-6 6-2-2-5 5"/>'),
+    paste: wrap('<rect x="6" y="4" width="12" height="16" rx="2"/><path d="M9 4V3h6v1"/><path d="M9 10h6"/><path d="M9 14h6"/>'),
     eraser: wrap('<path d="M4 16l9-9 6 6-9 9H7l-3-3z"/><path d="M9 11l6 6"/>'),
     undo: wrap('<path d="M9 14l-5-5 5-5"/><path d="M4 9h10a6 6 0 0 1 0 12h-3"/>'),
     redo: wrap('<path d="M15 14l5-5-5-5"/><path d="M20 9H10a6 6 0 0 0 0 12h3"/>'),
@@ -3852,6 +3854,11 @@ async function renderViewer(bookId, page) {
               <button type="button" class="annot-tool" data-tool="text" aria-label="テキスト" title="テキスト" aria-pressed="false">${ICON.text}</button>
               <button type="button" class="annot-tool" data-tool="eraser" aria-label="消しゴム" title="消しゴム" aria-pressed="false">${ICON.eraser}</button>
               <button type="button" class="annot-tool active" data-tool="hand" aria-label="手のひらモード" title="手のひらモード" aria-pressed="true">${ICON.hand}</button>
+            </div>
+            <div class="annot-tool-group annot-insert" role="group" aria-label="画像と貼り付け">
+              <button type="button" class="annot-tool" id="annot-image-btn" data-tool="image" aria-label="画像" title="画像を追加" aria-pressed="false">${ICON.image}</button>
+              <button type="button" class="annot-icon-btn" id="annot-paste-btn" aria-label="貼り付け" title="クリップボードから貼り付け">${ICON.paste}</button>
+              <input id="annot-image-input" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden>
             </div>
             <span class="annot-divider annot-options-divider hidden" aria-hidden="true"></span>
             <div class="annot-tool-group annot-palette-group hidden" id="annot-palette-group">
