@@ -6,6 +6,7 @@ import (
 	"errors"
 	"reflect"
 	"sort"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 
@@ -92,6 +93,23 @@ func jsonSemanticEqual(a, b []byte) bool {
 	return reflect.DeepEqual(av, bv)
 }
 
+func imageAttachmentKey(op model.OpInput) string {
+	if op.Kind != "upsert" || len(op.Element) == 0 {
+		return ""
+	}
+	var el struct {
+		Type       string `json:"type"`
+		Attachment string `json:"attachment"`
+	}
+	if json.Unmarshal(op.Element, &el) != nil {
+		return ""
+	}
+	if el.Type != "image" || el.Attachment == "" {
+		return ""
+	}
+	return "assets/" + strings.ToLower(el.Attachment)
+}
+
 // AppendOps atomically validates idempotency and applies element-level LWW.
 // Operations are always appended to ops even when they lose LWW; stale results
 // report the current winner. The book row lock serializes writers per book.
@@ -109,6 +127,23 @@ func (s *Store) AppendOps(ctx context.Context, bookID string, ops []model.OpInpu
 	}
 	if err != nil {
 		return nil, err
+	}
+
+	assetKeySet := map[string]bool{}
+	for _, op := range ops {
+		if key := imageAttachmentKey(op); key != "" {
+			assetKeySet[key] = true
+		}
+	}
+	assetKeys := make([]string, 0, len(assetKeySet))
+	for key := range assetKeySet {
+		assetKeys = append(assetKeys, key)
+	}
+	sort.Strings(assetKeys)
+	for _, key := range assetKeys {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, key); err != nil {
+			return nil, err
+		}
 	}
 
 	deviceSet := map[string]bool{}
@@ -199,6 +234,16 @@ func (s *Store) AppendOps(ctx context.Context, bookID string, ops []model.OpInpu
 			curCounter, curHash, curDevice) > 0
 		if wins {
 			if op.Kind == "upsert" {
+				if key := imageAttachmentKey(op); key != "" {
+					var state string
+					err := tx.QueryRow(ctx, `SELECT state FROM assets WHERE object_key=$1`, key).Scan(&state)
+					if errors.Is(err, pgx.ErrNoRows) || (err == nil && state != "active") {
+						return nil, ErrAssetNotFound
+					}
+					if err != nil {
+						return nil, err
+					}
+				}
 				_, err = tx.Exec(ctx, `INSERT INTO elements(book_id, page_idx, elem_id, kind, data,
 					lww_counter, lww_hash, lww_device_id, deleted, updated_at)
 					VALUES($1::uuid, $2, $3::uuid, $4, $5, $6, $7, $8, false, now())

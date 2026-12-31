@@ -173,6 +173,7 @@ type fakeStore struct {
 	opByID             map[string]int
 	nextCursor         int64
 	bookAssets         map[string]map[string]bool
+	assets             map[string]string
 }
 
 type fakeAnnotationElement struct {
@@ -203,6 +204,7 @@ func newFakeStore() *fakeStore {
 		annotationElements: map[string]map[int]map[string]*fakeAnnotationElement{},
 		opByID:             map[string]int{},
 		bookAssets:         map[string]map[string]bool{},
+		assets:             map[string]string{},
 	}
 }
 
@@ -273,6 +275,17 @@ func (f *fakeStore) DeleteBook(_ context.Context, id string) error {
 	delete(f.bookByID, id)
 	delete(f.bookAssets, id)
 	return nil
+}
+
+func (f *fakeStore) DeleteBookAndListAssets(ctx context.Context, id string) ([]string, error) {
+	keys, err := f.ListBookAssetKeys(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := f.DeleteBook(ctx, id); err != nil {
+		return nil, err
+	}
+	return keys, nil
 }
 func (f *fakeStore) GetPage(_ context.Context, bookID string, idx int) (model.Page, error) {
 	f.mu.Lock()
@@ -454,6 +467,13 @@ func (f *fakeStore) AppendOps(_ context.Context, bookID string, ops []model.OpIn
 		wins := cur == nil || model.CompareLWW(op.LWW.Counter, op.LWW.Hash, op.DeviceID,
 			cur.lww.Counter, cur.lww.Hash, cur.deviceID) > 0
 		if wins {
+			if op.Kind == "upsert" {
+				if key := fakeAttachmentKey(op.Element); key != "" {
+					if f.assets[key] != "active" {
+						return nil, db.ErrAssetNotFound
+					}
+				}
+			}
 			if cur == nil {
 				cur = &fakeAnnotationElement{}
 				f.annotationElements[bookID][op.PageIdx][op.ElemID] = cur
@@ -703,7 +723,53 @@ func (f *fakeStore) RecordBookAsset(_ context.Context, bookID, key string) error
 		f.bookAssets[bookID] = map[string]bool{}
 	}
 	f.bookAssets[bookID][key] = true
+	f.assets[key] = "active"
 	return nil
+}
+
+func (f *fakeStore) RegisterBookAsset(ctx context.Context, bookID, key string, ensureBlob func(context.Context) error) error {
+	f.mu.Lock()
+	_, ok := f.bookByID[bookID]
+	f.mu.Unlock()
+	if !ok {
+		return db.ErrNotFound
+	}
+	if ensureBlob != nil {
+		if err := ensureBlob(ctx); err != nil {
+			return err
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.bookByID[bookID]; !ok {
+		return db.ErrNotFound
+	}
+	if f.bookAssets[bookID] == nil {
+		f.bookAssets[bookID] = map[string]bool{}
+	}
+	f.bookAssets[bookID][key] = true
+	f.assets[key] = "active"
+	return nil
+}
+
+func (f *fakeStore) ReclaimAssetIfUnused(ctx context.Context, key string, deleteBlob func(context.Context, string) error) (bool, error) {
+	refs, err := f.CountAssetReferences(ctx, key)
+	if err != nil || refs != 0 {
+		return false, err
+	}
+	owners, err := f.CountActiveAssetOwners(ctx, key)
+	if err != nil || owners != 0 {
+		return false, err
+	}
+	if deleteBlob != nil {
+		if err := deleteBlob(ctx, key); err != nil {
+			return false, err
+		}
+	}
+	f.mu.Lock()
+	delete(f.assets, key)
+	f.mu.Unlock()
+	return true, nil
 }
 
 func (f *fakeStore) ListBookAssetKeys(_ context.Context, bookID string) ([]string, error) {

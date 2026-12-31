@@ -251,6 +251,8 @@ func (s *Server) handlePostOps(w http.ResponseWriter, r *http.Request, _ model.S
 			writeError(w, http.StatusBadRequest, "unknown_device", "device_id is not registered")
 		case errors.Is(err, db.ErrPageNotFound):
 			writeError(w, http.StatusNotFound, "page_not_found", "page not found")
+		case errors.Is(err, db.ErrAssetNotFound):
+			writeError(w, http.StatusNotFound, "asset_not_found", "attachment asset not found")
 		case errors.Is(err, db.ErrOpConflict):
 			writeError(w, http.StatusConflict, "op_conflict", "op_id already exists with different content")
 		default:

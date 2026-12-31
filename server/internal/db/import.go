@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/google/uuid"
@@ -182,7 +183,19 @@ func (s *Store) PersistImportedBook(ctx context.Context, input ImportBookInput, 
 	for _, el := range parsed.Elements {
 		addAssetKey(attachmentKeyFromValue(textsanitize.Value(el.Data)))
 	}
+	sortedKeys := make([]string, 0, len(assetKeys))
 	for key := range assetKeys {
+		sortedKeys = append(sortedKeys, key)
+	}
+	sort.Strings(sortedKeys)
+	for _, key := range sortedKeys {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, key); err != nil {
+			return "", false, err
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO assets(object_key, state) VALUES($1, 'active')
+			ON CONFLICT (object_key) DO UPDATE SET state='active', updated_at=now()`, key); err != nil {
+			return "", false, err
+		}
 		if _, err := tx.Exec(ctx, `INSERT INTO book_assets(book_id, object_key) VALUES($1::uuid, $2)
 			ON CONFLICT DO NOTHING`, bookID, key); err != nil {
 			return "", false, err

@@ -44,6 +44,7 @@ type Store interface {
 	GetBook(ctx context.Context, id string) (model.Book, error)
 	UpdateBook(ctx context.Context, id string, title, author *string, folderSet bool, folderID *string, tags []string) error
 	DeleteBook(ctx context.Context, id string) error
+	DeleteBookAndListAssets(ctx context.Context, id string) ([]string, error)
 	GetPage(ctx context.Context, bookID string, idx int) (model.Page, error)
 	ListElements(ctx context.Context, bookID string, pageIdx int) ([]json.RawMessage, error)
 	ListPageAnnotationState(ctx context.Context, bookID string, pageIdx int) ([]json.RawMessage, map[string]model.OpWinner, error)
@@ -67,6 +68,8 @@ type Store interface {
 	CountActiveAssetOwners(ctx context.Context, key string) (int, error)
 	RecordBookAsset(ctx context.Context, bookID, key string) error
 	ListBookAssetKeys(ctx context.Context, bookID string) ([]string, error)
+	RegisterBookAsset(ctx context.Context, bookID, key string, ensureBlob func(context.Context) error) error
+	ReclaimAssetIfUnused(ctx context.Context, key string, deleteBlob func(context.Context, string) error) (bool, error)
 	RegisterDevice(ctx context.Context, id, name string) (model.Device, bool, error)
 	ListDevices(ctx context.Context) ([]model.Device, error)
 	AppendOps(ctx context.Context, bookID string, ops []model.OpInput) ([]model.OpResult, error)
@@ -499,6 +502,9 @@ func (s *Server) handleGetBook(w http.ResponseWriter, r *http.Request, _ model.S
 }
 
 func (s *Server) handleUpdateBook(w http.ResponseWriter, r *http.Request, _ model.Session) {
+	if _, ok := s.requireActiveBook(w, r); !ok {
+		return
+	}
 	var raw map[string]json.RawMessage
 	if err := decodeJSON(r, &raw); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", "invalid JSON body")
@@ -559,6 +565,10 @@ func (s *Server) handleUpdateBook(w http.ResponseWriter, r *http.Request, _ mode
 	}
 	b, err := s.store.GetBook(r.Context(), r.PathValue("id"))
 	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "book not found")
+			return
+		}
 		writeInternalError(w, err)
 		return
 	}
@@ -570,12 +580,8 @@ func (s *Server) handleDeleteBook(w http.ResponseWriter, r *http.Request, _ mode
 	if _, ok := s.requireActiveBook(w, r); !ok {
 		return
 	}
-	keyList, err := s.store.ListBookAssetKeys(r.Context(), id)
+	keyList, err := s.store.DeleteBookAndListAssets(r.Context(), id)
 	if err != nil {
-		writeInternalError(w, err)
-		return
-	}
-	if err := s.store.DeleteBook(r.Context(), id); err != nil {
 		if errors.Is(err, db.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "not_found", "book not found")
 			return
@@ -583,7 +589,16 @@ func (s *Server) handleDeleteBook(w http.ResponseWriter, r *http.Request, _ mode
 		writeInternalError(w, err)
 		return
 	}
-	if s.blobs != nil {
+	if s.blobs != nil && len(keyList) > 0 {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 30*time.Second)
+		defer cancel()
+		deleteBlob := func(ctx context.Context, key string) error {
+			err := s.blobs.Delete(ctx, key)
+			if errors.Is(err, storage.ErrNotFound) {
+				return nil
+			}
+			return err
+		}
 		seen := map[string]struct{}{}
 		for _, key := range keyList {
 			if key == "" {
@@ -593,15 +608,9 @@ func (s *Server) handleDeleteBook(w http.ResponseWriter, r *http.Request, _ mode
 				continue
 			}
 			seen[key] = struct{}{}
-			refs, err := s.store.CountAssetReferences(r.Context(), key)
-			if err != nil || refs != 0 {
-				continue
+			if _, err := s.store.ReclaimAssetIfUnused(cleanupCtx, key, deleteBlob); err != nil {
+				log.Printf("delete book %s asset %s: %q", id, key, err)
 			}
-			owners, err := s.store.CountActiveAssetOwners(r.Context(), key)
-			if err != nil || owners != 0 {
-				continue
-			}
-			_ = s.blobs.Delete(r.Context(), key)
 		}
 	}
 	w.WriteHeader(http.StatusNoContent)
