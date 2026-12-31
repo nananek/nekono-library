@@ -143,6 +143,17 @@ function persistStylusDetected() {
   try { sessionStorage.setItem(STYLUS_DETECTED_KEY, '1'); } catch { /* storage can be unavailable */ }
 }
 
+export function isEditableTarget(target) {
+  const el = target?.nodeType === 1 ? target : target?.parentElement;
+  if (!el || typeof el.closest !== 'function') return false;
+  if (el.isContentEditable) return true;
+  if (el.closest('input, textarea, select')) return true;
+  const host = el.closest('[contenteditable]');
+  if (!host) return false;
+  const value = host.getAttribute('contenteditable');
+  return value === null || String(value).trim().toLowerCase() !== 'false';
+}
+
 export function initAnnotationEditor({
   api, bookId, pageIdx, pageData, elements, onDataChanged, initialTool, onToolChange, onSwipePage,
   pageNumberFromIndex, pageIndexFromNumber,
@@ -1542,14 +1553,6 @@ export function initAnnotationEditor({
     return true;
   }
 
-  function isEditablePasteTarget(target) {
-    if (!target || typeof target.closest !== 'function') return false;
-    const tag = String(target.tagName || '').toUpperCase();
-    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
-    if (target.isContentEditable) return true;
-    return !!target.closest('[contenteditable="true"], [contenteditable=""]');
-  }
-
   async function pasteFromClipboardButton() {
     const readTypes = ['image/png', 'image/jpeg', 'image/webp'];
     const images = [];
@@ -1592,7 +1595,7 @@ export function initAnnotationEditor({
   }
 
   function handlePasteEvent(ev) {
-    if (isEditablePasteTarget(ev.target)) return;
+    if (isEditableTarget(ev.target)) return;
     const clipboard = ev.clipboardData;
     if (!clipboard) return;
     const files = [];
