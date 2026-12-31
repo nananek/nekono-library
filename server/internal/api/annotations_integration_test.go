@@ -157,7 +157,7 @@ func TestIntegrationAnnotationSyncAPI(t *testing.T) {
 		t.Fatalf("duplicate appended: %s", w.Body.String())
 	}
 	// Snapshot includes imported element and new element with normalized pressure.
-	w = req("GET", "/api/v1/books/"+bookID+"/pages/0", nil)
+	w = req("GET", "/api/v1/books/"+bookID+"/pages/1", nil)
 	if w.Code != http.StatusOK {
 		t.Fatalf("get page status=%d body=%s", w.Code, w.Body.String())
 	}
@@ -229,7 +229,7 @@ func TestIntegrationAnnotationSyncAPI(t *testing.T) {
 	if res[0]["status"] != "stale" || res[0]["winner"].(map[string]any)["deleted"] != true {
 		t.Fatalf("stale resurrection result: %s", w.Body.String())
 	}
-	w = req("GET", "/api/v1/books/"+bookID+"/pages/0", nil)
+	w = req("GET", "/api/v1/books/"+bookID+"/pages/1", nil)
 	if w.Code != http.StatusOK {
 		t.Fatalf("get page after delete status=%d body=%s", w.Code, w.Body.String())
 	}
@@ -329,7 +329,7 @@ func TestIntegrationAnnotationSyncAPI(t *testing.T) {
 	if applied < 1 {
 		t.Fatalf("no concurrent op applied")
 	}
-	w = req("GET", "/api/v1/books/"+bookID+"/pages/0", nil)
+	w = req("GET", "/api/v1/books/"+bookID+"/pages/1", nil)
 	foundD := false
 	for _, raw := range decodeBody(t, w)["elements"].([]any) {
 		el := raw.(map[string]any)

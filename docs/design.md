@@ -84,7 +84,7 @@ ID は UUID、時刻は `timestamptz`、構造化データは `jsonb` です。
 
 注釈は PDF pt 座標（原点左上、y 下向き）で表します。GoodNotes 内部座標は 11/6 倍なので、ストローク点と frame は `pt = gn * 6 / 11` で変換し、y 反転は行いません。frame は field 2 の左上座標を優先し、field 2 が無い場合だけ field 3 の中心座標を `x - w/2, y - h/2` で左上へ補正します。型は `stroke`（ペン・マーカー）、`text`、`image` で、`image` は添付画像の blob を参照します。点は `[x, y, pressure?, tiltX?, tiltY?]` を持てます。`text` は `text`・`frame`・`font`（`sans`・`serif`・`rounded`。未指定・空は `sans`）・`font_size`（PDF pt）・`color`（RGBA 0〜1）・`align`（`left`・`center`・`right`）を持ちます。
 
-- 編集は `POST /books/{id}/ops` へ `{op_id, page_idx, elem_id, kind: upsert|delete, element?, lww: {counter, hash}, device_id}` を送ります。
+- 編集は `POST /books/{id}/ops` へ `{op_id, page_idx, elem_id, kind: upsert|delete, element?, lww: {counter, hash}, device_id}` を送ります。`page_idx` は1始まりのページ番号です。
 - 競合は要素単位の LWW で、`(counter, hash, device_id)` の順に勝者を決めます。同じ `op_id` の再送は重複として扱い、内容が違えば409です。
 - クライアントは `GET /books/{id}/changes?since=<cursor>` で差分を取得し、ページ取得時の `annotation_cursor` と `element_lww` を起点に同期します。
 - 消しゴムは要素の `delete` です。部分消しは行いません。
@@ -159,7 +159,7 @@ Web/PWA はファイル選択・ドラッグ＆ドロップからメタデータ
 
 ## 8. API と MCP の概要
 
-REST は `/api/v1` 配下、MCP は `/mcp`（Streamable HTTP）です。エラーは `{"error": {"code", "message"}}` に統一します。
+REST は `/api/v1` 配下、MCP は `/mcp`（Streamable HTTP）です。エラーは `{"error": {"code", "message"}}` に統一します。URL・API パス・公開 JSON・検索結果・MCP ツールのページ番号は1始まりです。内部の DB `pages.idx` と Go/JS の配列 index は0始まりで、変換は Go の `internal/model` にある `PageIndex` / `PageNumber` と `PageNumberFromIndex` / `PageIndexFromNumber`、JS の `pageNumberFromIndex` / `pageIndexFromNumber` / `viewerDocHash` に集約します。
 
 | 領域 | 主な API |
 |---|---|
@@ -174,11 +174,11 @@ REST は `/api/v1` 配下、MCP は `/mcp`（Streamable HTTP）です。エラ�
 | 認証 | `/auth/password/login`、`/auth/passkeys/login/*`、`/auth/passkeys/register/*`、`/auth/me`、`/auth/logout`、`/auth/passkeys`、`/auth/sessions` |
 | エージェント・承認 | `/agent-tokens`、`/approvals`、`/approvals/{id}/approve|deny`、`/mcp` |
 
-MCP の読み取りツールは既存クライアント互換の名前と項目を使います（`list_notes`、`get_document_info`、`get_outline`、`read_page_text`、`read_page_annotations`、`search_notes`、`search_within_document`、`read_page_image`、`get_chunk_text`、`list_folders`、`list_tags`、`get_approval`）。蔵書管理ツールは `create_upload`、`import_document`、`get_job`、`create_folder`、`update_folder`、`delete_folder`、`update_document`、`update_outline`、`update_document_text`、`delete_document` です。編集・削除系は承認依頼を作り、新規作成と取り込みは承認不要です。フォルダ削除は中身がある場合に `recursive: true` を要求します。
+MCP の読み取りツールは既存クライアント互換の名前と項目を使います（`list_notes`、`get_document_info`、`get_outline`、`read_page_text`、`read_page_annotations`、`search_notes`、`search_within_document`、`read_page_image`、`get_chunk_text`、`list_folders`、`list_tags`、`get_approval`）。ページを受け取るツールも1始まりのページ番号を使います。蔵書管理ツールは `create_upload`、`import_document`、`get_job`、`create_folder`、`update_folder`、`delete_folder`、`update_document`、`update_outline`、`update_document_text`、`delete_document` です。編集・削除系は承認依頼を作り、新規作成と取り込みは承認不要です。フォルダ削除は中身がある場合に `recursive: true` を要求します。
 
 ## 9. PWA・ビューア
 
-- ビルド不要の ES モジュールを `go:embed` で配信します。画面遷移は `#/`、`#/lib/{folder}`、`#/doc/{id}/{page}` のハッシュルートです。
+- ビルド不要の ES モジュールを `go:embed` で配信します。画面遷移は `#/`、`#/lib/{folder}`、`#/doc/{id}/{page1}` のハッシュルートです。`page1` は1始まりで、`#/doc/{id}`・不正値・0以下は1ページ目、総ページ数超過は最終ページへ正規化します。ページ表示確定時の URL 更新は `history.replaceState` を使い、連打やページ送りで履歴を増やしません。`?q=...` のクエリは保持します。
 - 全体は明るいベージュ系のテーマで統一します。ビューアはページ画像、注釈キャンバス、折りたためる目次、ページナビ、注釈ツールバーで構成します。
 - ブランド名は `nekono-library` に統一し、PWA マニフェスト・HTML のタイトル・Apple モバイル Web アプリ名で同じ名称を使います。マニフェストは日本語の説明、`lang: ja`、`start_url: /`、`scope: /`、`display: standalone`、背景色とテーマ色 `#f7f4ee` を持ちます。アイコンは `icon.svg`（any 用のマスター）、`icons/icon-192.png`・`icons/icon-512.png`（any）、`icons/icon-maskable-192.png`・`icons/icon-maskable-512.png`（maskable、全ベタ塗り背景でモチーフを80%セーフゾーン内に配置）、`icons/apple-touch-icon.png`（180×180、不透明背景、角丸なし）、`icons/favicon-32.png`・`icons/favicon-16.png` を置きます。サービスワーカーの precache 対象にマニフェストと全アイコンを含め、オフラインでもアイコンを表示します。
 - ビューアのトップバーは一覧へ戻るボタン、開いている本を切り替えるタイトルメニュー、通知ボタンを持ちます。蔵書一覧・設定・ビューアのトップバー右上に通知一覧ボタンを置き、設定・ログアウトと並べます。

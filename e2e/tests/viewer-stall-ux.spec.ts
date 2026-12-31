@@ -29,7 +29,7 @@ async function uploadBook(page: Page, title: string, tag: string, fixture = 'man
   await page.click('#up-start');
   await expect(page.locator('#up-status')).toContainText('取り込み完了', { timeout: 90_000 });
   await page.click('#up-open');
-  await page.waitForURL(/#\/doc\/.+\/0$/);
+  await page.waitForURL(/#\/doc\/.+\/1$/);
   const bookId = decodeURIComponent(page.url().match(/#\/doc\/([^/]+)/)![1]);
   await expect(page.locator('#page-image')).toHaveAttribute('data-quality', 'high', { timeout: 15_000 });
   await page.waitForFunction(() => document.getElementById('annot-drawing')?.getAttribute('data-ready') === '1');
@@ -64,7 +64,7 @@ async function cacheHighFromContextMenu(page: Page, bookId: string) {
 
 async function openBookFromLibrary(page: Page, bookId: string) {
   await page.locator(`.book-card[data-book-id="${bookId}"] .book-card-link`).click();
-  await page.waitForURL(new RegExp(`#/doc/${bookId}/0$`));
+  await page.waitForURL(new RegExp(`#/doc/${bookId}/1$`));
   await expect(page.locator('#page-image')).toHaveAttribute('data-quality', 'high', { timeout: 15_000 });
   await page.waitForFunction(() => document.getElementById('annot-drawing')?.getAttribute('data-ready') === '1');
 }
@@ -300,7 +300,7 @@ test('stale clicks and keys during a main-thread stall are dropped while normal 
   await page.waitForTimeout(220);
   await expect(page.locator('#page-input')).toHaveValue('1');
   await expect(page.locator('#page-indicator')).toHaveText('1 / 8');
-  await expect.poll(() => new URL(page.url()).hash).toBe(`#/doc/${bookId}/0`);
+  await expect.poll(() => new URL(page.url()).hash).toBe(`#/doc/${bookId}/1`);
 
   await page.evaluate(() => {
     const btn = document.getElementById('next-btn') as HTMLButtonElement;
@@ -308,7 +308,7 @@ test('stale clicks and keys during a main-thread stall are dropped while normal 
   });
   await expect(page.locator('#page-indicator')).toHaveText('6 / 8', { timeout: 15_000 });
   await expect(page.locator('#page-input')).toHaveValue('6');
-  await expect.poll(() => new URL(page.url()).hash).toBe(`#/doc/${bookId}/5`);
+  await expect.poll(() => new URL(page.url()).hash).toBe(`#/doc/${bookId}/6`);
 
   await page.evaluate(() => new Promise<void>((resolve) => {
     const started = performance.now();

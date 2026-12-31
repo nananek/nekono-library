@@ -31,7 +31,7 @@ async function waitPendingZero(page: Page) {
 }
 
 async function pageSnapshot(page: Page, bookId: string): Promise<any> {
-  const res = await page.request.get(`${BASE_URL}/api/v1/books/${encodeURIComponent(bookId)}/pages/0`);
+  const res = await page.request.get(`${BASE_URL}/api/v1/books/${encodeURIComponent(bookId)}/pages/1`);
   expect(res.status()).toBe(200);
   return res.json();
 }
@@ -64,7 +64,7 @@ test('image file, paste button, paste events, persistence, export and 320px tool
   await page.click('#up-start');
   await expect(page.locator('#up-status')).toContainText('取り込み完了', { timeout: 90_000 });
   await page.click('#up-open');
-  await page.waitForURL(/#\/doc\/.+\/0$/);
+  await page.waitForURL(/#\/doc\/.+\/1$/);
   await expect(page.locator('#page-image')).toHaveAttribute('data-quality', /^(low|high|low-fallback)$/);
   await page.waitForFunction(() => document.getElementById('annot-drawing')?.getAttribute('data-ready') === '1');
   const bookId = decodeURIComponent(page.url().match(/#\/doc\/([^/]+)/)![1]);

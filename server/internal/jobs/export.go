@@ -1053,7 +1053,7 @@ func buildBookmarks(nodes []model.OutlineNode, pageCount int) []pdfcpu.Bookmark 
 		if strings.TrimSpace(title) == "" {
 			title = "Untitled"
 		}
-		bm := pdfcpu.Bookmark{Title: title, PageFrom: page + 1}
+		bm := pdfcpu.Bookmark{Title: title, PageFrom: int(model.PageNumberFromIndex(model.PageIndex(page)))}
 		if len(n.Children) > 0 {
 			bm.Kids = buildBookmarks(n.Children, pageCount)
 		}

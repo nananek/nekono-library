@@ -137,21 +137,78 @@ type Session struct {
 	UserAgent string     `json:"user_agent"`
 }
 
-type Hit struct {
-	BookID      string  `json:"book_id"`
-	BookTitle   string  `json:"book_title"`
-	Page        int     `json:"page"`
-	Text        string  `json:"text"`
-	Snippet     string  `json:"snippet"`
-	MatchOffset int     `json:"match_offset"`
-	MatchLen    int     `json:"match_len"`
-	ViewerURL   string  `json:"viewer_url"`
-	Score       float64 `json:"score"`
-	WordBoxes   []Word  `json:"word_boxes,omitempty"`
-	FolderID    *string `json:"folder_id,omitempty"`
+// PageIndex is a zero-based page index used inside the server (DB pages.idx,
+// Go slices). PageNumber is the one-based page number exposed in URLs, API
+// paths/JSON, search results, and MCP tools.
+type PageIndex int
+type PageNumber int
+
+const (
+	MaxStoredPageIndex  = 1<<31 - 1
+	MaxStoredPageNumber = 1 << 31
+)
+
+func PageNumberFromIndex(index PageIndex) PageNumber {
+	if index < 0 {
+		return 1
+	}
+	maxInt := int(^uint(0) >> 1)
+	if int(index) >= maxInt {
+		return PageNumber(maxInt)
+	}
+	return PageNumber(index) + 1
 }
 
-func ViewerURL(bookID string, page int) string {
+func PageIndexFromNumber(number PageNumber) PageIndex {
+	if number <= 1 {
+		return 0
+	}
+	return PageIndex(number) - 1
+}
+
+// PageIndexFromNumberForStorage converts a public 1-based page number to the
+// zero-based index bound to PostgreSQL integer columns (pages.idx,
+// ops.page_idx), rejecting values whose index does not fit in int32.
+func PageIndexFromNumberForStorage(number PageNumber) (PageIndex, bool) {
+	n := int64(number)
+	if n < 1 || n > MaxStoredPageNumber {
+		return 0, false
+	}
+	return PageIndexFromNumber(number), true
+}
+
+func ClampPageNumber(number PageNumber, pageCount int) PageNumber {
+	if number < 1 {
+		return 1
+	}
+	if pageCount > 0 && int(number) > pageCount {
+		return PageNumber(pageCount)
+	}
+	return number
+}
+
+func ClampPageIndex(index PageIndex, pageCount int) PageIndex {
+	return PageIndexFromNumber(ClampPageNumber(PageNumberFromIndex(index), pageCount))
+}
+
+type Hit struct {
+	BookID      string     `json:"book_id"`
+	BookTitle   string     `json:"book_title"`
+	Page        PageNumber `json:"page"`
+	Text        string     `json:"text"`
+	Snippet     string     `json:"snippet"`
+	MatchOffset int        `json:"match_offset"`
+	MatchLen    int        `json:"match_len"`
+	ViewerURL   string     `json:"viewer_url"`
+	Score       float64    `json:"score"`
+	WordBoxes   []Word     `json:"word_boxes,omitempty"`
+	FolderID    *string    `json:"folder_id,omitempty"`
+}
+
+func ViewerURL(bookID string, page PageNumber) string {
+	if page < 1 {
+		page = 1
+	}
 	return fmt.Sprintf("#/doc/%s/%d", bookID, page)
 }
 

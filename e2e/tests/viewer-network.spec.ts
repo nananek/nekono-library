@@ -33,7 +33,7 @@ async function uploadPagesBook(page: Page, title: string, tag: string, fixture =
 
 async function openUploadedBook(page: Page) {
   await page.click('#up-open');
-  await page.waitForURL(/#\/doc\/.+\/0$/);
+  await page.waitForURL(/#\/doc\/.+\/1$/);
   const bookId = decodeURIComponent(page.url().match(/#\/doc\/([^/]+)/)![1]);
   await expect(page.locator('#page-image')).toHaveAttribute('data-quality', 'high', { timeout: 15_000 });
   await page.waitForFunction(() => document.getElementById('annot-drawing')?.getAttribute('data-ready') === '1');
@@ -61,7 +61,7 @@ async function jumpToFirstPage(page: Page) {
   await expect(page.locator('#page-input')).toHaveValue('1');
   const image = page.locator('#page-image');
   await expect(image).toHaveAttribute('data-quality', 'high', { timeout: 15_000 });
-  await expect(image).toHaveAttribute('data-high-src', /\/pages\/0\/image\?w=1600$/);
+  await expect(image).toHaveAttribute('data-high-src', /\/pages\/1\/image\?w=1600$/);
 }
 
 test('rapid page clicks only request the final high-res image and show cached low-res immediately', async ({ page }) => {
@@ -108,7 +108,7 @@ test('rapid page clicks only request the final high-res image and show cached lo
       }, clicks);
       await expect(page.locator('#page-indicator')).toHaveText(`${finalPage + 1} / 8`);
       await expect(page.locator('#page-input')).toHaveValue(String(finalPage + 1));
-      await expect.poll(() => new URL(page.url()).hash).toBe(`#/doc/${bookId}/${finalPage}`);
+      await expect.poll(() => new URL(page.url()).hash).toBe(`#/doc/${bookId}/${finalPage + 1}`);
       if (alreadyDecoded) {
         await expect(image).toHaveAttribute('data-quality', 'high');
         await expect.poll(() => highRequests.length).toBe(0);
@@ -119,7 +119,7 @@ test('rapid page clicks only request the final high-res image and show cached lo
         await expect.poll(() => highRequests.length).toBe(1);
         await page.waitForTimeout(120);
         expect(highRequests).toHaveLength(1);
-        expect(highRequests[0]).toContain(`/pages/${finalPage}/image?w=1600`);
+        expect(highRequests[0]).toContain(`/pages/${finalPage + 1}/image?w=1600`);
         expect(lowRequests).toEqual([]);
         decodedFinals.add(finalPage);
         releaseHigh();
@@ -129,7 +129,7 @@ test('rapid page clicks only request the final high-res image and show cached lo
       await page.unroute(highPattern, holdHigh);
     }
     await expect(image).toHaveAttribute('data-quality', 'high', { timeout: 15_000 });
-    await expect(image).toHaveAttribute('data-high-src', new RegExp(`/pages/${finalPage}/image\\?w=1600$`));
+    await expect(image).toHaveAttribute('data-high-src', new RegExp(`/pages/${finalPage + 1}/image\\?w=1600$`));
   }
   await page.request.delete(`${process.env.E2E_BASE_URL || 'http://localhost:8080'}/api/v1/books/${encodeURIComponent(bookId)}`);
 });
@@ -149,13 +149,13 @@ test('navigating away cancels an in-flight high-res fetch', async ({ page }) => 
   let releaseHeld!: () => void;
   const heldGate = new Promise<void>((resolve) => { releaseHeld = resolve; });
   let pageOneRequested = false;
-  const failedOne = page.waitForEvent('requestfailed', (req) => req.url().includes('/pages/1/image?w=1600'), { timeout: 10_000 });
+  const failedOne = page.waitForEvent('requestfailed', (req) => req.url().includes('/pages/2/image?w=1600'), { timeout: 10_000 });
   const holdPageOne = async (route: Route) => {
     pageOneRequested = true;
     await heldGate;
     await route.continue().catch(() => {});
   };
-  const pageOnePattern = new RegExp(`/books/${encodeURIComponent(bookId)}/pages/1/image\\?w=1600$`);
+  const pageOnePattern = new RegExp(`/books/${encodeURIComponent(bookId)}/pages/2/image\\?w=1600$`);
   await page.route(pageOnePattern, holdPageOne);
   try {
     await page.click('#next-btn');
@@ -165,9 +165,9 @@ test('navigating away cancels an in-flight high-res fetch', async ({ page }) => 
     await page.click('#next-btn');
     await expect(page.locator('#page-input')).toHaveValue('3');
     await expect(page.locator('#page-image')).toHaveAttribute('data-quality', 'high', { timeout: 15_000 });
-    await expect(page.locator('#page-image')).toHaveAttribute('data-high-src', /\/pages\/2\/image\?w=1600$/);
+    await expect(page.locator('#page-image')).toHaveAttribute('data-high-src', /\/pages\/3\/image\?w=1600$/);
     const failed = await failedOne;
-    expect(failed.url()).toContain('/pages/1/image?w=1600');
+    expect(failed.url()).toContain('/pages/2/image?w=1600');
   } finally {
     releaseHeld();
     await page.unroute(pageOnePattern, holdPageOne);
@@ -199,8 +199,8 @@ test('rapid next clicks under 500KB/s cancel skipped low-res fetches while backg
   let bookId = '';
   let imageLowPattern: RegExp | null = null;
   const isLowImage = (req: import('@playwright/test').Request) => imageLowPattern?.test(req.url()) || false;
-  const highSuffix = () => `/books/${encodeURIComponent(bookId)}/pages/19/image?w=1600`;
-  const lowSuffix = () => `/books/${encodeURIComponent(bookId)}/pages/19/image?w=450`;
+  const highSuffix = () => `/books/${encodeURIComponent(bookId)}/pages/20/image?w=1600`;
+  const lowSuffix = () => `/books/${encodeURIComponent(bookId)}/pages/20/image?w=450`;
   const activeLow = new Set<import('@playwright/test').Request>();
   let peakLow = 0;
   const finishedLow = new Set<string>();
@@ -234,7 +234,7 @@ test('rapid next clicks under 500KB/s cancel skipped low-res fetches while backg
     const backgroundStarted = page.waitForRequest((req) => {
       if (!isLowImage(req)) return false;
       const match = req.url().match(/\/pages\/(\d+)\/image\?w=450$/);
-      return !!match && Number(match[1]) >= 3;
+      return !!match && Number(match[1]) >= 4;
     }, { timeout: 15_000 });
     await backgroundStarted;
 
@@ -254,7 +254,7 @@ test('rapid next clicks under 500KB/s cancel skipped low-res fetches while backg
     await expect(page.locator('#page-loading')).toBeHidden({ timeout: 30_000 });
     const image = page.locator('#page-image');
     await expect(image).toHaveAttribute('data-quality', 'high', { timeout: 40_000 });
-    await expect(image).toHaveAttribute('data-high-src', /\/pages\/19\/image\?w=1600$/);
+    await expect(image).toHaveAttribute('data-high-src', /\/pages\/20\/image\?w=1600$/);
     await expect.poll(() => image.evaluate((el: HTMLImageElement) => el.naturalWidth), { timeout: 15_000 }).toBeGreaterThanOrEqual(1590);
     await expect.poll(() => [...finishedLow].some((url) => url.endsWith(lowSuffix())), { timeout: 15_000 }).toBe(true);
     await expect.poll(() => [...finishedHigh].some((url) => url.endsWith(highSuffix())), { timeout: 15_000 }).toBe(true);
@@ -292,8 +292,8 @@ test('rapid next clicks at full speed with background caching bound render queue
   }
   const bookId = await openUploadedBook(page);
   const imagePath = new RegExp(`/books/${encodeURIComponent(bookId)}/pages/(\\d+)/image\\?w=(450|1600)$`);
-  const lowSuffix = `/books/${encodeURIComponent(bookId)}/pages/19/image?w=450`;
-  const highSuffix = `/books/${encodeURIComponent(bookId)}/pages/19/image?w=1600`;
+  const lowSuffix = `/books/${encodeURIComponent(bookId)}/pages/20/image?w=450`;
+  const highSuffix = `/books/${encodeURIComponent(bookId)}/pages/20/image?w=1600`;
   const active = new Set<import('@playwright/test').Request>();
   const activeHigh = new Set<import('@playwright/test').Request>();
   let peakLow = 0;
@@ -366,7 +366,7 @@ test('rapid next clicks at full speed with background caching bound render queue
     const backgroundStarted = page.waitForRequest((req) => {
       if (!isLow(req)) return false;
       const match = req.url().match(/\/pages\/(\d+)\/image\?w=450$/);
-      return !!match && Number(match[1]) >= 3;
+      return !!match && Number(match[1]) >= 4;
     }, { timeout: 10_000 });
     await backgroundStarted;
     const clickStart = Date.now();
@@ -382,7 +382,7 @@ test('rapid next clicks at full speed with background caching bound render queue
     await expect(page.locator('#page-loading')).toBeHidden({ timeout: 20_000 });
     const image = page.locator('#page-image');
     await expect(image).toHaveAttribute('data-quality', 'high', { timeout: 20_000 });
-    await expect(image).toHaveAttribute('data-high-src', /\/pages\/19\/image\?w=1600$/);
+    await expect(image).toHaveAttribute('data-high-src', /\/pages\/20\/image\?w=1600$/);
     const finalShownMs = Date.now() - clickStart;
     await expect.poll(() => image.evaluate((el: HTMLImageElement) => el.naturalWidth), { timeout: 10_000 }).toBeGreaterThanOrEqual(1590);
     await expect.poll(() => [...finishedLow].some((url) => url.endsWith(lowSuffix)), { timeout: 10_000 }).toBe(true);
@@ -395,8 +395,8 @@ test('rapid next clicks at full speed with background caching bound render queue
     expect(peakHigh).toBeLessThanOrEqual(2);
     expect(finalShownMs).toBeLessThan(15_000);
 
-    const finalLow = [...timings].reverse().find((t) => t.page === 19 && t.width === 450);
-    const finalHigh = [...timings].reverse().find((t) => t.page === 19 && t.width === 1600);
+    const finalLow = [...timings].reverse().find((t) => t.page === 20 && t.width === 450);
+    const finalHigh = [...timings].reverse().find((t) => t.page === 20 && t.width === 1600);
     expect(finalLow).toBeTruthy();
     expect(finalHigh).toBeTruthy();
     expect(finalLow!.render).toBeGreaterThan(0);
@@ -451,10 +451,10 @@ test('slow 500KB/s network still reaches the final page and only requests its hi
     await expect(page.locator('#page-indicator')).toHaveText('8 / 8');
     await expect(page.locator('#page-input')).toHaveValue('8');
     await expect(page.locator('#page-image')).toHaveAttribute('data-quality', 'high', { timeout: 30_000 });
-    await expect(page.locator('#page-image')).toHaveAttribute('data-high-src', /\/pages\/7\/image\?w=1600$/);
+    await expect(page.locator('#page-image')).toHaveAttribute('data-high-src', /\/pages\/8\/image\?w=1600$/);
     await page.waitForTimeout(250);
     expect(highRequests).toHaveLength(1);
-    expect(highRequests[0]).toContain('/pages/7/image?w=1600');
+    expect(highRequests[0]).toContain('/pages/8/image?w=1600');
   } finally {
     await cdp.send('Network.emulateNetworkConditions', {
       offline: false,

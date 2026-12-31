@@ -28,7 +28,7 @@ async function uploadBook(page: Page, title: string) {
   await page.click('#up-start');
   await expect(page.locator('#up-status')).toContainText('取り込み完了', { timeout: 90_000 });
   await page.click('#up-open');
-  await page.waitForURL(/#\/doc\/.+\/0$/);
+  await page.waitForURL(/#\/doc\/.+\/1$/);
   await expect(page.locator('#page-image')).toHaveAttribute('data-quality', 'high', { timeout: 15_000 });
   const bookId = decodeURIComponent(page.url().match(/#\/doc\/([^/]+)/)![1]);
   await page.click('#close-viewer');
@@ -179,7 +179,7 @@ test('library, settings tabs, modals, viewer, and notifications fit at 320/360/3
 
     // Viewer
     await card.locator('.book-card-link').click();
-    await page.waitForURL(new RegExp(`#/doc/${bookId}/0$`));
+    await page.waitForURL(new RegExp(`#/doc/${bookId}/1$`));
     await expect(page.locator('#page-image')).toHaveAttribute('data-quality', /^(low|high|low-fallback)$/);
     await checkNoHorizontalOverflow(page, `viewer ${tag}`);
     await expectRectsInsideViewport(page, ['#close-viewer', '#notification-button', '#page-stage', '#viewer-toolrow', '.viewer-pagebar'], `viewer ${tag}`);

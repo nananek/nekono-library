@@ -138,11 +138,11 @@ Web フォントの Noto Sans JP・Noto Serif JP・M PLUS Rounded 1c は git に
 | `GET /api/v1/devices` | 登録済み端末の一覧 |
 | `POST /api/v1/books/{id}/ops` | 操作を1件または配列で追記する（認証必須、1リクエスト最大1000件・16MiB） |
 | `GET /api/v1/books/{id}/changes?since=<cursor>&limit=` | カーソルより後の操作ログを返す。`limit` は既定200・最大1000 |
-| `GET /api/v1/books/{id}/pages/{n}` | ページ情報と、`elements` テーブルの現在状態から作った注釈スナップショット。クライアント同期用に `element_lww`（削除済み要素を含む要素ごとの現在の LWW メタデータ）と `annotation_cursor`（スナップショット取得前の最新操作カーソル）も返す |
+| `GET /api/v1/books/{id}/pages/{n}` | `{n}` は1始まりのページ番号。ページ情報と、`elements` テーブルの現在状態から作った注釈スナップショット。クライアント同期用に `element_lww`（削除済み要素を含む要素ごとの現在の LWW メタデータ）と `annotation_cursor`（スナップショット取得前の最新操作カーソル）も返す |
 | `POST /api/v1/books/{id}/assets` | 画像注釈用の PNG/JPEG/WebP を最大 20MiB で受け付け、デコード検証して `assets/<sha256>` に保存する。`{attachment, width_px, height_px, content_type}` を返す |
 | `GET /api/v1/books/{id}/assets/{sha256}` | 保存済み画像アセットを認証付きで配信する。`Content-Type` と `Cache-Control: private, max-age=31536000, immutable` を返す |
 
-端末 ID は 1〜64 文字の `[A-Za-z0-9][A-Za-z0-9._:-]*` です。操作の `device_id` は事前に登録済みでなければ拒否します。操作は `{op_id, page_idx, elem_id, kind, element?, lww: {counter, hash}, device_id}` で、`kind` は `upsert` または `delete` です。`delete` では `element` を省略するか `null` にします。1件のリクエストに不正な操作や要素が含まれる場合は、バッチ全体を拒否して何も追記しません。
+端末 ID は 1〜64 文字の `[A-Za-z0-9][A-Za-z0-9._:-]*` です。操作の `device_id` は事前に登録済みでなければ拒否します。操作は `{op_id, page_idx, elem_id, kind, element?, lww: {counter, hash}, device_id}`（`page_idx` は1始まりのページ番号）で、`kind` は `upsert` または `delete` です。`delete` では `element` を省略するか `null` にします。1件のリクエストに不正な操作や要素が含まれる場合は、バッチ全体を拒否して何も追記しません。
 
 `op_id` は冪等キーです。同じ内容の再送は新しい操作を追記せず `duplicate` と元の `cursor` を返し、同じ `op_id` に違う内容を送ると `409 op_conflict` になります。新規操作は必ず `ops` に追記し、要素単位の LWW を `(counter, hash, device_id)` の順で比較します。勝った場合は `elements` を更新して `status: "applied"`、負けた場合は `elements` を変えずに `status: "stale"` と現在の勝者 `winner` を返します。同一 `(counter, hash, device_id)` は勝敗なしとして `stale` です。要素の書き込みは書籍単位の行ロックとトランザクションで直列化します。
 
@@ -156,7 +156,7 @@ Web フォントの Noto Sans JP・Noto Serif JP・M PLUS Rounded 1c は git に
 }
 ```
 
-`GET /changes` は `{"book_id","ops","next_cursor","has_more"}` を返します。各操作には `cursor`, `op_id`, `page_idx`, `elem_id`, `kind`, `lww`, `device_id`, `ts` が入り、`upsert` では正規化済みの `element` も入ります。古い操作も操作ログとして返すため、クライアントは受け取った順に LWW を適用します。ページの `elements` スナップショットは現在状態、`element_lww` は削除済み要素を含む現在の LWW、`annotation_cursor` はそのスナップショットに対応するカーソルです。削除済みの要素はスナップショットに含まれず、古い upsert が後から来ても LWW で復活しません。
+`GET /changes` は `{"book_id","ops","next_cursor","has_more"}` を返します。各操作には `cursor`, `op_id`, `page_idx`（1始まりのページ番号）, `elem_id`, `kind`, `lww`, `device_id`, `ts` が入り、`upsert` では正規化済みの `element` も入ります。古い操作も操作ログとして返すため、クライアントは受け取った順に LWW を適用します。ページの `elements` スナップショットは現在状態、`element_lww` は削除済み要素を含む現在の LWW、`annotation_cursor` はそのスナップショットに対応するカーソルです。削除済みの要素はスナップショットに含まれず、古い upsert が後から来ても LWW で復活しません。
 
 ## テスト
 

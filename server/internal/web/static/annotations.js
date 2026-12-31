@@ -143,7 +143,21 @@ function persistStylusDetected() {
   try { sessionStorage.setItem(STYLUS_DETECTED_KEY, '1'); } catch { /* storage can be unavailable */ }
 }
 
-export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements, onDataChanged, initialTool, onToolChange, onSwipePage }) {
+export function isEditableTarget(target) {
+  const el = target?.nodeType === 1 ? target : target?.parentElement;
+  if (!el || typeof el.closest !== 'function') return false;
+  if (el.isContentEditable) return true;
+  if (el.closest('input, textarea, select')) return true;
+  const host = el.closest('[contenteditable]');
+  if (!host) return false;
+  const value = host.getAttribute('contenteditable');
+  return value === null || String(value).trim().toLowerCase() !== 'false';
+}
+
+export function initAnnotationEditor({
+  api, bookId, pageIdx, pageData, elements, onDataChanged, initialTool, onToolChange, onSwipePage,
+  pageNumberFromIndex, pageIndexFromNumber,
+}) {
   const $ = (id) => document.getElementById(id);
   const notifyDataChanged = () => {
     try { onDataChanged?.(); } catch { /* ignore callback errors */ }
@@ -1081,7 +1095,7 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
   function enqueueOp(kind, elemId, element) {
     const op = {
       op_id: newUuid(),
-      page_idx: pageIdx,
+      page_idx: pageNumberFromIndex(pageIdx),
       elem_id: elemId,
       kind,
       lww: { counter: nextCounter(), hash: '' },
@@ -1322,7 +1336,7 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
           if (!wins) continue;
           editor.serverLww.set(op.elem_id, { ...lww, deleted: op.kind === 'delete' });
           editor.stateVersion += 1;
-          if (op.page_idx !== pageIdx) continue;
+          if (pageIndexFromNumber(op.page_idx) !== pageIdx) continue;
           if (op.kind === 'upsert' && op.element) {
             editor.elements.set(op.elem_id, clone(op.element));
             changedPage = true;
@@ -1358,7 +1372,7 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
     if (!force && (editor.active || editor.textEditing || editor.pendingOps.length)) return;
     editor.refreshingSnapshot = true;
     try {
-      const data = await api(`/api/v1/books/${encodeURIComponent(bookId)}/pages/${pageIdx}`);
+      const data = await api(`/api/v1/books/${encodeURIComponent(bookId)}/pages/${pageNumberFromIndex(pageIdx)}`);
       if (editor.destroyed) return;
       if (!force && (editor.active || editor.textEditing || editor.pendingOps.length)) return;
       const next = new Map((data.elements || []).filter((el) => el && el.id).map((el) => [el.id, el]));
@@ -1539,14 +1553,6 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
     return true;
   }
 
-  function isEditablePasteTarget(target) {
-    if (!target || typeof target.closest !== 'function') return false;
-    const tag = String(target.tagName || '').toUpperCase();
-    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
-    if (target.isContentEditable) return true;
-    return !!target.closest('[contenteditable="true"], [contenteditable=""]');
-  }
-
   async function pasteFromClipboardButton() {
     const readTypes = ['image/png', 'image/jpeg', 'image/webp'];
     const images = [];
@@ -1589,7 +1595,7 @@ export function initAnnotationEditor({ api, bookId, pageIdx, pageData, elements,
   }
 
   function handlePasteEvent(ev) {
-    if (isEditablePasteTarget(ev.target)) return;
+    if (isEditableTarget(ev.target)) return;
     const clipboard = ev.clipboardData;
     if (!clipboard) return;
     const files = [];
