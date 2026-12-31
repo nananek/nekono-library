@@ -29,7 +29,7 @@ async function uploadAndOpen(page: Page, title: string) {
   await page.locator('#up-start').tap();
   await expect(page.locator('#up-status')).toContainText('取り込み完了', { timeout: 90_000 });
   await page.locator('#up-open').tap();
-  await page.waitForURL(/#\/doc\/.+\/0$/);
+  await page.waitForURL(/#\/doc\/.+\/1$/);
   await expect(page.locator('#page-image')).toHaveAttribute('data-quality', 'high', { timeout: 15_000 });
   await page.waitForFunction(() => document.getElementById('annot-drawing')?.getAttribute('data-ready') === '1');
   return decodeURIComponent(page.url().match(/#\/doc\/([^/]+)/)![1]);
@@ -283,7 +283,7 @@ test.describe('Pixel 10a landscape', () => {
     expect(info.bottom).toBeLessThanOrEqual(info.vh + 1);
     expect(info.allReachable).toBe(true);
     await page.locator('#book-context-menu [data-action="open"]').tap();
-    await page.waitForURL(new RegExp(`#/doc/${bookId}/0$`));
+    await page.waitForURL(new RegExp(`#/doc/${bookId}/1$`));
     await page.locator('#close-viewer').tap();
     await deleteBook(page, bookId);
   });

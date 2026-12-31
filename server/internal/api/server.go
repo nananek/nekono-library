@@ -590,11 +590,12 @@ func (s *Server) handleDeleteBook(w http.ResponseWriter, r *http.Request, _ mode
 }
 
 func (s *Server) handleGetPage(w http.ResponseWriter, r *http.Request, _ model.Session) {
-	idx, err := strconv.Atoi(r.PathValue("n"))
-	if err != nil || idx < 0 {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid page index")
+	number, err := strconv.Atoi(r.PathValue("n"))
+	if err != nil || model.PageNumber(number) < 1 {
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid page number")
 		return
 	}
+	idx := int(model.PageIndexFromNumber(model.PageNumber(number)))
 	p, err := s.store.GetPage(r.Context(), r.PathValue("id"), idx)
 	if err != nil {
 		if errors.Is(err, db.ErrNotFound) {
@@ -631,13 +632,35 @@ func (s *Server) handleGetPage(w http.ResponseWriter, r *http.Request, _ model.S
 	if lww == nil {
 		lww = map[string]model.OpWinner{}
 	}
+	pageNumber := model.PageNumberFromIndex(model.PageIndex(p.Idx))
 	writeJSON(w, http.StatusOK, map[string]any{
-		"book_id": p.BookID, "idx": p.Idx, "page": p.Idx,
+		"book_id": p.BookID, "idx": pageNumber, "page": pageNumber,
 		"width_pt": p.WidthPt, "height_pt": p.HeightPt,
 		"text": p.Text, "text_source": p.TextSource, "text_revision": p.TextRevision,
 		"words": p.Words, "bg_ref": json.RawMessage(p.BgRef),
 		"elements": elements, "element_lww": lww, "annotation_cursor": cursor,
 	})
+}
+
+type outlineNodeResponse struct {
+	ID       string                `json:"id"`
+	ParentID *string               `json:"parent_id"`
+	Title    string                `json:"title"`
+	PageIdx  model.PageNumber      `json:"page_idx"`
+	SortKey  string                `json:"sort_key"`
+	Children []outlineNodeResponse `json:"children,omitempty"`
+}
+
+func outlineResponses(nodes []model.OutlineNode) []outlineNodeResponse {
+	out := make([]outlineNodeResponse, 0, len(nodes))
+	for _, n := range nodes {
+		out = append(out, outlineNodeResponse{
+			ID: n.ID, ParentID: n.ParentID, Title: n.Title,
+			PageIdx: model.PageNumberFromIndex(model.PageIndex(n.PageIdx)),
+			SortKey: n.SortKey, Children: outlineResponses(n.Children),
+		})
+	}
+	return out
 }
 
 func (s *Server) handleGetOutline(w http.ResponseWriter, r *http.Request, _ model.Session) {
@@ -649,7 +672,7 @@ func (s *Server) handleGetOutline(w http.ResponseWriter, r *http.Request, _ mode
 	if nodes == nil {
 		nodes = []model.OutlineNode{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"outline": nodes})
+	writeJSON(w, http.StatusOK, map[string]any{"outline": outlineResponses(nodes)})
 }
 
 func (s *Server) handleListFolders(w http.ResponseWriter, r *http.Request, _ model.Session) {
@@ -1395,11 +1418,12 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request, _ model.Se
 func (s *Server) handlePageImage(w http.ResponseWriter, r *http.Request, _ model.Session) {
 	started := time.Now()
 	bookID := r.PathValue("id")
-	idx, err := strconv.Atoi(r.PathValue("n"))
-	if err != nil || idx < 0 {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid page index")
+	number, err := strconv.Atoi(r.PathValue("n"))
+	if err != nil || model.PageNumber(number) < 1 {
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid page number")
 		return
 	}
+	idx := int(model.PageIndexFromNumber(model.PageNumber(number)))
 	wPx := 1200
 	if v := r.URL.Query().Get("w"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {

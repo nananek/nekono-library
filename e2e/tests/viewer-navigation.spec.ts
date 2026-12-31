@@ -38,7 +38,7 @@ async function waitPageHigh(page: Page, zeroBasedPage: number) {
   await expect(page.locator('#page-input')).toHaveValue(String(zeroBasedPage + 1));
   const image = page.locator('#page-image');
   await expect(image).toHaveAttribute('data-quality', 'high', { timeout: 15_000 });
-  await expect(image).toHaveAttribute('data-high-src', new RegExp(`/pages/${zeroBasedPage}/image\\?w=1600$`));
+  await expect(image).toHaveAttribute('data-high-src', new RegExp(`/pages/${zeroBasedPage + 1}/image\\?w=1600$`));
   await expect(image).toHaveAttribute('src', /^blob:/);
   await expect.poll(() => image.evaluate((el: HTMLImageElement) => el.naturalWidth)).toBeGreaterThanOrEqual(1590);
   await waitViewerReady(page);
@@ -82,7 +82,7 @@ test('parallel prefetch, hand tool lifecycle, rapid next/prev navigation with an
   const prefetchGate = new Promise<void>((resolve) => { releasePrefetch = resolve; });
   const seenPrefetchImages = new Set<string>();
   const pendingRoutes = new Set<Promise<void>>();
-  const heldPrefetchPattern = /\/api\/v1\/books\/[^/]+\/pages\/([1-4])\/image\?w=(450|1600)$/;
+  const heldPrefetchPattern = /\/api\/v1\/books\/[^/]+\/pages\/([2-5])\/image\?w=(450|1600)$/;
   const holdPrefetch = (route: Route) => {
     seenPrefetchImages.add(route.request().url());
     const pending = (async () => {
@@ -101,15 +101,15 @@ test('parallel prefetch, hand tool lifecycle, rapid next/prev navigation with an
   await page.route(heldPrefetchPattern, holdPrefetch);
   try {
     await page.click('#up-open');
-    await page.waitForURL(/#\/doc\/.+\/0$/);
+    await page.waitForURL(/#\/doc\/.+\/1$/);
     await waitPageHigh(page, 0);
     await expect.poll(() => [...seenPrefetchImages].filter((url) => url.endsWith('w=450')).length).toBeGreaterThanOrEqual(2);
     const lowUrls = [...seenPrefetchImages].filter((url) => url.endsWith('w=450'));
-    expect(lowUrls.some((url) => url.includes('/pages/1/image'))).toBe(true);
     expect(lowUrls.some((url) => url.includes('/pages/2/image'))).toBe(true);
+    expect(lowUrls.some((url) => url.includes('/pages/3/image'))).toBe(true);
     await page.waitForTimeout(300);
     expect([...seenPrefetchImages].filter((url) => url.endsWith('w=1600'))).toEqual([]);
-    await expect.poll(() => ['1', '2'].every((n) => seenPageData.has(n))).toBe(true);
+    await expect.poll(() => ['2', '3'].every((n) => seenPageData.has(n))).toBe(true);
   } finally {
     releasePrefetch();
     await Promise.allSettled([...pendingRoutes]);
@@ -144,7 +144,7 @@ test('parallel prefetch, hand tool lifecycle, rapid next/prev navigation with an
   await page.click('#close-viewer');
   await expect(page.locator('#upload-button')).toBeVisible();
   await page.locator(`.book-card[data-book-id="${bookId}"] .book-card-link`).click();
-  await page.waitForURL(new RegExp(`#/doc/${bookId}/0$`));
+  await page.waitForURL(new RegExp(`#/doc/${bookId}/1$`));
   await waitPageHigh(page, 0);
   await expect(toolbar).toHaveAttribute('data-active-tool', 'hand');
   await expect(page.locator('button[data-tool="hand"]')).toHaveAttribute('aria-pressed', 'true');
@@ -161,7 +161,7 @@ test('parallel prefetch, hand tool lifecycle, rapid next/prev navigation with an
   let releaseNavHigh!: () => void;
   const navLowGate = new Promise<void>((resolve) => { releaseNavLow = resolve; });
   const navHighGate = new Promise<void>((resolve) => { releaseNavHigh = resolve; });
-  const navImagePattern = /\/api\/v1\/books\/[^/]+\/pages\/1\/image\?w=(450|1600)$/;
+  const navImagePattern = /\/api\/v1\/books\/[^/]+\/pages\/2\/image\?w=(450|1600)$/;
   const holdNavImages = async (route: Route) => {
     if (route.request().url().endsWith('w=450')) await navLowGate;
     else await navHighGate;
@@ -172,12 +172,12 @@ test('parallel prefetch, hand tool lifecycle, rapid next/prev navigation with an
   await expect(page.locator('#page-loading')).toBeVisible({ timeout: 5_000 });
   await expect(page.locator('#page-input')).toHaveValue('1');
   await expect(page.locator('#page-indicator')).toHaveText('1 / 8');
-  await expect.poll(() => new URL(page.url()).hash).toBe(`#/doc/${bookId}/0`);
+  await expect.poll(() => new URL(page.url()).hash).toBe(`#/doc/${bookId}/1`);
   releaseNavLow();
   releaseNavHigh();
   await expect(page.locator('#page-input')).toHaveValue('2');
   await expect(page.locator('#page-indicator')).toHaveText('2 / 8');
-  await expect.poll(() => new URL(page.url()).hash).toBe(`#/doc/${bookId}/1`);
+  await expect.poll(() => new URL(page.url()).hash).toBe(`#/doc/${bookId}/2`);
   await waitPageHigh(page, 1);
   await page.unroute(navImagePattern, holdNavImages);
   await page.click('#prev-btn');
@@ -191,7 +191,7 @@ test('parallel prefetch, hand tool lifecycle, rapid next/prev navigation with an
     for (let i = 0; i < 7; i++) btn.click();
   });
   await expect(page.locator('#page-indicator')).toHaveText('8 / 8');
-  await page.waitForURL(new RegExp(`#/doc/${bookId}/7$`));
+  await page.waitForURL(new RegExp(`#/doc/${bookId}/8$`));
   await waitPageHigh(page, 7);
   await expect(page.locator('#page-input')).toHaveValue('8');
 
@@ -214,7 +214,7 @@ test('parallel prefetch, hand tool lifecycle, rapid next/prev navigation with an
     for (let i = 0; i < 7; i++) btn.click();
   });
   await expect(page.locator('#page-indicator')).toHaveText('1 / 8');
-  await page.waitForURL(new RegExp(`#/doc/${bookId}/0$`));
+  await page.waitForURL(new RegExp(`#/doc/${bookId}/1$`));
   await waitPageHigh(page, 0);
   await expect(page.locator('#page-input')).toHaveValue('1');
   await expect(page.locator('#annot-count')).toHaveAttribute('data-count', '0');
@@ -225,12 +225,12 @@ test('parallel prefetch, hand tool lifecycle, rapid next/prev navigation with an
     for (let i = 0; i < 7; i++) btn.click();
   });
   await expect(page.locator('#page-indicator')).toHaveText('8 / 8');
-  await page.waitForURL(new RegExp(`#/doc/${bookId}/7$`));
+  await page.waitForURL(new RegExp(`#/doc/${bookId}/8$`));
   await waitPageHigh(page, 7);
   await expect(page.locator('#page-input')).toHaveValue('8');
   await expect(page.locator('#annot-count')).toHaveAttribute('data-count', '1');
 
-  const snapshotResp = await page.request.get(`${BASE_URL}/api/v1/books/${bookId}/pages/7`);
+  const snapshotResp = await page.request.get(`${BASE_URL}/api/v1/books/${bookId}/pages/8`);
   expect(snapshotResp.status()).toBe(200);
   const snapshot = await snapshotResp.json();
   const textElements = snapshot.elements.filter((el: any) => el.type === 'text');

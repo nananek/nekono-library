@@ -33,7 +33,7 @@ async function uploadBook(page: Page, filePath: string, title: string, tag: stri
   await expect(page.locator('#up-open')).toBeVisible();
   if (!open) return null;
   await page.click('#up-open');
-  await page.waitForURL(/#\/doc\/.+\/0$/);
+  await page.waitForURL(/#\/doc\/.+\/1$/);
   const bookId = decodeURIComponent(page.url().match(/#\/doc\/([^/]+)/)![1]);
   await page.waitForFunction(() => document.getElementById('annot-drawing')?.getAttribute('data-ready') === '1');
   return bookId;
@@ -159,7 +159,7 @@ test('viewer releases Blob object URLs when closing', async ({ page }) => {
   await page.reload();
   await expect(page.locator('#upload-button')).toBeVisible();
   await page.locator(`.book-card[data-book-id="${bookId}"] .book-card-link`).click();
-  await page.waitForURL(new RegExp(`#/doc/${bookId}/0$`));
+  await page.waitForURL(new RegExp(`#/doc/${bookId}/1$`));
   await expect(page.locator('#page-image')).toHaveAttribute('data-quality', /^(low|low-fallback)$/);
   await expect.poll(() => page.locator('#page-image').evaluate((el: HTMLImageElement) => el.naturalWidth)).toBe(450);
   await expect.poll(() => page.evaluate(() => (window as any).__activeBlobUrls.size)).toBeGreaterThan(0);
@@ -308,7 +308,7 @@ test('settings benchmark measures API RTT, 1MiB payload range, and reference ima
     await new Promise((resolve) => setTimeout(resolve, 25));
     await route.continue();
   });
-  await page.route(/\/api\/v1\/books\/[^/]+\/pages\/0\/image\?w=400&_=/, async (route) => {
+  await page.route(/\/api\/v1\/books\/[^/]+\/pages\/1\/image\?w=400&_=/, async (route) => {
     imageRequests.push(route.request().url());
     await new Promise((resolve) => setTimeout(resolve, 60));
     await route.continue();
@@ -352,7 +352,7 @@ test('settings benchmark measures API RTT, 1MiB payload range, and reference ima
   expect(payloadRequests.length).toBe(3);
   for (const url of payloadRequests) expect(url).toMatch(/bytes=1048576&_=\d+-/);
   expect(imageRequests.length).toBe(1);
-  expect(imageRequests[0]).toContain('w=400&_=');
+  expect(imageRequests[0]).toContain('/pages/1/image?w=400&_=');
 
   await deleteBookViaApi(page, bookId);
 });
@@ -455,8 +455,8 @@ test('low/high local cache, offline reload, cache tab actions, and logout persis
   await expect(highItem.locator('[data-notification-status]')).toHaveText('完了');
   await page.keyboard.press('Escape');
   await expect(highPanel).toBeHidden();
-  expect(highRequests.some((url) => url.includes('/pages/0/image?w=1600'))).toBe(true);
   expect(highRequests.some((url) => url.includes('/pages/1/image?w=1600'))).toBe(true);
+  expect(highRequests.some((url) => url.includes('/pages/2/image?w=1600'))).toBe(true);
   page.off('request', trackHighRequests);
   const bothConsistency = await cacheConsistency(page);
   expect(bothConsistency.match).toBe(true);
@@ -465,7 +465,7 @@ test('low/high local cache, offline reload, cache tab actions, and logout persis
   // With high-res cached, blocked image APIs still show the high-res page from cache.
   await page.route(blockImages, abortImages);
   await card.locator('.book-card-link').click();
-  await page.waitForURL(new RegExp(`#/doc/${bookId}/0$`));
+  await page.waitForURL(new RegExp(`#/doc/${bookId}/1$`));
   await expect(page.locator('#page-image')).toHaveAttribute('data-quality', 'high', { timeout: 15_000 });
   await expect.poll(() => page.locator('#page-image').evaluate((el: HTMLImageElement) => el.naturalWidth)).toBeGreaterThanOrEqual(1590);
   await page.click('#next-btn');
@@ -501,7 +501,7 @@ test('low/high local cache, offline reload, cache tab actions, and logout persis
 
   // Re-cache low-res, then verify logout does not automatically delete local cache.
   await page.locator(`.book-card[data-book-id="${bookId}"] .book-card-link`).click();
-  await page.waitForURL(new RegExp(`#/doc/${bookId}/0$`));
+  await page.waitForURL(new RegExp(`#/doc/${bookId}/1$`));
   await waitCachedCount(page, bookId, 'low', 2);
   await closeViewer(page);
   await page.click('#logout');
@@ -682,7 +682,7 @@ test('notification center tracks cache progress across navigation and dismisses 
 
   // Navigate from library to viewer while the job is running; the viewer header keeps the notification entry.
   await card.locator('.book-card-link').click();
-  await page.waitForURL(new RegExp(`#/doc/${bookId}/0$`));
+  await page.waitForURL(new RegExp(`#/doc/${bookId}/1$`));
   await expect(page.locator('#notification-button')).toBeVisible();
   await expect(page.locator('#page-image')).toHaveAttribute('data-quality', 'high', { timeout: 15_000 });
   await expect(page.locator('#notification-button [data-notification-badge]')).toBeVisible({ timeout: 2_000 });
@@ -754,7 +754,7 @@ test('already cached books do not accumulate duplicate cache notifications on re
 
   const card = page.locator(`.book-card[data-book-id="${bookId}"]`);
   await card.locator('.book-card-link').click();
-  await page.waitForURL(new RegExp(`#/doc/${bookId}/0$`));
+  await page.waitForURL(new RegExp(`#/doc/${bookId}/1$`));
   await expect(page.locator('#page-image')).toHaveAttribute('data-quality', /^(low|high|low-fallback)$/);
   await page.click('#next-btn');
   await expect(page.locator('#page-input')).toHaveValue('2');
@@ -786,7 +786,7 @@ test('legacy PDF error screen delete also clears local page cache', async ({ pag
   await waitCachedCount(page, bookId, 'low', 2);
   await closeViewer(page);
 
-  const pagePattern = new RegExp(`/api/v1/books/${bookId}/pages/0$`);
+  const pagePattern = new RegExp(`/api/v1/books/${bookId}/pages/1$`);
   const fulfillLegacy = async (route: Route) => {
     if (route.request().method() === 'GET') {
       await route.fulfill({
@@ -800,7 +800,7 @@ test('legacy PDF error screen delete also clears local page cache', async ({ pag
   };
   await page.route(pagePattern, fulfillLegacy);
   await page.locator(`.book-card[data-book-id="${bookId}"] .book-card-link`).click();
-  await page.waitForURL(new RegExp(`#/doc/${bookId}/0$`));
+  await page.waitForURL(new RegExp(`#/doc/${bookId}/1$`));
   await expect(page.locator('#legacy-delete-book')).toBeVisible();
   await expect(page.locator('.legacy-viewer-message')).toContainText('旧形式の本です。削除して取り込み直してください');
   await page.click('#legacy-delete-book');

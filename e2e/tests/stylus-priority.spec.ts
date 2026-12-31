@@ -28,7 +28,7 @@ async function uploadBook(page: Page, title: string) {
   await page.click('#up-start');
   await expect(page.locator('#up-status')).toContainText('取り込み完了', { timeout: 90_000 });
   await page.click('#up-open');
-  await page.waitForURL(/#\/doc\/.+\/0$/);
+  await page.waitForURL(/#\/doc\/.+\/1$/);
   await expect(page.locator('#page-image')).toHaveAttribute('data-quality', 'high', { timeout: 15_000 });
   await page.waitForFunction(() => document.getElementById('annot-drawing')?.getAttribute('data-ready') === '1');
   return decodeURIComponent(page.url().match(/#\/doc\/([^/]+)/)![1]);
@@ -238,7 +238,7 @@ test('stylus priority blocks touch drawing after pen input while keeping hand ge
   await page.click('#settings-back');
   await expect(page.locator('#upload-button')).toBeVisible();
   await page.locator(`.book-card[data-book-id="${bookId}"] .book-card-link`).click();
-  await page.waitForURL(new RegExp(`#/doc/${bookId}/0$`));
+  await page.waitForURL(new RegExp(`#/doc/${bookId}/1$`));
   await page.waitForFunction(() => document.getElementById('annot-drawing')?.getAttribute('data-ready') === '1');
   await expect(count).toHaveAttribute('data-count', '3');
   await page.click('button[data-tool="pen"]');
@@ -334,7 +334,7 @@ test('stale palm touches do not block single-finger hand gestures and two-finger
   }
   await dispatchPointer(page, 'pointerup', { pointerType: 'touch', pointerId: 910, ...p(0.25, 0.5) });
   await expect(page.locator('#page-input')).toHaveValue('2', { timeout: 10_000 });
-  await expect(page.locator('#page-image')).toHaveAttribute('data-high-src', /\/pages\/1\/image\?w=1600$/, { timeout: 15_000 });
+  await expect(page.locator('#page-image')).toHaveAttribute('data-high-src', /\/pages\/2\/image\?w=1600$/, { timeout: 15_000 });
 
   // Two-finger pinch still zooms.
   await page.click('#zoom-fit-btn');

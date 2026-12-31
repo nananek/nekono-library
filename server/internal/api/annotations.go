@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -163,8 +164,8 @@ func parseOp(raw json.RawMessage) (model.OpInput, error) {
 	if wire.PageIdx == nil {
 		return model.OpInput{}, badRequest("invalid_request", "page_idx is required")
 	}
-	if *wire.PageIdx < 0 {
-		return model.OpInput{}, badRequest("invalid_request", "page_idx must not be negative")
+	if model.PageNumber(*wire.PageIdx) < 1 {
+		return model.OpInput{}, badRequest("invalid_request", "page_idx must be at least 1")
 	}
 	if wire.ElemID == nil || strings.TrimSpace(*wire.ElemID) == "" {
 		return model.OpInput{}, badRequest("invalid_request", "elem_id is required")
@@ -196,7 +197,7 @@ func parseOp(raw json.RawMessage) (model.OpInput, error) {
 	}
 	op := model.OpInput{
 		OpID:     opUUID.String(),
-		PageIdx:  *wire.PageIdx,
+		PageIdx:  int(model.PageIndexFromNumber(model.PageNumber(*wire.PageIdx))),
 		ElemID:   elemUUID.String(),
 		Kind:     *wire.Kind,
 		LWW:      model.LWW{Counter: *wire.LWW.Counter, Hash: *wire.LWW.Hash},
@@ -293,10 +294,27 @@ func (s *Server) handleGetChanges(w http.ResponseWriter, r *http.Request, _ mode
 		writeInternalError(w, err)
 		return
 	}
-	if ops == nil {
-		ops = []model.ChangeOp{}
+	type changeOpResponse struct {
+		Cursor   int64            `json:"cursor"`
+		OpID     string           `json:"op_id"`
+		PageIdx  model.PageNumber `json:"page_idx"`
+		ElemID   string           `json:"elem_id"`
+		Kind     string           `json:"kind"`
+		Element  json.RawMessage  `json:"element,omitempty"`
+		LWW      model.LWW        `json:"lww"`
+		DeviceID string           `json:"device_id"`
+		TS       time.Time        `json:"ts"`
+	}
+	out := make([]changeOpResponse, 0, len(ops))
+	for _, op := range ops {
+		out = append(out, changeOpResponse{
+			Cursor: op.Cursor, OpID: op.OpID,
+			PageIdx: model.PageNumberFromIndex(model.PageIndex(op.PageIdx)),
+			ElemID:  op.ElemID, Kind: op.Kind, Element: op.Element,
+			LWW: op.LWW, DeviceID: op.DeviceID, TS: op.TS,
+		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"book_id": bookID, "ops": ops, "next_cursor": next, "has_more": hasMore,
+		"book_id": bookID, "ops": out, "next_cursor": next, "has_more": hasMore,
 	})
 }

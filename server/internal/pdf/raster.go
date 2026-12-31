@@ -17,6 +17,8 @@ import (
 	"github.com/pdfcpu/pdfcpu/pkg/api"
 	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu"
 	pcmodel "github.com/pdfcpu/pdfcpu/pkg/pdfcpu/model"
+
+	"github.com/nananek/nekono-library/server/internal/model"
 )
 
 // Raster limits protect against pathologically large PDF pages. Normal pages
@@ -314,7 +316,7 @@ func (r *Rasterizer) renderVectorPage(page int, meta PageMeta) (*RasterPage, err
 	targetWF := meta.WidthPt * FallbackPageDPI / 72.0
 	targetHF := meta.HeightPt * FallbackPageDPI / 72.0
 	if math.IsNaN(targetWF) || math.IsNaN(targetHF) || math.IsInf(targetWF, 0) || math.IsInf(targetHF, 0) || targetWF < 0.5 || targetHF < 0.5 {
-		return nil, fmt.Errorf("page %d has invalid pixel dimensions", page+1)
+		return nil, fmt.Errorf("page %d has invalid pixel dimensions", model.PageNumberFromIndex(model.PageIndex(page)))
 	}
 	scale := 1.0
 	if targetWF > MaxPageDimension || targetHF > MaxPageDimension {
@@ -326,14 +328,14 @@ func (r *Rasterizer) renderVectorPage(page int, meta PageMeta) (*RasterPage, err
 		scale = math.Min(scale, s)
 	}
 	if scale <= 0 || math.IsNaN(scale) || math.IsInf(scale, 0) {
-		return nil, fmt.Errorf("page %d has invalid pixel dimensions", page+1)
+		return nil, fmt.Errorf("page %d has invalid pixel dimensions", model.PageNumberFromIndex(model.PageIndex(page)))
 	}
 	tw := max(1, int(math.Round(targetWF*scale)))
 	th := max(1, int(math.Round(targetHF*scale)))
 	dpi := FallbackPageDPI * scale
 	img, err := r.doc.ImageDPI(page, dpi)
 	if err != nil {
-		return nil, fmt.Errorf("render page %d: %w", page+1, err)
+		return nil, fmt.Errorf("render page %d: %w", model.PageNumberFromIndex(model.PageIndex(page)), err)
 	}
 	// MuPDF honors CropBox, Rotate and UserUnit, but guard against tiny
 	// rounding differences by normalizing to the computed target box.

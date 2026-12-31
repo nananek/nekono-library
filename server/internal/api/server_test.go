@@ -962,7 +962,7 @@ func TestLibraryEndpoints(t *testing.T) {
 		BgRef: json.RawMessage(`{"kind":"image","object_key":"assets/abc"}`), Words: []model.Word{{Off: 0, Len: 5, X: 1, Y: 2, W: 3, H: 4}}}
 	e.store.pages[bookID] = map[int]model.Page{0: page}
 	e.store.elements[bookID] = map[int][]json.RawMessage{0: {json.RawMessage(`{"id":"e1","type":"stroke"}`)}}
-	e.store.outlines[bookID] = []model.OutlineNode{{ID: "n1", Title: "Chapter", PageIdx: 0}}
+	e.store.outlines[bookID] = []model.OutlineNode{{ID: "n1", Title: "Chapter", PageIdx: 0, Children: []model.OutlineNode{{ID: "n2", Title: "Section", PageIdx: 1}}}}
 
 	rr := e.request(t, "GET", "/api/v1/books?folder=f1&tag=tag1&q=hello&limit=5", nil, cookie)
 	if rr.Code != 200 {
@@ -983,7 +983,7 @@ func TestLibraryEndpoints(t *testing.T) {
 	if rr.Code != 200 || decodeBody(t, rr)["title"] != "Renamed" {
 		t.Fatalf("patch status=%d body=%s", rr.Code, rr.Body.String())
 	}
-	rr = e.request(t, "GET", "/api/v1/books/"+bookID+"/pages/0", nil, cookie)
+	rr = e.request(t, "GET", "/api/v1/books/"+bookID+"/pages/1", nil, cookie)
 	if rr.Code != 200 {
 		t.Fatalf("page status=%d body=%s", rr.Code, rr.Body.String())
 	}
@@ -991,15 +991,35 @@ func TestLibraryEndpoints(t *testing.T) {
 	if pb["text"] != "hello" || pb["width_pt"].(float64) != 200 {
 		t.Fatalf("page body=%v", pb)
 	}
+	if pb["page"].(float64) != 1 || pb["idx"].(float64) != 1 {
+		t.Fatalf("page numbers must be 1-based: %v", pb)
+	}
 	if els, ok := pb["elements"].([]any); !ok || len(els) != 1 {
 		t.Fatalf("page elements=%v", pb["elements"])
 	}
+	rr = e.request(t, "GET", "/api/v1/books/"+bookID+"/pages/0", nil, cookie)
+	if rr.Code != 400 {
+		t.Fatalf("page 0 status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	rr = e.request(t, "GET", "/api/v1/books/"+bookID+"/pages/abc", nil, cookie)
+	if rr.Code != 400 {
+		t.Fatalf("invalid page status=%d body=%s", rr.Code, rr.Body.String())
+	}
 	rr = e.request(t, "GET", "/api/v1/books/"+bookID+"/outline", nil, cookie)
-	if rr.Code != 200 || len(decodeBody(t, rr)["outline"].([]any)) != 1 {
+	outlineBody := decodeBody(t, rr)
+	if rr.Code != 200 || len(outlineBody["outline"].([]any)) != 1 {
 		t.Fatalf("outline body=%s", rr.Body.String())
 	}
+	outlineNode := outlineBody["outline"].([]any)[0].(map[string]any)
+	if outlineNode["page_idx"].(float64) != 1 {
+		t.Fatalf("outline page_idx=%v want 1", outlineNode["page_idx"])
+	}
+	outlineChild := outlineNode["children"].([]any)[0].(map[string]any)
+	if outlineChild["page_idx"].(float64) != 2 {
+		t.Fatalf("outline child page_idx=%v want 2", outlineChild["page_idx"])
+	}
 	// Page image from blob storage.
-	rr = e.request(t, "GET", "/api/v1/books/"+bookID+"/pages/0/image?w=100", nil, cookie)
+	rr = e.request(t, "GET", "/api/v1/books/"+bookID+"/pages/1/image?w=100", nil, cookie)
 	if rr.Code != 404 {
 		t.Fatalf("missing blob expected 404, got %d", rr.Code)
 	}
@@ -1007,7 +1027,7 @@ func TestLibraryEndpoints(t *testing.T) {
 	if err := e.blobs.Put(context.Background(), "assets/abc", bytes.NewReader(imgData), int64(len(imgData)), "image/jpeg"); err != nil {
 		t.Fatal(err)
 	}
-	rr = e.request(t, "GET", "/api/v1/books/"+bookID+"/pages/0/image?w=80", nil, cookie)
+	rr = e.request(t, "GET", "/api/v1/books/"+bookID+"/pages/1/image?w=80", nil, cookie)
 	if rr.Code != 200 || rr.Header().Get("ETag") == "" {
 		t.Fatalf("image status=%d etag=%q body=%s", rr.Code, rr.Header().Get("ETag"), rr.Body.String())
 	}
@@ -1026,7 +1046,7 @@ func TestLibraryEndpoints(t *testing.T) {
 		t.Fatalf("cache not written: %v", err)
 	}
 	etag := rr.Header().Get("ETag")
-	req := httptest.NewRequest("GET", "/api/v1/books/"+bookID+"/pages/0/image?w=80", nil)
+	req := httptest.NewRequest("GET", "/api/v1/books/"+bookID+"/pages/1/image?w=80", nil)
 	req.Header.Set("Cookie", cookie)
 	req.Header.Set("If-None-Match", etag)
 	rr2 := httptest.NewRecorder()
@@ -1053,10 +1073,15 @@ func TestLibraryEndpoints(t *testing.T) {
 		t.Fatalf("tags body=%s", rr.Body.String())
 	}
 	// Search.
-	e.searcher.hits = []model.Hit{{BookID: bookID, BookTitle: "Book", Page: 0, Text: "hello", Snippet: "hello", MatchOffset: 0, MatchLen: 5, ViewerURL: model.ViewerURL(bookID, 0)}}
+	e.searcher.hits = []model.Hit{{BookID: bookID, BookTitle: "Book", Page: 1, Text: "hello", Snippet: "hello", MatchOffset: 0, MatchLen: 5, ViewerURL: model.ViewerURL(bookID, 1)}}
 	rr = e.request(t, "GET", "/api/v1/search?q=hello&folder=f1&tag=tag1&doc_id="+bookID+"&limit=7", nil, cookie)
-	if rr.Code != 200 || len(decodeBody(t, rr)["hits"].([]any)) != 1 {
+	searchBody := decodeBody(t, rr)
+	if rr.Code != 200 || len(searchBody["hits"].([]any)) != 1 {
 		t.Fatalf("search status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	hit := searchBody["hits"].([]any)[0].(map[string]any)
+	if hit["page"].(float64) != 1 || hit["viewer_url"] != "#/doc/"+bookID+"/1" {
+		t.Fatalf("search hit page/viewer_url=%v", hit)
 	}
 	if e.searcher.got.Query != "hello" || e.searcher.got.Folder != "f1" || e.searcher.got.Tag != "tag1" || e.searcher.got.BookID != bookID || e.searcher.got.Limit != 7 {
 		t.Fatalf("search query=%+v", e.searcher.got)
@@ -1082,7 +1107,7 @@ func TestThumbnailCache(t *testing.T) {
 	if err := e.blobs.Put(context.Background(), "assets/thumb", bytes.NewReader(imgData), int64(len(imgData)), "image/jpeg"); err != nil {
 		t.Fatal(err)
 	}
-	rr := e.request(t, "GET", "/api/v1/books/"+bookID+"/pages/0/image?w=400", nil, cookie)
+	rr := e.request(t, "GET", "/api/v1/books/"+bookID+"/pages/1/image?w=400", nil, cookie)
 	if rr.Code != 200 {
 		t.Fatalf("thumb 400 status=%d body=%s", rr.Code, rr.Body.String())
 	}
@@ -1106,11 +1131,11 @@ func TestThumbnailCache(t *testing.T) {
 	if err := e.blobs.Put(context.Background(), "assets/thumb", bytes.NewReader(changed), int64(len(changed)), "image/jpeg"); err != nil {
 		t.Fatal(err)
 	}
-	rr = e.request(t, "GET", "/api/v1/books/"+bookID+"/pages/0/image?w=400", nil, cookie)
+	rr = e.request(t, "GET", "/api/v1/books/"+bookID+"/pages/1/image?w=400", nil, cookie)
 	if rr.Code != 200 || !bytes.Equal(rr.Body.Bytes(), firstBody) {
 		t.Fatalf("thumb cache reuse failed: status=%d len=%d want=%d", rr.Code, rr.Body.Len(), len(firstBody))
 	}
-	req := httptest.NewRequest("GET", "/api/v1/books/"+bookID+"/pages/0/image?w=400", nil)
+	req := httptest.NewRequest("GET", "/api/v1/books/"+bookID+"/pages/1/image?w=400", nil)
 	req.Header.Set("Cookie", cookie)
 	req.Header.Set("If-None-Match", etag)
 	rr2 := httptest.NewRecorder()
@@ -1118,7 +1143,7 @@ func TestThumbnailCache(t *testing.T) {
 	if rr2.Code != http.StatusNotModified {
 		t.Fatalf("expected 304, got %d", rr2.Code)
 	}
-	rr = e.request(t, "GET", "/api/v1/books/"+bookID+"/pages/0/image?w=120", nil, cookie)
+	rr = e.request(t, "GET", "/api/v1/books/"+bookID+"/pages/1/image?w=120", nil, cookie)
 	if rr.Code != 200 {
 		t.Fatalf("thumb 120 status=%d", rr.Code)
 	}
@@ -1446,8 +1471,8 @@ func TestLegacyPDFBackgroundRejectedAndDeletedWithAssets(t *testing.T) {
 		t.Fatalf("legacy book flag missing from list: %s", rr.Body.String())
 	}
 	for _, path := range []string{
-		"/api/v1/books/" + bookID + "/pages/0",
-		"/api/v1/books/" + bookID + "/pages/0/image?w=450",
+		"/api/v1/books/" + bookID + "/pages/1",
+		"/api/v1/books/" + bookID + "/pages/1/image?w=450",
 	} {
 		rr = e.request(t, "GET", path, nil, cookie)
 		if rr.Code != http.StatusConflict {

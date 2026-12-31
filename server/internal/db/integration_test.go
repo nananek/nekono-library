@@ -190,7 +190,7 @@ func TestIntegrationStoreAuthImportAndSearch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("search: %v", err)
 	}
-	if len(hits) != 1 || hits[0].BookID != book1 || hits[0].Page != 0 || hits[0].ViewerURL != model.ViewerURL(book1, 0) {
+	if len(hits) != 1 || hits[0].BookID != book1 || hits[0].Page != 1 || hits[0].ViewerURL != model.ViewerURL(book1, 1) {
 		t.Fatalf("hits=%+v", hits)
 	}
 	if hits[0].MatchOffset != 0 || !strings.Contains(hits[0].Snippet, "国 会 中 心") || len(hits[0].WordBoxes) == 0 {

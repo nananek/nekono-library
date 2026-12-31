@@ -40,7 +40,7 @@ func strokeElement(id string, width float64, points ...[]float64) map[string]any
 
 func upsertOp(opID, elemID, device string, counter int64, hash string, element any) map[string]any {
 	return map[string]any{
-		"op_id": opID, "page_idx": 0, "elem_id": elemID, "kind": "upsert",
+		"op_id": opID, "page_idx": 1, "elem_id": elemID, "kind": "upsert",
 		"element": element, "lww": map[string]any{"counter": counter, "hash": hash},
 		"device_id": device,
 	}
@@ -48,7 +48,7 @@ func upsertOp(opID, elemID, device string, counter int64, hash string, element a
 
 func deleteOp(opID, elemID, device string, counter int64, hash string) map[string]any {
 	return map[string]any{
-		"op_id": opID, "page_idx": 0, "elem_id": elemID, "kind": "delete",
+		"op_id": opID, "page_idx": 1, "elem_id": elemID, "kind": "delete",
 		"lww": map[string]any{"counter": counter, "hash": hash}, "device_id": device,
 	}
 }
@@ -72,7 +72,7 @@ func resultList(t *testing.T, rr *httptest.ResponseRecorder) []map[string]any {
 
 func pageElements(t *testing.T, e *testEnv, cookie, bookID string) []any {
 	t.Helper()
-	rr := e.request(t, "GET", "/api/v1/books/"+bookID+"/pages/0", nil, cookie)
+	rr := e.request(t, "GET", "/api/v1/books/"+bookID+"/pages/1", nil, cookie)
 	if rr.Code != 200 {
 		t.Fatalf("get page: %d %s", rr.Code, rr.Body.String())
 	}
@@ -126,8 +126,16 @@ func TestPostOpsIdempotencyLWWDeleteAndSnapshot(t *testing.T) {
 	}
 	cursor := res[0]["cursor"].(float64)
 
+	// A zero-based 0 page_idx is rejected: the public value is 1-based.
+	zeroPage := upsertOp(uuid.NewString(), elemID, "device-a", 2, "h0", strokeElement(elemID, 2.0, []float64{0, 0}))
+	zeroPage["page_idx"] = 0
+	rr = e.request(t, "POST", "/api/v1/books/"+bookID+"/ops", zeroPage, cookie)
+	if rr.Code != 400 || decodeBody(t, rr)["error"].(map[string]any)["code"] != "invalid_request" {
+		t.Fatalf("page_idx=0 should be rejected: %d %s", rr.Code, rr.Body.String())
+	}
+
 	// Page snapshot comes from the current elements state and defaults pressure to 1.
-	rr = e.request(t, "GET", "/api/v1/books/"+bookID+"/pages/0", nil, cookie)
+	rr = e.request(t, "GET", "/api/v1/books/"+bookID+"/pages/1", nil, cookie)
 	if rr.Code != 200 {
 		t.Fatalf("get page: %d %s", rr.Code, rr.Body.String())
 	}
@@ -257,6 +265,9 @@ func TestPostOpsBatchValidationAndChangesCursor(t *testing.T) {
 	first := ops1[0].(map[string]any)
 	if first["kind"] != "upsert" || first["element"] == nil || first["lww"].(map[string]any)["counter"].(float64) != 1 {
 		t.Fatalf("change op shape=%v", first)
+	}
+	if first["page_idx"].(float64) != 1 {
+		t.Fatalf("change op page_idx=%v want 1", first["page_idx"])
 	}
 	next := int64(page1["next_cursor"].(float64))
 	rr = e.request(t, "GET", fmt.Sprintf("/api/v1/books/%s/changes?since=%d&limit=2", bookID, next), nil, cookie)

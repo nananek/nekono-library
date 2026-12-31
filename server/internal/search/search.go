@@ -85,11 +85,13 @@ func (p *PG) Search(ctx context.Context, q Query) ([]model.Hit, error) {
 	var hits []model.Hit
 	for rows.Next() {
 		var h model.Hit
+		var pageIdx int
 		var text string
 		var wordsJSON []byte
-		if err := rows.Scan(&h.BookID, &h.BookTitle, &h.Page, &text, &wordsJSON, &h.Score); err != nil {
+		if err := rows.Scan(&h.BookID, &h.BookTitle, &pageIdx, &text, &wordsJSON, &h.Score); err != nil {
 			return nil, err
 		}
+		h.Page = model.PageNumberFromIndex(model.PageIndex(pageIdx))
 		_, s, e, ok := Locate(text, q.Query)
 		if !ok {
 			// The normalized query may match a different substring than Locate if NFKC
