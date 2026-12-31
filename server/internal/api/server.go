@@ -69,11 +69,12 @@ type Store interface {
 	BeginUploadFinalizing(ctx context.Context, id string, now time.Time) (model.Upload, error)
 	FinishUploadFinalization(ctx context.Context, id string, baseSize int64) error
 	BeginUploadCompleting(ctx context.Context, id string, metadata map[string]any, now time.Time) (model.Upload, error)
+	RecordUploadFinal(ctx context.Context, id, finalKey, finalSHA string) error
 	FinalizeCompletedUpload(ctx context.Context, id string) (string, error)
 	RevertUploadCompletingToOpen(ctx context.Context, id string) error
 	RevertCompletingToStagedBase(ctx context.Context, id string, baseSize int64) error
 	RemoveUpload(ctx context.Context, id string) (model.Upload, error)
-	ReclaimUploadObjects(ctx context.Context, uploadID string, limit int, deleteBlob func(context.Context, string) error) (int, error)
+	ReclaimUploadObjects(ctx context.Context, uploadID string, limit int, deleteBlob func(context.Context, string) error, abortMultipart func(context.Context, string, string) error) (int, error)
 	CreateJob(ctx context.Context, kind string, args any) (string, error)
 	GetJob(ctx context.Context, id string) (model.Job, error)
 	ListPages(ctx context.Context, bookID string) ([]model.Page, error)
@@ -932,14 +933,23 @@ func newUploadError(status int, code, message string) error {
 }
 
 func uploadUsesLegacyMultipart(u model.Upload) bool {
-	return u.Mode != uploadChunkedMode && u.MultipartID != "" &&
+	return u.Mode != uploadChunkedMode && u.Mode != "legacy_staged" && u.MultipartID != "" &&
 		u.MultipartID != uploadStagedMode && u.MultipartID != uploadChunkedMode
+}
+
+func uploadIsLegacyStaged(u model.Upload) bool {
+	return db.UploadIsLegacyStaged(u)
 }
 
 func (s *Server) writeUploadError(w http.ResponseWriter, err error) {
 	var ue *uploadError
 	if errors.As(err, &ue) {
 		writeError(w, ue.status, ue.code, ue.message)
+		return
+	}
+	var ve *db.UploadValidationError
+	if errors.As(err, &ve) {
+		writeError(w, http.StatusConflict, "incomplete_upload", ve.Message)
 		return
 	}
 	switch {
@@ -952,6 +962,14 @@ func (s *Server) writeUploadError(w http.ResponseWriter, err error) {
 	default:
 		writeInternalError(w, err)
 	}
+}
+
+func normalizeUploadID(r *http.Request) (string, bool) {
+	parsed, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		return "", false
+	}
+	return parsed.String(), true
 }
 
 func (s *Server) handleCreateUpload(w http.ResponseWriter, r *http.Request, _ model.Session) {
@@ -1028,7 +1046,11 @@ func hexVal(c byte) int {
 const uploadStagedMode = "staged"
 
 func (s *Server) handlePutUpload(w http.ResponseWriter, r *http.Request, _ model.Session) {
-	id := r.PathValue("id")
+	id, ok := normalizeUploadID(r)
+	if !ok {
+		writeError(w, http.StatusNotFound, "not_found", "upload not found")
+		return
+	}
 	unlock, err := s.store.LockUpload(r.Context(), id)
 	if err != nil {
 		writeInternalError(w, err)
@@ -1053,6 +1075,10 @@ func (s *Server) handlePutUpload(w http.ResponseWriter, r *http.Request, _ model
 	}
 	if u.State != "open" {
 		writeError(w, http.StatusConflict, "upload_not_open", "upload is not open")
+		return
+	}
+	if uploadIsLegacyStaged(u) {
+		writeError(w, http.StatusConflict, "incomplete_upload", "upload requires re-upload")
 		return
 	}
 	if time.Now().After(u.ExpiresAt) {
@@ -1259,46 +1285,29 @@ func (s *Server) deleteUploadBlob(ctx context.Context, key string) error {
 	return err
 }
 
+func (s *Server) abortUploadMultipart(ctx context.Context, key, multipartID string) error {
+	err := s.blobs.AbortMultipartUpload(ctx, key, multipartID)
+	if storage.IsMissingMultipartUpload(err) {
+		return nil
+	}
+	return err
+}
+
 func (s *Server) reclaimUploadObjects(ctx context.Context, uploadID string) {
 	reclaimCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
-	if _, err := s.store.ReclaimUploadObjects(reclaimCtx, uploadID, 1000, s.deleteUploadBlob); err != nil {
+	if _, err := s.store.ReclaimUploadObjects(reclaimCtx, uploadID, 1000, s.deleteUploadBlob, s.abortUploadMultipart); err != nil {
 		log.Printf("reclaim upload objects %s: %q", uploadID, err)
 	}
 }
 
 func validateChunkedPartSpans(u model.Upload) error {
-	type span struct{ off, size int64 }
-	spans := make([]span, 0, len(u.Parts))
-	for _, p := range u.Parts {
-		if p.Size < 0 || p.Offset < 0 || p.Offset > u.Size || p.Size > u.Size-p.Offset {
-			return newUploadError(http.StatusConflict, "incomplete_upload", "uploaded byte ranges are invalid")
+	if err := db.ValidateChunkedUpload(u); err != nil {
+		var ve *db.UploadValidationError
+		if errors.As(err, &ve) {
+			return newUploadError(http.StatusConflict, "incomplete_upload", ve.Message)
 		}
-		if p.Key != "" {
-			if p.Size <= 0 {
-				return newUploadError(http.StatusConflict, "incomplete_upload", "uploaded byte ranges are invalid")
-			}
-			if len(p.SHA256) != 64 {
-				return newUploadError(http.StatusConflict, "incomplete_upload", "uploaded part digest is missing")
-			}
-		}
-		if p.Size > 0 {
-			spans = append(spans, span{p.Offset, p.Size})
-		}
-	}
-	sort.Slice(spans, func(i, j int) bool { return spans[i].off < spans[j].off })
-	var cur int64
-	for _, sp := range spans {
-		if sp.off > cur {
-			return newUploadError(http.StatusConflict, "incomplete_upload", "uploaded byte ranges are not contiguous")
-		}
-		end := sp.off + sp.size
-		if end > cur {
-			cur = end
-		}
-	}
-	if cur != u.Size {
-		return newUploadError(http.StatusConflict, "incomplete_upload", "received size does not match declared size")
+		return err
 	}
 	return nil
 }
@@ -1383,7 +1392,11 @@ func decodeUploadMetadata(r *http.Request) (map[string]any, error) {
 }
 
 func (s *Server) handleCompleteUpload(w http.ResponseWriter, r *http.Request, _ model.Session) {
-	id := r.PathValue("id")
+	id, ok := normalizeUploadID(r)
+	if !ok {
+		writeError(w, http.StatusNotFound, "not_found", "upload not found")
+		return
+	}
 	unlock, err := s.store.LockUpload(r.Context(), id)
 	if err != nil {
 		writeInternalError(w, err)
@@ -1408,6 +1421,10 @@ func (s *Server) handleCompleteUpload(w http.ResponseWriter, r *http.Request, _ 
 	}
 	if u.State != "open" && u.State != "completing" {
 		writeError(w, http.StatusConflict, "upload_not_open", "upload is not open")
+		return
+	}
+	if uploadIsLegacyStaged(u) {
+		writeError(w, http.StatusConflict, "incomplete_upload", "upload requires re-upload")
 		return
 	}
 	if u.State == "open" && time.Now().After(u.ExpiresAt) {
@@ -1437,34 +1454,39 @@ func (s *Server) handleCompleteUpload(w http.ResponseWriter, r *http.Request, _ 
 	writeJSON(w, http.StatusAccepted, map[string]any{"upload_id": id, "job_id": jobID, "state": "pending"})
 }
 
+func (s *Server) verifyObjectDigest(ctx context.Context, key string, size int64, wantSHA string) (bool, error) {
+	rc, err := s.blobs.Get(ctx, key)
+	if err != nil {
+		if errors.Is(err, storage.ErrNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	h := sha256.New()
+	n, copyErr := io.Copy(h, rc)
+	rc.Close()
+	if copyErr != nil {
+		return false, copyErr
+	}
+	if n != size || !strings.EqualFold(wantSHA, fmt.Sprintf("%x", h.Sum(nil))) {
+		return false, nil
+	}
+	return true, nil
+}
+
 func (s *Server) completeChunkedUpload(ctx context.Context, u model.Upload, meta map[string]any) (string, error) {
-	if err := validateChunkedPartSpans(u); err != nil {
+	id := u.ID
+	// Validation and the transition to completing share one row lock so a
+	// concurrent metadata change cannot leave a hole for the assembly step.
+	latest, err := s.store.BeginUploadCompleting(ctx, id, meta, time.Now())
+	if err != nil {
 		return "", err
 	}
-	if u.BaseSize > 0 {
-		st, err := s.blobs.Stat(ctx, u.ObjectKey)
-		if err != nil || st.Size != u.BaseSize {
-			return "", newUploadError(http.StatusConflict, "incomplete_upload", "staged upload is missing or has wrong size")
-		}
-	}
-	for _, p := range u.Parts {
-		if p.Key == "" {
-			continue
-		}
-		if err := s.verifyVersionedPart(ctx, p); err != nil {
-			return "", err
-		}
-	}
-	if u.State == "open" {
-		latest, err := s.store.BeginUploadCompleting(ctx, u.ID, meta, time.Now())
-		if err != nil {
-			return "", err
-		}
-		u = latest
-	} else if u.State != "completing" {
+	u = latest
+	if u.State != "completing" {
 		return "", db.ErrUploadNotOpen
 	}
-	id := u.ID
+	finalKey := storage.UploadFinalKey(id)
 	revertOpen := func() {
 		revertCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancel()
@@ -1472,116 +1494,182 @@ func (s *Server) completeChunkedUpload(ctx context.Context, u model.Upload, meta
 			log.Printf("revert upload completing %s: %q", id, err)
 		}
 	}
-	tmp, err := os.CreateTemp("", "library-upload-build-*")
-	if err != nil {
-		return "", err
-	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
-	defer tmp.Close()
-	if err := tmp.Truncate(u.Size); err != nil {
-		return "", err
-	}
-	versionedRanges := make([]byteRange, 0, len(u.Parts))
-	for _, p := range u.Parts {
-		if p.Key != "" {
-			versionedRanges = append(versionedRanges, byteRange{p.Offset, p.Size})
-		}
-	}
-	sort.Slice(versionedRanges, func(i, j int) bool { return versionedRanges[i].off < versionedRanges[j].off })
-	if u.BaseSize > 0 {
-		rc, err := s.blobs.Get(ctx, u.ObjectKey)
+	// If a previous attempt already produced and receipted a final object,
+	// reuse it without needing the original base object again.
+	candidateOK := false
+	if u.FinalSHA256 != "" {
+		ok, err := s.verifyObjectDigest(ctx, u.ObjectKey, u.Size, u.FinalSHA256)
 		if err != nil {
-			revertOpen()
-			return "", newUploadError(http.StatusConflict, "incomplete_upload", "staged upload is missing or has wrong size")
+			log.Printf("verify upload final candidate: %q", err)
+			return "", newUploadError(http.StatusInternalServerError, "storage_error", "failed to verify upload")
 		}
-		n, copyErr := io.Copy(tmp, rc)
-		rc.Close()
-		if copyErr != nil {
-			log.Printf("read staged base: %q", copyErr)
-			return "", newUploadError(http.StatusInternalServerError, "storage_error", "failed to read upload")
+		if ok {
+			candidateOK = true
 		}
-		if n != u.BaseSize {
-			revertOpen()
-			return "", newUploadError(http.StatusConflict, "incomplete_upload", "staged upload is missing or has wrong size")
+		if !candidateOK {
+			ok, err = s.verifyObjectDigest(ctx, finalKey, u.Size, u.FinalSHA256)
+			if err != nil {
+				log.Printf("verify upload final receipt: %q", err)
+				return "", newUploadError(http.StatusInternalServerError, "storage_error", "failed to verify upload")
+			}
+			if ok {
+				rc, err := s.blobs.Get(ctx, finalKey)
+				if err != nil {
+					log.Printf("read upload final receipt: %q", err)
+					return "", newUploadError(http.StatusInternalServerError, "storage_error", "failed to finalize upload")
+				}
+				putErr := s.blobs.Put(ctx, u.ObjectKey, rc, u.Size, "application/octet-stream")
+				rc.Close()
+				if putErr != nil {
+					log.Printf("materialize upload final object: %q", putErr)
+					return "", newUploadError(http.StatusInternalServerError, "storage_error", "failed to finalize upload")
+				}
+				candidateOK = true
+			}
+		}
+	}
+	if !candidateOK {
+		if u.BaseSize > 0 {
+			st, err := s.blobs.Stat(ctx, u.ObjectKey)
+			if err != nil || st.Size != u.BaseSize {
+				return "", newUploadError(http.StatusConflict, "incomplete_upload", "staged upload is missing or has wrong size")
+			}
 		}
 		for _, p := range u.Parts {
-			if p.Key != "" || p.Size <= 0 || len(p.SHA256) != 64 {
+			if p.Key == "" {
 				continue
 			}
-			if rangeFullyCovered(p.Offset, p.Size, versionedRanges) {
-				continue
+			if err := s.verifyVersionedPart(ctx, p); err != nil {
+				revertOpen()
+				return "", err
 			}
-			h := sha256.New()
-			sr := io.NewSectionReader(tmp, p.Offset, p.Size)
-			if _, err := io.Copy(h, sr); err != nil {
+		}
+		tmp, err := os.CreateTemp("", "library-upload-build-*")
+		if err != nil {
+			return "", err
+		}
+		tmpName := tmp.Name()
+		defer os.Remove(tmpName)
+		defer tmp.Close()
+		if err := tmp.Truncate(u.Size); err != nil {
+			return "", err
+		}
+		versionedRanges := make([]byteRange, 0, len(u.Parts))
+		for _, p := range u.Parts {
+			if p.Key != "" {
+				versionedRanges = append(versionedRanges, byteRange{p.Offset, p.Size})
+			}
+		}
+		sort.Slice(versionedRanges, func(i, j int) bool { return versionedRanges[i].off < versionedRanges[j].off })
+		if u.BaseSize > 0 {
+			rc, err := s.blobs.Get(ctx, u.ObjectKey)
+			if err != nil {
+				revertOpen()
+				return "", newUploadError(http.StatusConflict, "incomplete_upload", "staged upload is missing or has wrong size")
+			}
+			n, copyErr := io.Copy(tmp, rc)
+			rc.Close()
+			if copyErr != nil {
+				log.Printf("read staged base: %q", copyErr)
 				return "", newUploadError(http.StatusInternalServerError, "storage_error", "failed to read upload")
 			}
-			if !strings.EqualFold(p.SHA256, fmt.Sprintf("%x", h.Sum(nil))) {
+			if n != u.BaseSize {
+				revertOpen()
+				return "", newUploadError(http.StatusConflict, "incomplete_upload", "staged upload is missing or has wrong size")
+			}
+			for _, p := range u.Parts {
+				if p.Key != "" || p.Size <= 0 {
+					continue
+				}
+				if rangeFullyCovered(p.Offset, p.Size, versionedRanges) {
+					continue
+				}
+				if len(p.SHA256) != 64 {
+					revertOpen()
+					return "", newUploadError(http.StatusConflict, "incomplete_upload", "upload part digest is missing")
+				}
+				h := sha256.New()
+				sr := io.NewSectionReader(tmp, p.Offset, p.Size)
+				if _, err := io.Copy(h, sr); err != nil {
+					return "", newUploadError(http.StatusInternalServerError, "storage_error", "failed to read upload")
+				}
+				if !strings.EqualFold(p.SHA256, fmt.Sprintf("%x", h.Sum(nil))) {
+					revertOpen()
+					return "", newUploadError(http.StatusConflict, "incomplete_upload", "upload part digest mismatch")
+				}
+			}
+		}
+		parts := make([]model.UploadPartInfo, 0, len(u.Parts))
+		for _, p := range u.Parts {
+			if p.Key != "" {
+				parts = append(parts, p)
+			}
+		}
+		sort.Slice(parts, func(i, j int) bool {
+			if parts[i].Seq != parts[j].Seq {
+				return parts[i].Seq < parts[j].Seq
+			}
+			if parts[i].Offset != parts[j].Offset {
+				return parts[i].Offset < parts[j].Offset
+			}
+			return parts[i].Key < parts[j].Key
+		})
+		for _, p := range parts {
+			rc, err := s.blobs.Get(ctx, p.Key)
+			if err != nil {
+				revertOpen()
+				if errors.Is(err, storage.ErrNotFound) {
+					return "", newUploadError(http.StatusConflict, "incomplete_upload", "staged upload part is missing")
+				}
+				return "", newUploadError(http.StatusInternalServerError, "storage_error", "failed to read upload part")
+			}
+			data, copyErr := io.ReadAll(io.LimitReader(rc, p.Size+1))
+			rc.Close()
+			if copyErr != nil {
+				return "", newUploadError(http.StatusInternalServerError, "storage_error", "failed to read upload part")
+			}
+			if int64(len(data)) != p.Size || !strings.EqualFold(p.SHA256, fmt.Sprintf("%x", sha256.Sum256(data))) {
 				revertOpen()
 				return "", newUploadError(http.StatusConflict, "incomplete_upload", "upload part digest mismatch")
 			}
-		}
-	}
-	parts := make([]model.UploadPartInfo, 0, len(u.Parts))
-	for _, p := range u.Parts {
-		if p.Key != "" {
-			parts = append(parts, p)
-		}
-	}
-	sort.Slice(parts, func(i, j int) bool {
-		if parts[i].Seq != parts[j].Seq {
-			return parts[i].Seq < parts[j].Seq
-		}
-		if parts[i].Offset != parts[j].Offset {
-			return parts[i].Offset < parts[j].Offset
-		}
-		return parts[i].Key < parts[j].Key
-	})
-	for _, p := range parts {
-		rc, err := s.blobs.Get(ctx, p.Key)
-		if err != nil {
-			revertOpen()
-			if errors.Is(err, storage.ErrNotFound) {
-				return "", newUploadError(http.StatusConflict, "incomplete_upload", "staged upload part is missing")
+			if _, err := tmp.WriteAt(data, p.Offset); err != nil {
+				return "", err
 			}
-			return "", newUploadError(http.StatusInternalServerError, "storage_error", "failed to read upload part")
 		}
-		data, copyErr := io.ReadAll(io.LimitReader(rc, p.Size+1))
-		rc.Close()
-		if copyErr != nil {
-			return "", newUploadError(http.StatusInternalServerError, "storage_error", "failed to read upload part")
-		}
-		if int64(len(data)) != p.Size || !strings.EqualFold(p.SHA256, fmt.Sprintf("%x", sha256.Sum256(data))) {
-			revertOpen()
-			return "", newUploadError(http.StatusConflict, "incomplete_upload", "upload part digest mismatch")
-		}
-		if _, err := tmp.WriteAt(data, p.Offset); err != nil {
+		if _, err := tmp.Seek(0, io.SeekStart); err != nil {
 			return "", err
 		}
-	}
-	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
-		return "", err
-	}
-	h := sha256.New()
-	n, err := io.Copy(h, tmp)
-	if err != nil {
-		return "", err
-	}
-	if n != u.Size {
-		revertOpen()
-		return "", newUploadError(http.StatusConflict, "incomplete_upload", "received size does not match declared size")
-	}
-	if u.SHA256 != "" && !strings.EqualFold(u.SHA256, fmt.Sprintf("%x", h.Sum(nil))) {
-		revertOpen()
-		return "", newUploadError(http.StatusConflict, "incomplete_upload", "uploaded content digest mismatch")
-	}
-	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
-		return "", err
-	}
-	if err := s.blobs.Put(ctx, u.ObjectKey, tmp, u.Size, "application/octet-stream"); err != nil {
-		log.Printf("finalize upload object: %q", err)
-		return "", newUploadError(http.StatusInternalServerError, "storage_error", "failed to finalize upload")
+		h := sha256.New()
+		n, err := io.Copy(h, tmp)
+		if err != nil {
+			return "", err
+		}
+		if n != u.Size {
+			revertOpen()
+			return "", newUploadError(http.StatusConflict, "incomplete_upload", "received size does not match declared size")
+		}
+		finalSHA := fmt.Sprintf("%x", h.Sum(nil))
+		if u.SHA256 != "" && !strings.EqualFold(u.SHA256, finalSHA) {
+			revertOpen()
+			return "", newUploadError(http.StatusConflict, "incomplete_upload", "uploaded content digest mismatch")
+		}
+		if err := s.store.RecordUploadFinal(ctx, id, finalKey, finalSHA); err != nil {
+			return "", err
+		}
+		if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+			return "", err
+		}
+		if err := s.blobs.Put(ctx, finalKey, tmp, u.Size, "application/octet-stream"); err != nil {
+			log.Printf("stage final upload object: %q", err)
+			return "", newUploadError(http.StatusInternalServerError, "storage_error", "failed to finalize upload")
+		}
+		if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+			return "", err
+		}
+		if err := s.blobs.Put(ctx, u.ObjectKey, tmp, u.Size, "application/octet-stream"); err != nil {
+			log.Printf("finalize upload object: %q", err)
+			return "", newUploadError(http.StatusInternalServerError, "storage_error", "failed to finalize upload")
+		}
 	}
 	jobID, err := s.store.FinalizeCompletedUpload(ctx, id)
 	if err != nil {
@@ -1739,7 +1827,11 @@ func (s *Server) completeLegacyMultipart(ctx context.Context, u model.Upload, me
 }
 
 func (s *Server) handleDeleteUpload(w http.ResponseWriter, r *http.Request, _ model.Session) {
-	id := r.PathValue("id")
+	id, ok := normalizeUploadID(r)
+	if !ok {
+		writeError(w, http.StatusNotFound, "not_found", "upload not found")
+		return
+	}
 	unlock, err := s.store.LockUpload(r.Context(), id)
 	if err != nil {
 		writeInternalError(w, err)
@@ -1750,14 +1842,12 @@ func (s *Server) handleDeleteUpload(w http.ResponseWriter, r *http.Request, _ mo
 		s.writeUploadError(w, err)
 		return
 	}
-	removed, err := s.store.RemoveUpload(r.Context(), id)
-	if err != nil {
+	if _, err := s.store.RemoveUpload(r.Context(), id); err != nil {
 		s.writeUploadError(w, err)
 		return
 	}
-	if uploadUsesLegacyMultipart(removed) && removed.MultipartID != "" {
-		_ = s.blobs.AbortMultipartUpload(context.WithoutCancel(r.Context()), removed.ObjectKey, removed.MultipartID)
-	}
+	// Reclaim also retries any queued legacy multipart abort; failures stay
+	// in the durable queue for the worker.
 	s.reclaimUploadObjects(r.Context(), id)
 	w.WriteHeader(http.StatusNoContent)
 }

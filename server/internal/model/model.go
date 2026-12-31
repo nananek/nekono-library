@@ -107,6 +107,7 @@ type Upload struct {
 	Mode        string                    `json:"-"`
 	Version     int64                     `json:"-"`
 	BaseSize    int64                     `json:"-"`
+	FinalSHA256 string                    `json:"-"`
 }
 
 type UploadPartInfo struct {

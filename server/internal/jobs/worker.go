@@ -19,7 +19,6 @@ import (
 	"github.com/nananek/nekono-library/server/internal/db"
 	"github.com/nananek/nekono-library/server/internal/events"
 	"github.com/nananek/nekono-library/server/internal/importer"
-	"github.com/nananek/nekono-library/server/internal/model"
 	"github.com/nananek/nekono-library/server/internal/storage"
 )
 
@@ -469,23 +468,24 @@ func (w *Worker) deleteUploadBlob(ctx context.Context, key string) error {
 	return err
 }
 
-func (w *Worker) abortLegacyMultipart(ctx context.Context, u model.Upload) {
-	if u.Mode == "chunked" || u.MultipartID == "" || u.MultipartID == "staged" || u.MultipartID == "chunked" {
-		return
+func (w *Worker) abortUploadMultipart(ctx context.Context, key, multipartID string) error {
+	if w.Blobs == nil {
+		return nil
 	}
-	_ = w.Blobs.AbortMultipartUpload(ctx, u.ObjectKey, u.MultipartID)
+	err := w.Blobs.AbortMultipartUpload(ctx, key, multipartID)
+	if storage.IsMissingMultipartUpload(err) {
+		return nil
+	}
+	return err
 }
 
 func (w *Worker) removeUploadLocked(ctx context.Context, uploadID string) {
-	removed, err := w.Store.RemoveUpload(ctx, uploadID)
-	if err != nil {
+	if _, err := w.Store.RemoveUpload(ctx, uploadID); err != nil {
 		if !errors.Is(err, db.ErrNotFound) {
 			log.Printf("worker: remove upload %s: %q", uploadID, err)
 		}
-	} else {
-		w.abortLegacyMultipart(ctx, removed)
 	}
-	if _, err := w.Store.ReclaimUploadObjects(ctx, uploadID, 1000, w.deleteUploadBlob); err != nil {
+	if _, err := w.Store.ReclaimUploadObjects(ctx, uploadID, 1000, w.deleteUploadBlob, w.abortUploadMultipart); err != nil {
 		log.Printf("worker: reclaim upload objects %s: %q", uploadID, err)
 	}
 }
@@ -512,20 +512,17 @@ func (w *Worker) CleanupOnce(ctx context.Context) {
 			}
 			up, getErr := w.Store.GetUpload(ctx, listed.ID)
 			if getErr == nil && up.State != "completed" && up.State != "aborted" && time.Now().After(up.ExpiresAt) {
-				removed, removeErr := w.Store.RemoveUpload(ctx, up.ID)
-				if removeErr == nil {
-					w.abortLegacyMultipart(ctx, removed)
-				} else if !errors.Is(removeErr, db.ErrNotFound) {
+				if _, removeErr := w.Store.RemoveUpload(ctx, up.ID); removeErr != nil && !errors.Is(removeErr, db.ErrNotFound) {
 					log.Printf("worker: remove expired upload %s: %q", up.ID, removeErr)
 				}
-				if _, reclaimErr := w.Store.ReclaimUploadObjects(ctx, up.ID, 1000, w.deleteUploadBlob); reclaimErr != nil {
+				if _, reclaimErr := w.Store.ReclaimUploadObjects(ctx, up.ID, 1000, w.deleteUploadBlob, w.abortUploadMultipart); reclaimErr != nil {
 					log.Printf("worker: reclaim expired upload %s: %q", up.ID, reclaimErr)
 				}
 			}
 			unlock()
 		}
 	}
-	if _, err := w.Store.ReclaimUploadQueue(ctx, 100, now.Add(-15*time.Minute), w.deleteUploadBlob); err != nil {
+	if _, err := w.Store.ReclaimUploadQueue(ctx, 100, now.Add(-15*time.Minute), w.deleteUploadBlob, w.abortUploadMultipart); err != nil {
 		log.Printf("cleanup queued upload objects: %q", err)
 	}
 	old, err := w.Store.OldDoneExportJobs(ctx, now.Add(-7*24*time.Hour))
