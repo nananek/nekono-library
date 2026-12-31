@@ -159,6 +159,33 @@ func TestParseScanZIPValid(t *testing.T) {
 	}
 }
 
+func TestParseScanZIPWebP(t *testing.T) {
+	webp, err := base64.StdEncoding.DecodeString("UklGRiYAAABXRUJQVlA4TBoAAAAvD8ACEA8wKMM9tPMf8BALJvOX7g0hov+RCw==")
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta, _ := json.Marshal(map[string]any{
+		"format": "nekono-library-scan/1", "title": "WebP", "dpi": 72,
+		"pages": []any{map[string]any{"file": "pages/0001.webp", "text": "webp page"}},
+	})
+	sink := newMemSink()
+	book, err := ParseScanZIP(context.Background(), writeZip(t, map[string][]byte{
+		"meta.json":       meta,
+		"pages/0001.webp": webp,
+	}), sink)
+	if err != nil {
+		t.Fatalf("ParseScanZIP WebP: %v", err)
+	}
+	if len(book.Pages) != 1 || book.Pages[0].WidthPt != 16 || book.Pages[0].HeightPt != 12 {
+		t.Fatalf("page=%+v", book.Pages)
+	}
+	ref := book.Pages[0].BgRef.(map[string]any)
+	key := ref["object_key"].(string)
+	if !bytes.Equal(sink.files[key], webp) {
+		t.Fatal("WebP page bytes were not preserved")
+	}
+}
+
 func TestParseScanZIPRejections(t *testing.T) {
 	validMeta := func() map[string]any {
 		return map[string]any{

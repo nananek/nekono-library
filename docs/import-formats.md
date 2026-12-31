@@ -12,7 +12,7 @@
   - type 54: ページ順のエントリ（順序キーは文字列昇順）、type 55: 削除エントリ
   - type 65: 目次項目（LWW で最新のタイトル・対象を採用）
 - 背景は type 2 → type 6 → `attachments/` のファイルを解決します。PDF 添付はチャンク分割を考慮し、元 PDF のページ番号からチャンク内のページを特定します。ページごとに画像化して `assets/<sha256>` へ保存し、PDF チャンク自体は保存しません。
-- 画像添付は元の画素寸法・形式を尊重し、`assets/<sha256>` へ保存します。EXIF の向きと JPEG の向き情報は取り込み時に反映します。
+- 画像添付は JPEG/PNG/WebP の元の画素寸法・形式を尊重し、`assets/<sha256>` へ保存します。EXIF の向きと JPEG の向き情報は取り込み時に反映します。
 - 本文は埋め込み PDF のテキスト層から取り、`search/` の手書き認識結果とテキストボックスの RTF を加えます。手書き認識の行は `✍` を付けます。
 - 注釈は `notes/<entryUUID の最終バイト + 1>` のレコードから取り込みます。対象はストローク（field 7、`bv41` とパック形式の近似）、画像（field 1）、テキストボックス（field 8）です。
 - テキストボックスのスタイルは RTF から読み取ります。`font_size` は `\fsN` の半ポイント値を 2 で割って GoodNotes 寸法に戻し、6/11 を掛けた PDF pt です。field 10 は余白なので使いません。`\fs` が無い場合だけ field 27 を半ポイント値として使い、それも無ければ GoodNotes の既定 12pt を使います。
@@ -75,6 +75,12 @@ book.zip
 - 各ページは `file` が必須で、`text` または `text_file` のどちらか、任意で `words` と `width_pt`/`height_pt` を持ちます。`words` は `[文字オフセット, 文字数, x, y, w, h]`（PDF pt）です。
 - `width_pt`/`height_pt` がないページは、画素数と `dpi`（既定 72）から pt を計算します。宣言寸法と実画像寸法の差は警告に留めます。
 - `outline` は入れ子で持ち、`page` は 1 始まりです。`tags`、`folder`、`cover` は任意で、`cover` がなければ1ページ目を表紙にします。未知のフィールドは `books.meta` に残します。
-- ページ画像は JPEG または PNG に限定し、元の画素寸法と形式のまま `assets/<sha256>` へ保存します。画素数には上限を設けます。
+- ページ画像は JPEG・PNG・WebP を受け付け、元の画素寸法と形式のまま `assets/<sha256>` へ保存します。WebP もデコードして検証し、画素数には上限を設けます。
 - ZIP はエントリ数、展開後の合計サイズ、1ファイルのサイズに上限を設け、`..`、絶対パス、シンボリックリンク、重複エントリ、不正なパスを拒否します。画像が存在しない、デコードできない、画素数が上限を超える場合は取り込みを失敗させます。
 - OCR テキストと単語 bbox は `pages.text`、`pages.search_text`、`pages.words` に保存し、PGroonga で検索します。テキストのないページは検索対象外です。
+
+## 3. 画像注釈アセット
+
+画像注釈で使う画像は `POST /api/v1/books/{id}/assets` に画像 body を送って登録します。認証必須で、最大 20MiB です。Content-Type と先頭バイトの magic から PNG・JPEG・WebP を判定し、`image.Decode` で実際にデコードできることと画素数上限を確認してから、SHA-256 を計算して `assets/<sha256>` に元バイトのまま保存します。返す JSON は `{attachment, width_px, height_px, content_type}` です。
+
+`GET /api/v1/books/{id}/assets/{sha256}` は認証付きで保存済み画像を配信します。`Content-Type` は保存画像の形式に合わせ、`Cache-Control: private, max-age=31536000, immutable` と `ETag` を返します。同じ内容は同じ `attachment` になるため、画像注釈の `elements` は `attachment` に SHA-256、`frame` に PDF pt の位置と大きさを保存します。WebP は透過を保ったまま PDF 書き出し時に RGB と SMask へデコードされます。

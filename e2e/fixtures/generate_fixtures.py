@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Regenerate the small deterministic E2E fixtures (scan-book.zip and sample.pdf)."""
+import base64
 import json
 import struct
 import zlib
@@ -94,6 +95,23 @@ def main() -> None:
         zf.writestr("pages/0001.png", png_bytes(64, 96, (230, 220, 200)))
         zf.writestr("pages/0002.png", png_bytes(64, 96, (200, 220, 230)))
 
+    image_paste_meta = {
+        "format": "nekono-library-scan/1",
+        "title": "画像貼り付け fixture",
+        "author": "E2E 著者",
+        "language": "ja",
+        "dpi": 72,
+        "pages": [
+            {"file": "pages/0001.png", "text": "image-paste fixture page one", "width_pt": 64.0, "height_pt": 96.0},
+            {"file": "pages/0002.png", "text": "image-paste fixture page two", "width_pt": 64.0, "height_pt": 96.0},
+        ],
+        "outline": [{"title": "画像貼り付け", "page": 1, "children": []}],
+    }
+    with zipfile.ZipFile(HERE / "image-paste-book.zip", "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("meta.json", json.dumps(image_paste_meta, ensure_ascii=False, indent=2))
+        zf.writestr("pages/0001.png", png_bytes(64, 96, (225, 235, 220)))
+        zf.writestr("pages/0002.png", png_bytes(64, 96, (235, 225, 220)))
+
     pdf = build_pdf([
         "e2e-pdf-term Searchable PDF page one",
         "Second PDF page",
@@ -108,6 +126,15 @@ def main() -> None:
 
     evict_b = build_pdf([f"Eviction book B page {i + 1}" for i in range(2)])
     (HERE / "evict-b.pdf").write_bytes(evict_b)
+
+    # Small PNG/JPEG/WebP annotation fixtures. The WebP has a transparent right half.
+    annotation_images = {
+        "annot-image.png": "iVBORw0KGgoAAAANSUhEUgAAAAwAAAAICAYAAADN5B7xAAAAF0lEQVR4nGOUm3bnPwMJgIkUxaMaiAUA8RMCn7UKcgoAAAAASUVORK5CYII=",
+        "annot-image.jpg": "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAUDBAQEAwUEBAQFBQUGBwwIBwcHBw8LCwkMEQ8SEhEPERETFhwXExQaFRERGCEYGh0dHx8fExciJCIeJBweHx7/2wBDAQUFBQcGBw4ICA4eFBEUHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh7/wAARCAAKABADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDEooor8/P2U//Z",
+        "annot-image.webp": "UklGRiYAAABXRUJQVlA4TBoAAAAvD8ACEA8wKMM9tPMf8BALJvOX7g0hov+RCw==",
+    }
+    for name, encoded in annotation_images.items():
+        (HERE / name).write_bytes(base64.b64decode(encoded))
 
 
 if __name__ == "__main__":

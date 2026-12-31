@@ -10,6 +10,8 @@ import (
 	"image"
 	_ "image/jpeg"
 	_ "image/png"
+
+	_ "golang.org/x/image/webp"
 	"io"
 	"math"
 	"os"
@@ -321,7 +323,7 @@ func processScanImage(ctx context.Context, name string, raw []byte, sink AssetSi
 	if err != nil {
 		return "", 0, 0, fmt.Errorf("decode config: %w", err)
 	}
-	if format != "jpeg" && format != "png" {
+	if format != "jpeg" && format != "png" && format != "webp" {
 		return "", 0, 0, fmt.Errorf("unsupported image format %s", format)
 	}
 	if cfg.Width <= 0 || cfg.Height <= 0 || int64(cfg.Width)*int64(cfg.Height) > maxScanImagePixels {

@@ -3,6 +3,7 @@ package jobs
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"image"
 	"image/color"
@@ -367,6 +368,45 @@ func TestExportPage33KnownFrameStaysNearTop(t *testing.T) {
 	}
 	if mirroredInk > 2 {
 		t.Fatalf("known frame ink appears at mirrored bottom location: %d pixels", mirroredInk)
+	}
+}
+
+func TestExportAnnotatedPDFWebPImagePreservesTransparency(t *testing.T) {
+	st, err := storage.NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 16x12 lossless WebP: left half opaque magenta, right half transparent.
+	webpData, err := base64.StdEncoding.DecodeString("UklGRiYAAABXRUJQVlA4TBoAAAAvD8ACEA8wKMM9tPMf8BALJvOX7g0hov+RCw==")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bg := solidPNG(t, 100, 80, color.RGBA{240, 235, 225, 255})
+	putBlob(t, st, "assets/webp-bg", bg)
+	putBlob(t, st, "assets/"+strings.Repeat("d", 64), webpData)
+	r := &exportRunner{blobs: st, cacheDir: t.TempDir()}
+	key, err := r.run(context.Background(), "job-webp", "book-webp", "goodnotes", []pageForExport{{
+		Idx: 0, WidthPt: 100, HeightPt: 80,
+		BgRef: map[string]any{"kind": "image", "object_key": "assets/webp-bg"},
+		Elements: []json.RawMessage{json.RawMessage(`{
+			"id":"77777777-7777-4777-8777-777777777777","type":"image",
+			"attachment":"` + strings.Repeat("d", 64) + `","frame":[20,20,48,36]
+		}`)},
+	}}, nil)
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	img := rasterizeAtDPI(t, readExport(t, st, key), 0, 144)
+	sx := func(pt float64) int { return int(math.Round(pt * 2)) }
+	// Left half of the WebP image is opaque magenta.
+	r0, g0, b0 := rgbAt(img, sx(28), sx(30))
+	if !(r0 > 180 && b0 > 140 && g0 < 120) {
+		t.Fatalf("opaque WebP pixel=(%d,%d,%d) want magenta", r0, g0, b0)
+	}
+	// Right half is transparent, so the beige page background shows through.
+	r1, g1, b1 := rgbAt(img, sx(56), sx(30))
+	if math.Abs(float64(r1-240)) > 4 || math.Abs(float64(g1-235)) > 4 || math.Abs(float64(b1-225)) > 4 {
+		t.Fatalf("transparent WebP pixel=(%d,%d,%d) want background beige", r1, g1, b1)
 	}
 }
 
