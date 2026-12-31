@@ -347,33 +347,47 @@ func TestRealSampleAnnotatedExportCompare(t *testing.T) {
 		}
 	}
 
-	// Known sample values on page 33 (1-based).
-	var textPage = -1
-	var foundText bool
+	// Known sample values (1-based page numbers).
+	knownTexts := []struct {
+		page int
+		text string
+	}{
+		{page: 33, text: "真実発見と人権保障"},
+		{page: 36, text: "犯罪の証明があったときだけ有罪ら原則無罪"},
+		{page: 57, text: "捜査比例の原則も妥当するが、通常はこれらに吸収されるため問題にならない。"},
+	}
+	foundTexts := make(map[string]int, len(knownTexts))
 	var foundMarker bool
 	for _, d := range decoded {
-		if d.El.Type == "text" && normalizeText(d.El.Text) == "真実発見と人権保障" {
-			foundText = true
-			textPage = d.Page
-			if d.Page != 32 {
-				t.Errorf("known text page index=%d (page %d) want page 33", d.Page, d.Page+1)
-			}
-			if d.El.Font != "serif" {
-				t.Errorf("known text font=%q want serif", d.El.Font)
-			}
-			if math.Abs(d.El.FontSize-6.545) > 0.05 {
-				t.Errorf("known text font_size=%v want ~6.545", d.El.FontSize)
-			}
-			if len(d.El.Color) < 3 || d.El.Color[0] > 0.05 || d.El.Color[1] > 0.05 || d.El.Color[2] > 0.05 {
-				t.Errorf("known text color=%v want black", d.El.Color)
-			}
-			wantFrame := []float64{203.35, 237.30, 69.82, 20.73}
-			if len(d.El.Frame) != 4 {
-				t.Errorf("known text frame=%v", d.El.Frame)
-			} else {
-				for i, want := range wantFrame {
-					if math.Abs(d.El.Frame[i]-want) > 0.6 {
-						t.Errorf("known text frame[%d]=%v want ~%v (full %v)", i, d.El.Frame[i], want, d.El.Frame)
+		if d.El.Type == "text" {
+			normalized := normalizeText(d.El.Text)
+			for _, known := range knownTexts {
+				if normalized != normalizeText(known.text) {
+					continue
+				}
+				foundTexts[known.text] = d.Page
+				if d.Page != known.page-1 {
+					t.Errorf("known text %q page index=%d (page %d) want page %d", known.text, d.Page, d.Page+1, known.page)
+				}
+				if d.Page == 32 {
+					if d.El.Font != "serif" {
+						t.Errorf("known text font=%q want serif", d.El.Font)
+					}
+					if math.Abs(d.El.FontSize-6.545) > 0.05 {
+						t.Errorf("known text font_size=%v want ~6.545", d.El.FontSize)
+					}
+					if len(d.El.Color) < 3 || d.El.Color[0] > 0.05 || d.El.Color[1] > 0.05 || d.El.Color[2] > 0.05 {
+						t.Errorf("known text color=%v want black", d.El.Color)
+					}
+					wantFrame := []float64{203.35, 237.30, 69.82, 20.73}
+					if len(d.El.Frame) != 4 {
+						t.Errorf("known text frame=%v", d.El.Frame)
+					} else {
+						for i, want := range wantFrame {
+							if math.Abs(d.El.Frame[i]-want) > 0.6 {
+								t.Errorf("known text frame[%d]=%v want ~%v (full %v)", i, d.El.Frame[i], want, d.El.Frame)
+							}
+						}
 					}
 				}
 			}
@@ -394,8 +408,10 @@ func TestRealSampleAnnotatedExportCompare(t *testing.T) {
 			}
 		}
 	}
-	if !foundText {
-		t.Fatal("known page 33 text 真実発見と人権保障 not found in imported elements")
+	for _, known := range knownTexts {
+		if _, ok := foundTexts[known.text]; !ok {
+			t.Fatalf("known page %d text %q not found in imported elements", known.page, known.text)
+		}
 	}
 	if !foundMarker {
 		t.Fatal("known page 33 marker endpoints not found in imported elements")
@@ -421,18 +437,23 @@ func TestRealSampleAnnotatedExportCompare(t *testing.T) {
 	if len(comparePages) == 0 {
 		t.Fatal("no annotated pages to compare")
 	}
-	// Page 33 text must be present in both PDFs' text layer.
-	if textPage >= 0 && textPage < expDoc.NumPage() {
-		expText, err := expDoc.Text(textPage)
+	// Known annotation texts must be present in the exported PDF text layer.
+	for _, known := range knownTexts {
+		pageIdx := foundTexts[known.text]
+		if pageIdx < 0 || pageIdx >= expDoc.NumPage() {
+			t.Errorf("known text page %d out of export range", known.page)
+			continue
+		}
+		expText, err := expDoc.Text(pageIdx)
 		if err != nil {
-			t.Fatalf("extract exported page %d text: %v", textPage+1, err)
+			t.Fatalf("extract exported page %d text: %v", pageIdx+1, err)
 		}
-		if !strings.Contains(normalizeText(expText), "真実発見と人権保障") {
-			t.Errorf("exported page %d text missing known annotation text: %q", textPage+1, expText)
+		if !strings.Contains(normalizeText(expText), normalizeText(known.text)) {
+			t.Errorf("exported page %d text missing known annotation text %q: %q", pageIdx+1, known.text, expText)
 		}
-		if refText, err := refDoc.Text(textPage); err == nil && normalizeText(refText) != "" {
-			if !strings.Contains(normalizeText(refText), "真実発見と人権保障") {
-				t.Logf("reference page %d text did not contain annotation text directly: %q", textPage+1, refText)
+		if refText, err := refDoc.Text(pageIdx); err == nil && normalizeText(refText) != "" {
+			if !strings.Contains(normalizeText(refText), normalizeText(known.text)) {
+				t.Logf("reference page %d text did not contain annotation text directly: %q", pageIdx+1, refText)
 			}
 		}
 	}
