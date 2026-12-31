@@ -3878,30 +3878,30 @@ async function renderViewer(bookId, page) {
               <button type="button" class="annot-icon-btn" id="annot-paste-btn" aria-label="貼り付け" title="クリップボードから貼り付け">${ICON.paste}</button>
               <input id="annot-image-input" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden>
             </div>
-            <span class="annot-divider annot-options-divider hidden" aria-hidden="true"></span>
-            <div class="annot-tool-group annot-palette-group hidden" id="annot-palette-group">
-              <div class="annot-palette" id="annot-palette" role="group" aria-label="色"></div>
-            </div>
-            <span class="annot-divider annot-options-divider hidden" aria-hidden="true"></span>
-            <div class="annot-tool-group annot-width-presets hidden" id="annot-width-presets" role="group" aria-label="太さ"></div>
-            <div class="annot-tool-group annot-text-options hidden" id="annot-text-size-control" role="group" aria-label="テキスト設定">
-              <select id="annot-font-family" aria-label="フォント" title="フォント">
-                <option value="sans">Noto Sans</option>
-                <option value="serif">Noto Serif</option>
-                <option value="rounded">M PLUS Rounded 1c</option>
-              </select>
-              <input id="annot-font-size" type="number" min="4" max="200" step="0.5" value="16" aria-label="文字サイズ" title="文字サイズ">
-              <span class="annot-unit" aria-hidden="true">pt</span>
-              <input id="annot-text-toolbar-color" type="color" value="#24221f" aria-label="文字色" title="文字色">
-              <select id="annot-font-align" aria-label="文字配置" title="文字配置">
-                <option value="left">左</option>
-                <option value="center">中央</option>
-                <option value="right">右</option>
-              </select>
-            </div>
             <div class="annot-tool-group annot-history" role="group" aria-label="履歴">
               <button type="button" class="annot-icon-btn" id="annot-undo" aria-label="取り消し" title="取り消し" disabled>${ICON.undo}</button>
               <button type="button" class="annot-icon-btn" id="annot-redo" aria-label="やり直し" title="やり直し" disabled>${ICON.redo}</button>
+            </div>
+            <div class="annot-options-slot" id="annot-options-slot">
+              <div class="annot-tool-group annot-palette-group hidden" id="annot-palette-group">
+                <div class="annot-palette" id="annot-palette" role="group" aria-label="色"></div>
+              </div>
+              <div class="annot-tool-group annot-width-presets hidden" id="annot-width-presets" role="group" aria-label="太さ"></div>
+              <div class="annot-tool-group annot-text-options hidden" id="annot-text-size-control" role="group" aria-label="テキスト設定">
+                <select id="annot-font-family" aria-label="フォント" title="フォント">
+                  <option value="sans">Noto Sans</option>
+                  <option value="serif">Noto Serif</option>
+                  <option value="rounded">M PLUS Rounded 1c</option>
+                </select>
+                <input id="annot-font-size" type="number" min="4" max="200" step="0.5" value="16" aria-label="文字サイズ" title="文字サイズ">
+                <span class="annot-unit" aria-hidden="true">pt</span>
+                <input id="annot-text-toolbar-color" type="color" value="#24221f" aria-label="文字色" title="文字色">
+                <select id="annot-font-align" aria-label="文字配置" title="文字配置">
+                  <option value="left">左</option>
+                  <option value="center">中央</option>
+                  <option value="right">右</option>
+                </select>
+              </div>
             </div>
             <span class="annot-meta">
               <span class="sr-only annot-count" id="annot-count" data-count="0">0 件</span>
@@ -4011,7 +4011,19 @@ async function renderViewer(bookId, page) {
       nodes[nextIdx].focus();
     }
   }, { signal: viewerUiSignal });
+  const clearPagebarSelectionIfNeeded = () => {
+    const sel = window.getSelection?.();
+    if (!sel || sel.rangeCount === 0) return;
+    const active = document.activeElement;
+    if (active?.matches?.('input, textarea, [contenteditable="true"], [contenteditable=""]')) return;
+    const node = sel.anchorNode;
+    const el = node && (node.nodeType === 1 ? node : node.parentElement);
+    if (!el || el.closest('input, textarea, [contenteditable="true"], [contenteditable=""], #text-inline-editor')) return;
+    if (!el.closest('.viewer-pagebar, .annot-toolbar')) return;
+    sel.removeAllRanges();
+  };
   const go = (n) => {
+    clearPagebarSelectionIfNeeded();
     const bounded = Math.max(0, Math.min(total - 1, n));
     if (bounded === targetPage && (bounded === currentPage || loadingTargetPage === bounded)) return;
     if (bounded === targetPage && loadingTargetPage !== null) return;
