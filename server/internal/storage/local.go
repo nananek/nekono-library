@@ -112,10 +112,6 @@ func (l *Local) Stat(_ context.Context, key string) (Info, error) {
 	}, nil
 }
 
-type localMultipart struct {
-	dir string
-}
-
 func (l *Local) CreateMultipartUpload(_ context.Context, key, _ string) (string, error) {
 	if err := ValidateKey(key); err != nil {
 		return "", err

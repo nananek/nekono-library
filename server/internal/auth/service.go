@@ -5,9 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"errors"
-	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -385,18 +383,4 @@ func (s *Service) FinishLogin(ctx context.Context, challengeID string, r *http.R
 	}
 	s.limiter.Reset(rateKey)
 	return s.createSession(ctx, userAgent)
-}
-
-func RandomID() string {
-	var b [16]byte
-	_, _ = rand.Read(b[:])
-	return hex.EncodeToString(b[:])
-}
-
-func (s *Service) statusInfo(ctx context.Context) (map[string]any, error) {
-	has, err := s.HasPasskeys(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("passkey status: %w", err)
-	}
-	return map[string]any{"has_passkeys": has, "username": s.cfg.Username}, nil
 }

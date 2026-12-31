@@ -116,23 +116,3 @@ func EscapeLike(s string) string {
 	s = strings.ReplaceAll(s, `_`, `\_`)
 	return s
 }
-
-// HitBoxes returns word boxes overlapping the original rune range.
-func HitBoxes(words []WordRange, start, end int) []WordRange {
-	var out []WordRange
-	for _, w := range words {
-		if w.Off < end && w.Off+w.Len > start {
-			out = append(out, w)
-		}
-	}
-	return out
-}
-
-type WordRange struct {
-	Off int
-	Len int
-	X   float64
-	Y   float64
-	W   float64
-	H   float64
-}

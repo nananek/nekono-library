@@ -30,12 +30,6 @@ func gnBytesField(num int, b []byte) []byte {
 	out = append(out, gnVarint(uint64(len(b)))...)
 	return append(out, b...)
 }
-func gnDoubleField(num int, v float64) []byte {
-	out := gnTag(num, 1)
-	var buf [8]byte
-	binary.LittleEndian.PutUint64(buf[:], math.Float64bits(v))
-	return append(out, buf[:]...)
-}
 func gnFloatField(num int, v float32) []byte {
 	out := gnTag(num, 5)
 	var buf [4]byte

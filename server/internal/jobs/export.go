@@ -127,10 +127,6 @@ type pdfBuilder struct {
 	objs map[int][]byte
 }
 
-func newPDFBuilder() *pdfBuilder {
-	return &pdfBuilder{next: 3, objs: map[int][]byte{}}
-}
-
 func (b *pdfBuilder) alloc() int {
 	if b.objs == nil {
 		b.objs = map[int][]byte{}
@@ -729,7 +725,6 @@ func (m *pdfFontManager) get(kind string) (*embeddedPDFFont, error) {
 		units:       units,
 		ascentEm:    float64(metrics.Ascent) / 64 / units,
 		descentEm:   float64(metrics.Descent) / 64 / units,
-		xHeightEm:   float64(metrics.XHeight) / 64 / units,
 		capHeightEm: float64(metrics.CapHeight) / 64 / units,
 		bbox: [4]float64{
 			float64(bounds.Min.X) / 64 / units * 1000,
@@ -768,7 +763,6 @@ type embeddedPDFFont struct {
 	units       float64
 	ascentEm    float64
 	descentEm   float64
-	xHeightEm   float64
 	capHeightEm float64
 	bbox        [4]float64
 	resName     string

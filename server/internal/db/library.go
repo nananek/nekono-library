@@ -82,10 +82,6 @@ func (s *Store) CreateFolder(ctx context.Context, parentID *string, name string)
 	return f, nil
 }
 
-func (s *Store) CreateFolderByPath(ctx context.Context, path string) (*string, error) {
-	return s.GetOrCreateFolderPath(ctx, path)
-}
-
 func (s *Store) UpdateFolder(ctx context.Context, id string, name *string, parentSet bool, parentID *string) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {

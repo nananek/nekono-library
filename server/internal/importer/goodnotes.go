@@ -142,11 +142,8 @@ func ParseGoodNotes(ctx context.Context, zipPath string, sink AssetSink) (*Parse
 		pf := ev.Payload
 		switch ev.Kind {
 		case 30:
-			if v, c, ok := lwwStringField(pf, 2); ok && v != "" {
+			if v, _, ok := lwwStringField(pf, 2); ok && v != "" {
 				origFilename = v
-				if title == "" || c > titleCounter {
-					// Fallback title from original filename if type 31 is absent.
-				}
 			}
 		case 31:
 			if v, c, ok := lwwStringField(pf, 2); ok && v != "" {
@@ -1164,26 +1161,6 @@ func firstBV41CoordPair(blob []byte, start, span int) ([2]float64, bool) {
 	return [2]float64{}, false
 }
 
-func bv41IsSmooth(pts [][2]float64, thresh float64) bool {
-	if len(pts) < 2 {
-		return false
-	}
-	d := make([]float64, 0, len(pts)-1)
-	for i := 0; i+1 < len(pts); i++ {
-		dx := pts[i][0] - pts[i+1][0]
-		dy := pts[i][1] - pts[i+1][1]
-		d = append(d, math.Sqrt(dx*dx+dy*dy))
-	}
-	sort.Float64s(d)
-	var median float64
-	if len(d)%2 == 1 {
-		median = d[len(d)/2]
-	} else {
-		median = (d[len(d)/2-1] + d[len(d)/2]) / 2.0
-	}
-	return median < thresh
-}
-
 func safeZipEntries(files []*zip.File) (map[string]*zip.File, error) {
 	if len(files) > maxZipEntries {
 		return nil, fmt.Errorf("%w: too many entries", ErrInvalidArchive)
@@ -1222,78 +1199,6 @@ func safeZipEntries(files []*zip.File) (map[string]*zip.File, error) {
 		entries[name] = f
 	}
 	return entries, nil
-}
-
-func isMostlyPrintable(b []byte) bool {
-	if len(b) == 0 {
-		return false
-	}
-	bad := 0
-	total := 0
-	for _, r := range string(b) {
-		total++
-		if r == '\n' || r == '\r' || r == '\t' {
-			continue
-		}
-		if r < 0x20 || r == 0x7f || r == '\uFFFD' {
-			bad++
-		}
-	}
-	return total > 0 && bad*10 < total
-}
-
-func extractNotesText(data []byte) string {
-	var parts []string
-	if idx := bytes.Index(data, []byte(`{\rtf`)); idx >= 0 {
-		for i := idx; i < len(data); i++ {
-			if data[i] == '{' && i+4 < len(data) && string(data[i:i+5]) == `{\rtf` {
-				block := extractBalancedRTF(data[i:])
-				if block != "" {
-					if t := rtfToText(block); strings.TrimSpace(t) != "" {
-						parts = append(parts, strings.TrimSpace(t))
-					}
-				}
-				i += len(block) - 1
-			}
-		}
-	}
-	if len(parts) == 0 {
-		for _, s := range extractReadableStrings(data) {
-			s = strings.TrimSpace(s)
-			if s == "" || strings.Contains(s, `\rtf`) {
-				continue
-			}
-			if len([]rune(s)) >= 2 {
-				parts = append(parts, s)
-			}
-		}
-	}
-	return strings.Join(parts, "\n")
-}
-
-func extractBalancedRTF(b []byte) string {
-	depth := 0
-	start := -1
-	for i := 0; i < len(b); i++ {
-		switch b[i] {
-		case '{':
-			if depth == 0 {
-				start = i
-			}
-			depth++
-		case '}':
-			if depth > 0 {
-				depth--
-				if depth == 0 && start >= 0 {
-					return string(b[start : i+1])
-				}
-			}
-		}
-	}
-	if start >= 0 {
-		return string(b[start:])
-	}
-	return ""
 }
 
 type rtfTextPiece struct {
@@ -1427,16 +1332,6 @@ func parseRTFFonts(rtf string) map[int]rtfFontDef {
 		search = close + 1
 		if search >= len(rtf) {
 			break
-		}
-	}
-	return out
-}
-
-func parseRTFFontCharsets(rtf string) map[int]int {
-	out := make(map[int]int)
-	for id, def := range parseRTFFonts(rtf) {
-		if def.HasCharset {
-			out[id] = def.Charset
 		}
 	}
 	return out
@@ -2068,9 +1963,7 @@ type rtfStyleInfo struct {
 	FontSizeHalf int
 	HasFontSize  bool
 	Color        [4]float64
-	HasColor     bool
 	Align        string
-	FontName     string
 	FontFamily   string
 }
 
@@ -2192,9 +2085,7 @@ func decodeRTFText(rtf string) (string, rtfStyleInfo) {
 					FontSizeHalf: piece.fontSizeHalf,
 					HasFontSize:  piece.hasFontSize,
 					Color:        pieceColor,
-					HasColor:     piece.hasColor,
 					Align:        pieceAlign,
-					FontName:     fontName,
 					FontFamily:   fontFamily,
 				},
 				order: idx,
@@ -2213,9 +2104,4 @@ func decodeRTFText(rtf string) (string, rtfStyleInfo) {
 	}
 	txt := strings.TrimSpace(b.String())
 	return textsanitize.String(txt), style
-}
-
-func rtfToText(rtf string) string {
-	txt, _ := decodeRTFText(rtf)
-	return txt
 }

@@ -279,10 +279,6 @@ type zipReadBudget struct {
 	limit int64
 }
 
-func readZipFile(f *zip.File, limit int64) ([]byte, error) {
-	return readZipFileBudget(f, limit, nil)
-}
-
 func readZipFileBudget(f *zip.File, limit int64, budget *zipReadBudget) ([]byte, error) {
 	rc, err := f.Open()
 	if err != nil {

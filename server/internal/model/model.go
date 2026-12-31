@@ -177,20 +177,6 @@ func PageIndexFromNumberForStorage(number PageNumber) (PageIndex, bool) {
 	return PageIndexFromNumber(number), true
 }
 
-func ClampPageNumber(number PageNumber, pageCount int) PageNumber {
-	if number < 1 {
-		return 1
-	}
-	if pageCount > 0 && int(number) > pageCount {
-		return PageNumber(pageCount)
-	}
-	return number
-}
-
-func ClampPageIndex(index PageIndex, pageCount int) PageIndex {
-	return PageIndexFromNumber(ClampPageNumber(PageNumberFromIndex(index), pageCount))
-}
-
 type Hit struct {
 	BookID      string     `json:"book_id"`
 	BookTitle   string     `json:"book_title"`
