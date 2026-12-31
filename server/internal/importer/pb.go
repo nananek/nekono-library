@@ -155,33 +155,3 @@ func firstNum(fs []pbField, num int) (float64, bool) {
 	}
 	return 0, false
 }
-
-func extractReadableStrings(data []byte) []string {
-	fs, err := parsePBFields(data)
-	if err != nil {
-		return nil
-	}
-	var out []string
-	var walk func([]pbField, int)
-	walk = func(fs []pbField, depth int) {
-		if depth > 8 {
-			return
-		}
-		for _, f := range fs {
-			if f.Wire != 2 || len(f.Bytes) == 0 {
-				continue
-			}
-			if s, ok := f.asString(); ok {
-				if len([]rune(s)) >= 1 {
-					out = append(out, s)
-				}
-				continue
-			}
-			if sub, err := parsePBFields(f.Bytes); err == nil && len(sub) > 0 {
-				walk(sub, depth+1)
-			}
-		}
-	}
-	walk(fs, 0)
-	return out
-}

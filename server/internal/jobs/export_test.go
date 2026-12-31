@@ -3,13 +3,15 @@ package jobs
 import (
 	"bytes"
 	"context"
-	"fmt"
 	"image"
 	"image/color"
 	"image/jpeg"
 	"image/png"
 	"strings"
 	"testing"
+	"testing/fstest"
+
+	"golang.org/x/image/font/gofont/goregular"
 
 	"github.com/nananek/nekono-library/server/internal/model"
 	pdfpkg "github.com/nananek/nekono-library/server/internal/pdf"
@@ -69,72 +71,41 @@ func TestBuildImagePDF(t *testing.T) {
 	}
 }
 
+func TestBuildPDFWithEmbeddedFont(t *testing.T) {
+	loader := &fontLoader{fsys: fstest.MapFS{
+		"fonts/NotoSansJP.ttf": &fstest.MapFile{Data: goregular.TTF},
+	}}
+	page := imagePage{
+		Data: testImage(t, "jpeg", 40, 40), WidthPt: 100, HeightPt: 100,
+		Elements: []exportElement{{
+			Type: "text", Frame: [4]float64{5, 5, 80, 20}, Text: "Hello",
+			Font: "sans", FontSize: 12, Color: [4]float64{0, 0, 0, 1},
+		}},
+	}
+	out, err := buildPDF([]imagePage{page}, loader)
+	if err != nil {
+		t.Fatalf("buildPDF with embedded font: %v", err)
+	}
+	if !bytes.HasPrefix(out, []byte("%PDF-")) {
+		t.Fatal("output is not a PDF")
+	}
+	if !bytes.Contains(out, []byte("/FontDescriptor")) || !bytes.Contains(out, []byte("/CapHeight")) {
+		t.Fatal("font descriptor metrics missing from generated PDF")
+	}
+	doc, err := pdfpkg.Parse(out)
+	if err != nil {
+		t.Fatalf("parse generated pdf: %v", err)
+	}
+	if doc.PageCount != 1 || doc.Pages[0].Text != "Hello" {
+		t.Fatalf("parsed font pdf page=%d text=%q", doc.PageCount, doc.Pages[0].Text)
+	}
+}
+
 func min(a, b int) int {
 	if a < b {
 		return a
 	}
 	return b
-}
-
-func buildTextPDF(texts []string) []byte {
-	var b bytes.Buffer
-	n := len(texts)
-	fontNum := 3 + 2*n
-	var kids []string
-	for i := 0; i < n; i++ {
-		kids = append(kids, fmt.Sprintf("%d 0 R", 3+2*i))
-	}
-	type object struct {
-		num    int
-		body   string
-		stream string
-	}
-	var objs []object
-	objs = append(objs,
-		object{num: 1, body: "<< /Type /Catalog /Pages 2 0 R >>"},
-		object{num: 2, body: fmt.Sprintf("<< /Type /Pages /Kids [%s] /Count %d >>", strings.Join(kids, " "), n)},
-	)
-	for i, text := range texts {
-		pageNum := 3 + 2*i
-		contentNum := 4 + 2*i
-		objs = append(objs,
-			object{num: pageNum, body: fmt.Sprintf("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Contents %d 0 R /Resources << /Font << /F1 %d 0 R >> >> >>", contentNum, fontNum)},
-			object{num: contentNum, stream: fmt.Sprintf("BT /F1 12 Tf 20 350 Td (%s) Tj ET\n", text)},
-		)
-	}
-	objs = append(objs, object{num: fontNum, body: "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"})
-	for i := 0; i < len(objs); i++ {
-		for j := i + 1; j < len(objs); j++ {
-			if objs[j].num < objs[i].num {
-				objs[i], objs[j] = objs[j], objs[i]
-			}
-		}
-	}
-	b.WriteString("%PDF-1.4\n")
-	maxNum := 0
-	for _, o := range objs {
-		if o.num > maxNum {
-			maxNum = o.num
-		}
-	}
-	offsets := make([]int, maxNum+1)
-	for _, o := range objs {
-		offsets[o.num] = b.Len()
-		fmt.Fprintf(&b, "%d 0 obj\n", o.num)
-		if o.stream != "" {
-			fmt.Fprintf(&b, "<< /Length %d >>\nstream\n%sendstream\n", len(o.stream), o.stream)
-		} else {
-			b.WriteString(o.body)
-		}
-		b.WriteString("\nendobj\n")
-	}
-	xref := b.Len()
-	fmt.Fprintf(&b, "xref\n0 %d\n0000000000 65535 f \n", maxNum+1)
-	for i := 1; i <= maxNum; i++ {
-		fmt.Fprintf(&b, "%010d 00000 n \n", offsets[i])
-	}
-	fmt.Fprintf(&b, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", maxNum+1, xref)
-	return b.Bytes()
 }
 
 func putBlob(t *testing.T, st storage.BlobStore, key string, data []byte) {

@@ -3,6 +3,64 @@
 # localhost TCP->UDS proxy, then runs the given command (default: Playwright).
 set -euo pipefail
 
+wait_for_services() {
+  local pg_name="$1"
+  local sgw_name="$2"
+  local pg_socket_dir="$3"
+  local sgw_socket_dir="$4"
+  local pg_attempts="${PG_WAIT_ATTEMPTS:-90}"
+  local sgw_attempts="${SGW_WAIT_ATTEMPTS:-60}"
+  local interval="${WAIT_INTERVAL:-1}"
+
+  pg_ready() {
+    test -S "$pg_socket_dir/.s.PGSQL.5432" || return 1
+    # initdb 用の一時サーバーではなく、最終的な postgres が PID 1 になるまで待つ。
+    [ "$(docker exec "$pg_name" cat /proc/1/comm 2>/dev/null || true)" = "postgres" ] || return 1
+    docker exec "$pg_name" pg_isready -U library -d library -h /var/run/postgresql >/dev/null 2>&1 || return 1
+    docker exec "$pg_name" psql -U library -d library -h /var/run/postgresql \
+      -v ON_ERROR_STOP=1 -Atc 'SELECT 1' >/dev/null 2>&1 || return 1
+  }
+  sgw_ready() {
+    test -S "$sgw_socket_dir/s3.sock" || return 1
+    curl --silent --max-time 2 --unix-socket "$sgw_socket_dir/s3.sock" \
+      http://localhost/ >/dev/null 2>&1 || return 1
+  }
+
+  for _ in $(seq 1 "$pg_attempts"); do
+    if pg_ready; then
+      break
+    fi
+    sleep "$interval"
+  done
+  for _ in $(seq 1 "$sgw_attempts"); do
+    if sgw_ready; then
+      break
+    fi
+    sleep "$interval"
+  done
+
+  if ! pg_ready; then
+    echo "PostgreSQL + PGroonga is not ready" >&2
+    docker logs "$pg_name" >&2 || true
+    return 1
+  fi
+  if ! sgw_ready; then
+    echo "VersityGW is not ready" >&2
+    docker logs "$sgw_name" >&2 || true
+    return 1
+  fi
+}
+
+if [ "${1:-}" = "--wait-services" ]; then
+  shift
+  if [ "$#" -ne 4 ]; then
+    echo "usage: $0 --wait-services <pg-container> <sgw-container> <pg-socket-dir> <sgw-socket-dir>" >&2
+    exit 2
+  fi
+  wait_for_services "$@"
+  exit 0
+fi
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 PORT="${E2E_PORT:-8080}"
 USERNAME="${E2E_USERNAME:-owner}"
@@ -69,17 +127,12 @@ docker run -d --name "$SGW_NAME" --network=none \
   -c 'umask 000; exec /usr/local/bin/docker-entrypoint.sh' \
   >"$LOG_DIR/sgw-docker.log" 2>&1
 
-for _ in $(seq 1 60); do
-  if [ -S "$RUN_DIR/pg-socket/.s.PGSQL.5432" ] && \
-     [ -S "$RUN_DIR/sgw-socket/s3.sock" ] && \
-     docker exec "$PG_NAME" pg_isready -U library -d library -h /var/run/postgresql >/dev/null 2>&1; then
-    break
-  fi
-  sleep 1
-done
-test -S "$RUN_DIR/pg-socket/.s.PGSQL.5432" || { echo "PostgreSQL socket not ready" >&2; docker logs "$PG_NAME" >&2 || true; exit 1; }
-test -S "$RUN_DIR/sgw-socket/s3.sock" || { echo "VersityGW socket not ready" >&2; docker logs "$SGW_NAME" >&2 || true; exit 1; }
-sleep 1
+WAIT_SERVICES="$ROOT/e2e/scripts/wait-services.sh"
+if [ -f "$WAIT_SERVICES" ]; then
+  bash "$WAIT_SERVICES" "$PG_NAME" "$SGW_NAME" "$RUN_DIR/pg-socket" "$RUN_DIR/sgw-socket"
+else
+  bash "${BASH_SOURCE[0]}" --wait-services "$PG_NAME" "$SGW_NAME" "$RUN_DIR/pg-socket" "$RUN_DIR/sgw-socket"
+fi
 
 if [ -n "${LIBRARY_SERVER_BIN:-}" ]; then
   BIN="$LIBRARY_SERVER_BIN"

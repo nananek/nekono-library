@@ -66,12 +66,6 @@ func (s *Store) SetUploadMultipartID(ctx context.Context, id, multipartID string
 	return err
 }
 
-func (s *Store) UpdateUploadProgress(ctx context.Context, id string, received int64, multipartID string) error {
-	_, err := s.pool.Exec(ctx, `UPDATE uploads SET received=$2,
-		multipart_id=CASE WHEN $3 <> '' THEN $3 ELSE multipart_id END WHERE id=$1::uuid`, id, received, multipartID)
-	return err
-}
-
 func (s *Store) SetUploadPart(ctx context.Context, id string, part int, info model.UploadPartInfo) (int64, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -123,11 +117,6 @@ func (s *Store) CompleteUpload(ctx context.Context, id string, metadata map[stri
 
 func (s *Store) DeleteUpload(ctx context.Context, id string) error {
 	_, err := s.pool.Exec(ctx, `DELETE FROM uploads WHERE id=$1::uuid`, id)
-	return err
-}
-
-func (s *Store) MarkUploadExpired(ctx context.Context, id string) error {
-	_, err := s.pool.Exec(ctx, `UPDATE uploads SET state='expired' WHERE id=$1::uuid`, id)
 	return err
 }
 
