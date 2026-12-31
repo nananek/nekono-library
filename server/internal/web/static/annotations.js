@@ -47,6 +47,1016 @@ const SWIPE_MAX_DURATION_MS = 900;
 const TOOL_NAMES = ['pen', 'marker', 'text', 'image', 'eraser', 'hand'];
 const IMAGE_MIME_TYPES = ['image/png', 'image/jpeg', 'image/webp'];
 const PASTE_IMAGE_OFFSET_PT = 12;
+const PENDING_OPS_PREFIX = 'nekono-pending-annotation-ops-v1:';
+const PENDING_OPS_FALLBACK_PREFIX = 'nekono-pending-annotation-ops-fallback-v1:';
+const FAILED_OPS_PREFIX = 'nekono-failed-annotation-ops-v1:';
+const FAILED_OPS_FALLBACK_PREFIX = 'nekono-failed-annotation-ops-fallback-v1:';
+const QUARANTINE_OVERFLOW_PREFIX = 'nekono-quarantine-overflow-v1:';
+const QUARANTINE_OVERFLOW_FALLBACK_PREFIX = 'nekono-quarantine-overflow-fallback-v1:';
+const PENDING_OPS_MAX_OPS = 500;
+const PENDING_OPS_MAX_BYTES = 1024 * 1024;
+const FAILED_OPS_MAX_OPS = 500;
+const FAILED_OPS_MAX_BYTES = PENDING_OPS_MAX_BYTES + 4096;
+
+const deviceState = { id: '', promise: null, registered: false };
+const annotationBookLocks = new Map();
+const syncSession = {
+  api: null,
+  userId: '',
+  activeEditor: null,
+  listenersInstalled: false,
+  flushing: false,
+  retryTimer: 0,
+  retryDelay: RETRY_BASE_MS,
+  storageIssue: null,
+  quarantineOverflow: null,
+};
+
+function newUuid() {
+  if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID();
+  if (typeof globalThis.crypto?.getRandomValues !== 'function') {
+    throw new Error('secure random source unavailable');
+  }
+  const bytes = new Uint8Array(16);
+  globalThis.crypto.getRandomValues(bytes);
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+function getOrCreateDeviceId() {
+  if (deviceState.id) return deviceState.id;
+  let id = '';
+  try { id = localStorage.getItem(DEVICE_KEY) || ''; } catch { id = ''; }
+  if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/.test(id)) {
+    id = newUuid();
+    try { localStorage.setItem(DEVICE_KEY, id); } catch { /* storage can be unavailable */ }
+  }
+  deviceState.id = id;
+  return id;
+}
+
+function deviceName() {
+  const ua = navigator.userAgent || '';
+  if (/iPad/i.test(ua)) return 'iPad PWA';
+  return 'Web PWA';
+}
+
+function resetDeviceRegistration() {
+  deviceState.registered = false;
+  deviceState.promise = null;
+}
+
+async function ensureDeviceRegistered(api, { force = false } = {}) {
+  const id = getOrCreateDeviceId();
+  if (deviceState.registered && !force) return id;
+  if (!force && deviceState.promise) return deviceState.promise;
+  const p = (async () => {
+    try {
+      await api('/api/v1/devices', {
+        method: 'POST',
+        body: { id: deviceState.id, name: deviceName() },
+      });
+      deviceState.registered = true;
+      return deviceState.id;
+    } catch (e) {
+      deviceState.registered = false;
+      if (e?.status === 400 && e?.code === 'invalid_device_id') {
+        deviceState.id = newUuid();
+        try { localStorage.setItem(DEVICE_KEY, deviceState.id); } catch { /* ignore */ }
+      }
+      throw e;
+    } finally {
+      if (deviceState.promise === p) deviceState.promise = null;
+    }
+  })();
+  deviceState.promise = p;
+  return p;
+}
+
+function isPermanentError(e) {
+  const status = Number(e?.status) || 0;
+  if (status < 400 || status >= 500) return false;
+  return status !== 401 && status !== 403 && status !== 408 && status !== 429;
+}
+
+function withAnnotationBookLock(userId, bookId, fn) {
+  const key = `${userId}\u0000${bookId}`;
+  const previous = annotationBookLocks.get(key) || Promise.resolve();
+  const run = previous.catch(() => {}).then(fn);
+  let tracked;
+  tracked = run.catch(() => {}).finally(() => {
+    if (annotationBookLocks.get(key) === tracked) annotationBookLocks.delete(key);
+  });
+  annotationBookLocks.set(key, tracked);
+  return run;
+}
+
+function pendingOpsKey(userId) {
+  return PENDING_OPS_PREFIX + encodeURIComponent(String(userId || 'anonymous'));
+}
+
+function pendingFallbackKey(userId) {
+  return PENDING_OPS_FALLBACK_PREFIX + encodeURIComponent(String(userId || 'anonymous'));
+}
+
+function failedOpsKey(userId) {
+  return FAILED_OPS_PREFIX + encodeURIComponent(String(userId || 'anonymous'));
+}
+
+function failedFallbackKey(userId) {
+  return FAILED_OPS_FALLBACK_PREFIX + encodeURIComponent(String(userId || 'anonymous'));
+}
+
+function quarantineOverflowKey(userId) {
+  return QUARANTINE_OVERFLOW_PREFIX + encodeURIComponent(String(userId || 'anonymous'));
+}
+
+function quarantineOverflowFallbackKey(userId) {
+  return QUARANTINE_OVERFLOW_FALLBACK_PREFIX + encodeURIComponent(String(userId || 'anonymous'));
+}
+
+function getStorage(kind) {
+  try {
+    if (kind === 'session') return typeof sessionStorage !== 'undefined' ? sessionStorage : null;
+    return typeof localStorage !== 'undefined' ? localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+function emptyUserQueue() {
+  return { v: 1, books: Object.create(null) };
+}
+
+function sanitizePendingRecord(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const op = raw.op;
+  if (!op || typeof op !== 'object') return null;
+  if (typeof op.op_id !== 'string' || !op.op_id) return null;
+  if (typeof op.elem_id !== 'string' || !op.elem_id) return null;
+  if (op.kind !== 'upsert' && op.kind !== 'delete') return null;
+  const pageNumber = Number(op.page_idx);
+  if (!Number.isInteger(pageNumber) || pageNumber < 1) return null;
+  const counter = Number(op.lww?.counter);
+  if (!Number.isInteger(counter) || counter < 0) return null;
+  const hash = op.lww?.hash;
+  if (typeof hash !== 'string' || !hash || hash.length > 256) return null;
+  if (typeof op.device_id !== 'string' || !op.device_id) return null;
+  if (op.kind === 'upsert' && (!op.element || typeof op.element !== 'object' || Array.isArray(op.element))) return null;
+  const cleanOp = {
+    op_id: op.op_id,
+    page_idx: pageNumber,
+    elem_id: op.elem_id,
+    kind: op.kind,
+    lww: { counter, hash },
+    device_id: op.device_id,
+  };
+  if (op.kind === 'upsert') cleanOp.element = op.element;
+  const rec = { op: cleanOp, element: op.kind === 'upsert' ? op.element : null };
+  if (raw.failure && typeof raw.failure === 'object') {
+    const status = Number(raw.failure.status);
+    rec.failure = {
+      status: Number.isFinite(status) ? status : 0,
+      code: typeof raw.failure.code === 'string' ? raw.failure.code : '',
+      message: typeof raw.failure.message === 'string' ? raw.failure.message : '',
+      failed_at: typeof raw.failure.failed_at === 'string' ? raw.failure.failed_at : new Date().toISOString(),
+    };
+  }
+  return rec;
+}
+
+function sanitizeFailedRecord(raw) {
+  const base = sanitizePendingRecord(raw);
+  if (!base) return null;
+  const status = Number(raw.status);
+  const rec = {
+    ...base,
+    status: Number.isFinite(status) ? status : 0,
+    code: typeof raw.code === 'string' ? raw.code : '',
+    message: typeof raw.message === 'string' ? raw.message : '',
+    failed_at: typeof raw.failed_at === 'string' ? raw.failed_at : new Date().toISOString(),
+  };
+  if (raw.oversized === true) rec.oversized = true;
+  const originalBytes = Number(raw.original_bytes);
+  if (Number.isFinite(originalBytes) && originalBytes > 0) rec.original_bytes = originalBytes;
+  return rec;
+}
+
+function markUnsaved(rec) {
+  try {
+    Object.defineProperty(rec, 'unsaved', { value: true, writable: true, enumerable: false, configurable: true });
+  } catch {
+    rec.unsaved = true;
+  }
+  return rec;
+}
+
+function readQueue(storage, key, sanitize) {
+  if (!storage) return emptyUserQueue();
+  let raw = null;
+  try { raw = storage.getItem(key); } catch { return emptyUserQueue(); }
+  if (!raw) return emptyUserQueue();
+  let parsed;
+  try { parsed = JSON.parse(raw); } catch {
+    try { storage.removeItem(key); } catch { /* ignore */ }
+    return emptyUserQueue();
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) ||
+      !parsed.books || typeof parsed.books !== 'object' || Array.isArray(parsed.books)) {
+    try { storage.removeItem(key); } catch { /* ignore */ }
+    return emptyUserQueue();
+  }
+  const data = emptyUserQueue();
+  const seen = new Set();
+  let changed = false;
+  for (const [bookId, list] of Object.entries(parsed.books)) {
+    if (typeof bookId !== 'string' || !bookId || !Array.isArray(list)) {
+      changed = true;
+      continue;
+    }
+    const cleanList = [];
+    for (const entry of list) {
+      const rec = sanitize(entry);
+      if (!rec || seen.has(rec.op.op_id)) {
+        changed = true;
+        continue;
+      }
+      seen.add(rec.op.op_id);
+      cleanList.push(rec);
+    }
+    if (cleanList.length) data.books[bookId] = cleanList;
+    else if (list.length) changed = true;
+  }
+  if (changed) {
+    try {
+      if (Object.keys(data.books).length) storage.setItem(key, JSON.stringify(data));
+      else storage.removeItem(key);
+    } catch { /* ignore */ }
+  }
+  return data;
+}
+
+function copyQueueData(data) {
+  const copy = emptyUserQueue();
+  for (const [bookId, list] of Object.entries(data.books)) {
+    copy.books[bookId] = list.map((rec) => JSON.parse(JSON.stringify(rec)));
+  }
+  return copy;
+}
+
+function totalPendingOps(data) {
+  let total = 0;
+  for (const list of Object.values(data.books)) total += list.length;
+  return total;
+}
+
+function allQueueRecords(data) {
+  const out = [];
+  for (const list of Object.values(data.books)) {
+    for (const rec of list) out.push(rec);
+  }
+  return out;
+}
+
+function writeQueue(storage, key, data) {
+  if (!storage) return false;
+  try {
+    if (!totalPendingOps(data)) {
+      try { storage.removeItem(key); } catch { /* ignore */ }
+      return true;
+    }
+    storage.setItem(key, JSON.stringify(data));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function readPendingQueues(userId) {
+  const main = readQueue(getStorage('local'), pendingOpsKey(userId), sanitizePendingRecord);
+  const fallback = readQueue(getStorage('session'), pendingFallbackKey(userId), sanitizePendingRecord);
+  return { main, fallback };
+}
+
+function combinedPendingForBook(main, fallback, bookId) {
+  const mainList = Array.isArray(main.books[bookId]) ? main.books[bookId] : [];
+  const fallbackList = Array.isArray(fallback.books[bookId]) ? fallback.books[bookId] : [];
+  const seen = new Set(mainList.map((rec) => rec.op.op_id));
+  const out = mainList.slice();
+  for (const rec of fallbackList) {
+    if (seen.has(rec.op.op_id)) continue;
+    seen.add(rec.op.op_id);
+    out.push(markUnsaved(rec));
+  }
+  return out;
+}
+
+function loadBookPendingOps(userId, bookId) {
+  const { main, fallback } = readPendingQueues(userId);
+  return combinedPendingForBook(main, fallback, bookId);
+}
+
+function listPendingBookIds(userId) {
+  const { main, fallback } = readPendingQueues(userId);
+  return Array.from(new Set([...Object.keys(main.books), ...Object.keys(fallback.books)]));
+}
+
+function listPendingFailureOps(userId) {
+  const { main, fallback } = readPendingQueues(userId);
+  const seen = new Set();
+  const out = [];
+  for (const [bookId, list] of [...Object.entries(main.books), ...Object.entries(fallback.books)]) {
+    for (const rec of list) {
+      if (!rec.failure || seen.has(rec.op.op_id)) continue;
+      seen.add(rec.op.op_id);
+      out.push({ bookId, rec });
+    }
+  }
+  return out;
+}
+
+function updatePendingOpFailure(userId, bookId, opId, info = {}) {
+  const statusValue = Number(info.status);
+  const failure = {
+    status: Number.isFinite(statusValue) ? statusValue : 0,
+    code: String(info.code || ''),
+    message: String(info.message || ''),
+    failed_at: new Date().toISOString(),
+  };
+  const { main, fallback } = readPendingQueues(userId);
+  let changedMain = false;
+  let changedFallback = false;
+  for (const [data, isMain] of [[main, true], [fallback, false]]) {
+    const list = Array.isArray(data.books[bookId]) ? data.books[bookId] : [];
+    for (const rec of list) {
+      if (rec.op.op_id !== opId) continue;
+      rec.failure = { ...failure };
+      if (isMain) changedMain = true;
+      else changedFallback = true;
+    }
+  }
+  if (changedMain) writeQueue(getStorage('local'), pendingOpsKey(userId), main);
+  if (changedFallback) writeQueue(getStorage('session'), pendingFallbackKey(userId), fallback);
+  return failure;
+}
+
+function appendPendingOp(userId, bookId, record) {
+  const sanitized = sanitizePendingRecord(record);
+  if (!sanitized) {
+    return { ok: false, reason: 'invalid', stored: 'none', records: loadBookPendingOps(userId, bookId) };
+  }
+  const { main, fallback } = readPendingQueues(userId);
+  const ids = new Set();
+  for (const rec of allQueueRecords(main)) ids.add(rec.op.op_id);
+  for (const rec of allQueueRecords(fallback)) ids.add(rec.op.op_id);
+  if (ids.has(sanitized.op.op_id)) {
+    return { ok: true, stored: 'existing', records: loadBookPendingOps(userId, bookId) };
+  }
+  if (ids.size >= PENDING_OPS_MAX_OPS) {
+    return { ok: false, reason: 'capacity', stored: 'none', records: loadBookPendingOps(userId, bookId) };
+  }
+  let estimatedSize = 0;
+  try {
+    estimatedSize = JSON.stringify(main).length + JSON.stringify(fallback).length + JSON.stringify(sanitized).length;
+  } catch {
+    estimatedSize = PENDING_OPS_MAX_BYTES + 1;
+  }
+  if (estimatedSize > PENDING_OPS_MAX_BYTES) {
+    return { ok: false, reason: 'capacity', stored: 'none', records: loadBookPendingOps(userId, bookId) };
+  }
+  const mainCandidate = copyQueueData(main);
+  const mainList = Array.isArray(mainCandidate.books[bookId]) ? mainCandidate.books[bookId] : [];
+  mainList.push(sanitized);
+  mainCandidate.books[bookId] = mainList;
+  if (writeQueue(getStorage('local'), pendingOpsKey(userId), mainCandidate)) {
+    return { ok: true, stored: 'main', records: loadBookPendingOps(userId, bookId) };
+  }
+  const fallbackCandidate = copyQueueData(fallback);
+  const fallbackList = Array.isArray(fallbackCandidate.books[bookId]) ? fallbackCandidate.books[bookId] : [];
+  fallbackList.push(sanitized);
+  fallbackCandidate.books[bookId] = fallbackList;
+  if (writeQueue(getStorage('session'), pendingFallbackKey(userId), fallbackCandidate)) {
+    return { ok: false, reason: 'quota', stored: 'fallback', records: loadBookPendingOps(userId, bookId) };
+  }
+  return { ok: false, reason: 'quota', stored: 'memory', records: loadBookPendingOps(userId, bookId) };
+}
+
+function removeIdsFromQueue(data, bookId, ids) {
+  const list = Array.isArray(data.books[bookId]) ? data.books[bookId] : [];
+  const next = list.filter((rec) => !ids.has(rec.op.op_id));
+  if (next.length === list.length) return false;
+  if (next.length) data.books[bookId] = next;
+  else delete data.books[bookId];
+  return true;
+}
+
+function removePendingOps(userId, bookId, opIds) {
+  const ids = new Set(Array.from(opIds || []).filter(Boolean));
+  if (!ids.size) return loadBookPendingOps(userId, bookId);
+  const { main, fallback } = readPendingQueues(userId);
+  const mainChanged = removeIdsFromQueue(main, bookId, ids);
+  const fallbackChanged = removeIdsFromQueue(fallback, bookId, ids);
+  if (mainChanged) writeQueue(getStorage('local'), pendingOpsKey(userId), main);
+  if (fallbackChanged) writeQueue(getStorage('session'), pendingFallbackKey(userId), fallback);
+  return loadBookPendingOps(userId, bookId);
+}
+
+function updatePendingOpDevice(userId, bookId, opId, deviceId) {
+  if (!opId || !deviceId) return;
+  const { main, fallback } = readPendingQueues(userId);
+  for (const data of [main, fallback]) {
+    const list = Array.isArray(data.books[bookId]) ? data.books[bookId] : [];
+    for (const rec of list) {
+      if (rec.op.op_id === opId) rec.op.device_id = deviceId;
+    }
+  }
+  writeQueue(getStorage('local'), pendingOpsKey(userId), main);
+  writeQueue(getStorage('session'), pendingFallbackKey(userId), fallback);
+}
+
+function readFailedQueues(userId) {
+  const main = readQueue(getStorage('local'), failedOpsKey(userId), sanitizeFailedRecord);
+  const fallback = readQueue(getStorage('session'), failedFallbackKey(userId), sanitizeFailedRecord);
+  return { main, fallback };
+}
+
+function combinedFailedForBook(main, fallback, bookId) {
+  const seen = new Set();
+  const out = [];
+  for (const list of [main.books[bookId], fallback.books[bookId]]) {
+    if (!Array.isArray(list)) continue;
+    for (const rec of list) {
+      if (seen.has(rec.op.op_id)) continue;
+      seen.add(rec.op.op_id);
+      out.push(rec);
+    }
+  }
+  return out;
+}
+
+function loadFailedBookOps(userId, bookId) {
+  const { main, fallback } = readFailedQueues(userId);
+  return combinedFailedForBook(main, fallback, bookId);
+}
+
+function listUserFailedOps(userId) {
+  const { main, fallback } = readFailedQueues(userId);
+  const seen = new Set();
+  const out = [];
+  for (const [bookId, list] of [...Object.entries(main.books), ...Object.entries(fallback.books)]) {
+    for (const rec of list) {
+      if (seen.has(rec.op.op_id)) continue;
+      seen.add(rec.op.op_id);
+      out.push({ bookId, rec });
+    }
+  }
+  return out;
+}
+
+function buildFailedQueueData(entries) {
+  const data = emptyUserQueue();
+  for (const { bookId, rec } of entries) {
+    if (!Array.isArray(data.books[bookId])) data.books[bookId] = [];
+    data.books[bookId].push(rec);
+  }
+  return data;
+}
+
+function readStoredQuarantineOverflow(userId) {
+  for (const [storage, key] of [
+    [getStorage('local'), quarantineOverflowKey(userId)],
+    [getStorage('session'), quarantineOverflowFallbackKey(userId)],
+  ]) {
+    if (!storage) continue;
+    let raw = null;
+    try { raw = storage.getItem(key); } catch { continue; }
+    if (!raw) continue;
+    try {
+      const data = JSON.parse(raw);
+      const count = Number(data?.count);
+      if (Number.isFinite(count) && count > 0) return { userId, count: Math.floor(count) };
+    } catch { /* ignore corrupt state */ }
+  }
+  return null;
+}
+
+function recordQuarantineOverflow(userId, evictedCount) {
+  const added = Math.floor(Number(evictedCount) || 0);
+  if (added <= 0) return;
+  const storedExisting = readStoredQuarantineOverflow(userId);
+  const memoryExisting = syncSession.quarantineOverflow && syncSession.quarantineOverflow.userId === userId
+    ? Number(syncSession.quarantineOverflow.count) || 0
+    : 0;
+  const total = Math.max(storedExisting?.count || 0, memoryExisting) + added;
+  const serialized = JSON.stringify({ v: 1, count: total });
+  let saved = false;
+  const local = getStorage('local');
+  const session = getStorage('session');
+  if (local) {
+    try {
+      local.setItem(quarantineOverflowKey(userId), serialized);
+      saved = true;
+    } catch { /* ignore */ }
+  }
+  if (saved) {
+    if (session) {
+      try { session.removeItem(quarantineOverflowFallbackKey(userId)); } catch { /* ignore */ }
+    }
+  } else {
+    if (session) {
+      try {
+        session.setItem(quarantineOverflowFallbackKey(userId), serialized);
+        saved = true;
+        try { local?.removeItem(quarantineOverflowKey(userId)); } catch { /* ignore */ }
+      } catch { /* ignore */ }
+    }
+  }
+  if (saved) syncSession.quarantineOverflow = null;
+  else syncSession.quarantineOverflow = { userId, count: total };
+}
+
+function clearStoredQuarantineOverflow(userId) {
+  for (const [storage, key] of [
+    [getStorage('local'), quarantineOverflowKey(userId)],
+    [getStorage('session'), quarantineOverflowFallbackKey(userId)],
+  ]) {
+    if (!storage) continue;
+    try { storage.removeItem(key); } catch { /* ignore */ }
+  }
+  if (syncSession.quarantineOverflow?.userId === userId) syncSession.quarantineOverflow = null;
+}
+
+function makeOversizedFailedPlaceholder(entry, originalBytes) {
+  const rec = entry.rec;
+  const op = { ...rec.op, lww: { ...rec.op.lww } };
+  let element = null;
+  if (op.kind === 'upsert') {
+    element = { id: op.elem_id, type: 'stroke', tool: 'pen', color: [0, 0, 0, 1], width: 1, points: [] };
+    op.element = element;
+  }
+  return {
+    bookId: entry.bookId,
+    rec: {
+      op,
+      element,
+      status: Number(rec.status) || 0,
+      code: String(rec.code || '').slice(0, 200),
+      message: `${String(rec.message || '').slice(0, 500)}（サイズ上限のため注釈内容を省略）`,
+      failed_at: rec.failed_at || new Date().toISOString(),
+      oversized: true,
+      original_bytes: Math.max(1, Math.round(originalBytes)),
+    },
+  };
+}
+
+function appendFailedOp(userId, bookId, record, info = {}) {
+  const base = sanitizePendingRecord(record);
+  if (!base) return { ok: false, reason: 'invalid', stored: 'none', evicted: 0 };
+  const statusValue = Number(info.status);
+  const failed = {
+    ...base,
+    status: Number.isFinite(statusValue) ? statusValue : 0,
+    code: String(info.code || ''),
+    message: String(info.message || ''),
+    failed_at: new Date().toISOString(),
+  };
+  delete failed.failure;
+  const { main, fallback } = readFailedQueues(userId);
+  const entries = [];
+  const seen = new Set();
+  for (const [listBookId, list] of [...Object.entries(main.books), ...Object.entries(fallback.books)]) {
+    for (const rec of list) {
+      if (seen.has(rec.op.op_id)) continue;
+      seen.add(rec.op.op_id);
+      entries.push({ bookId: listBookId, rec });
+    }
+  }
+  if (seen.has(failed.op.op_id)) {
+    return { ok: true, reason: 'duplicate', stored: 'existing', evicted: 0 };
+  }
+  entries.push({ bookId, rec: failed });
+  let evicted = 0;
+  while (entries.length > FAILED_OPS_MAX_OPS) {
+    entries.shift();
+    evicted += 1;
+  }
+  while (entries.length > 0) {
+    const candidate = buildFailedQueueData(entries);
+    let serializedLength = 0;
+    try { serializedLength = JSON.stringify(candidate).length; } catch { serializedLength = FAILED_OPS_MAX_BYTES + 1; }
+    if (serializedLength <= FAILED_OPS_MAX_BYTES) break;
+    if (entries.length === 1) {
+      entries[0] = makeOversizedFailedPlaceholder(entries[0], serializedLength);
+      break;
+    }
+    entries.shift();
+    evicted += 1;
+  }
+  if (!entries.length) {
+    return { ok: false, reason: 'capacity', stored: 'none', evicted };
+  }
+  const mainCandidate = buildFailedQueueData(entries);
+  let stored = 'none';
+  let ok = false;
+  if (writeQueue(getStorage('local'), failedOpsKey(userId), mainCandidate)) {
+    ok = true;
+    stored = 'main';
+    writeQueue(getStorage('session'), failedFallbackKey(userId), emptyUserQueue());
+  } else {
+    const fallbackCandidate = buildFailedQueueData(entries);
+    if (writeQueue(getStorage('session'), failedFallbackKey(userId), fallbackCandidate)) {
+      const local = getStorage('local');
+      let cleared = false;
+      if (local) {
+        try {
+          local.removeItem(failedOpsKey(userId));
+          cleared = !local.getItem(failedOpsKey(userId));
+        } catch { cleared = false; }
+      } else {
+        cleared = true;
+      }
+      if (cleared) {
+        ok = true;
+        stored = 'fallback';
+      } else {
+        writeQueue(getStorage('session'), failedFallbackKey(userId), emptyUserQueue());
+      }
+    }
+  }
+  if (ok && evicted > 0) recordQuarantineOverflow(userId, evicted);
+  return { ok, reason: ok ? '' : 'quota', stored, evicted };
+}
+
+function clearUserFailedOps(userId) {
+  for (const [storage, key] of [
+    [getStorage('local'), failedOpsKey(userId)],
+    [getStorage('session'), failedFallbackKey(userId)],
+  ]) {
+    if (!storage) continue;
+    try { storage.removeItem(key); } catch { /* ignore */ }
+  }
+  clearStoredQuarantineOverflow(userId);
+}
+
+function clearUserPendingOps(userId) {
+  for (const [storage, key] of [
+    [getStorage('local'), pendingOpsKey(userId)],
+    [getStorage('session'), pendingFallbackKey(userId)],
+  ]) {
+    if (!storage) continue;
+    try { storage.removeItem(key); } catch { /* ignore */ }
+  }
+}
+
+function purgeOtherUserQueues(userId) {
+  const localKeeps = new Set([pendingOpsKey(userId), failedOpsKey(userId), quarantineOverflowKey(userId)]);
+  const sessionKeeps = new Set([pendingFallbackKey(userId), failedFallbackKey(userId), quarantineOverflowFallbackKey(userId)]);
+  const local = getStorage('local');
+  if (local) {
+    const keys = [];
+    try {
+      for (let i = 0; i < local.length; i++) {
+        const key = local.key(i);
+        if (key && (key.startsWith(PENDING_OPS_PREFIX) || key.startsWith(FAILED_OPS_PREFIX) || key.startsWith(QUARANTINE_OVERFLOW_PREFIX))) keys.push(key);
+      }
+    } catch { /* ignore */ }
+    for (const key of keys) {
+      if (localKeeps.has(key)) continue;
+      try { local.removeItem(key); } catch { /* ignore */ }
+    }
+  }
+  const session = getStorage('session');
+  if (session) {
+    const keys = [];
+    try {
+      for (let i = 0; i < session.length; i++) {
+        const key = session.key(i);
+        if (key && (key.startsWith(PENDING_OPS_FALLBACK_PREFIX) || key.startsWith(FAILED_OPS_FALLBACK_PREFIX) || key.startsWith(QUARANTINE_OVERFLOW_FALLBACK_PREFIX))) keys.push(key);
+      }
+    } catch { /* ignore */ }
+    for (const key of keys) {
+      if (sessionKeeps.has(key)) continue;
+      try { session.removeItem(key); } catch { /* ignore */ }
+    }
+  }
+}
+
+function setStorageIssue(userId, bookId, message) {
+  syncSession.storageIssue = { userId, bookId, message };
+  refreshGlobalAnnotationStatus();
+}
+
+function clearStorageIssue(userId, bookId) {
+  const issue = syncSession.storageIssue;
+  if (!issue) return;
+  if (issue.userId === userId && (!bookId || issue.bookId === bookId)) {
+    syncSession.storageIssue = null;
+    refreshGlobalAnnotationStatus();
+  }
+}
+
+function refreshGlobalAnnotationStatus() {
+  if (typeof document === 'undefined' || !document.body) return;
+  const messages = [];
+  const uid = syncSession.userId;
+  let failedCount = 0;
+  let hasOverflowNotice = false;
+  if (uid) {
+    const failed = listUserFailedOps(uid);
+    failedCount = failed.length;
+    if (failed.length) {
+      const last = failed[failed.length - 1]?.rec;
+      const detail = [last?.code, last?.message].filter(Boolean).join(': ');
+      messages.push(`注釈の同期に失敗しました（失敗 ${failed.length} 件${detail ? `: ${detail}` : ''}）`);
+    }
+    const pendingFailed = listPendingFailureOps(uid);
+    if (pendingFailed.length) {
+      const last = pendingFailed[pendingFailed.length - 1]?.rec?.failure;
+      const detail = [last?.code, last?.message].filter(Boolean).join(': ');
+      messages.push(`失敗した注釈を再試行待ちです（${pendingFailed.length} 件${detail ? `: ${detail}` : ''}）`);
+    }
+    if (syncSession.storageIssue && syncSession.storageIssue.userId === uid) {
+      messages.push(syncSession.storageIssue.message);
+    }
+    const storedOverflow = readStoredQuarantineOverflow(uid);
+    const memoryOverflow = syncSession.quarantineOverflow && syncSession.quarantineOverflow.userId === uid
+      ? syncSession.quarantineOverflow
+      : null;
+    const overflow = storedOverflow && memoryOverflow
+      ? (memoryOverflow.count > storedOverflow.count ? memoryOverflow : storedOverflow)
+      : (storedOverflow || memoryOverflow);
+    if (overflow) {
+      hasOverflowNotice = true;
+      messages.push(`失敗キューの上限（${FAILED_OPS_MAX_OPS} 件 / 1MiB）を超えたため古い失敗注釈を ${overflow.count} 件破棄しました`);
+    }
+  }
+  let el = document.getElementById('annot-global-status');
+  if (!messages.length) {
+    if (el) {
+      el.textContent = '';
+      el.style.display = 'none';
+    }
+    return;
+  }
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'annot-global-status';
+    el.setAttribute('role', 'status');
+    el.setAttribute('aria-live', 'polite');
+    el.style.cssText = 'position:fixed;right:12px;bottom:12px;z-index:10000;max-width:min(360px,calc(100vw - 24px));padding:8px 12px;border-radius:8px;background:#8a2b1f;color:#fff;font:13px/1.4 sans-serif;box-shadow:0 2px 8px rgba(0,0,0,.2);';
+    document.body.appendChild(el);
+  }
+  let textEl = el.querySelector('#annot-global-status-text');
+  if (!textEl) {
+    textEl = document.createElement('span');
+    textEl.id = 'annot-global-status-text';
+    el.appendChild(textEl);
+  }
+  let clearBtn = el.querySelector('#annot-global-clear');
+  if (!clearBtn) {
+    clearBtn = document.createElement('button');
+    clearBtn.id = 'annot-global-clear';
+    clearBtn.type = 'button';
+    clearBtn.setAttribute('data-annot-clear-failed', '');
+    clearBtn.textContent = '失敗を消去';
+    clearBtn.style.cssText = 'margin-left:8px;padding:2px 8px;border:0;border-radius:4px;background:#fff;color:#8a2b1f;font:inherit;cursor:pointer;';
+    clearBtn.addEventListener('click', () => {
+      const currentUserId = syncSession.userId;
+      if (!currentUserId) return;
+      clearUserFailedOps(currentUserId);
+      const ref = syncSession.activeEditor;
+      if (ref?.reloadFailedFromStorage) ref.reloadFailedFromStorage();
+      refreshGlobalAnnotationStatus();
+    });
+    el.appendChild(clearBtn);
+  }
+  textEl.textContent = messages.join(' / ');
+  clearBtn.style.display = (failedCount > 0 || hasOverflowNotice) ? 'inline-block' : 'none';
+  el.style.display = 'block';
+}
+
+function clearSyncRetry() {
+  if (syncSession.retryTimer) {
+    clearTimeout(syncSession.retryTimer);
+    syncSession.retryTimer = 0;
+  }
+}
+
+function scheduleSyncRetry() {
+  if (syncSession.retryTimer) return;
+  const delay = syncSession.retryDelay;
+  syncSession.retryDelay = Math.min(syncSession.retryDelay * 2, RETRY_MAX_MS);
+  syncSession.retryTimer = window.setTimeout(() => {
+    syncSession.retryTimer = 0;
+    void flushPendingAnnotationOps();
+  }, delay);
+}
+
+function getActiveEditorRef(userId, bookId) {
+  const ref = syncSession.activeEditor;
+  if (!ref || ref.userId !== userId || ref.bookId !== bookId || ref.editor.destroyed) return null;
+  return ref;
+}
+
+async function flushPersistedBook(userId, bookId) {
+  return withAnnotationBookLock(userId, bookId, async () => {
+    if (syncSession.userId !== userId || !syncSession.api) return 'stop';
+    const api = syncSession.api;
+    let records = loadBookPendingOps(userId, bookId);
+    if (!records.length) return 'done';
+    try {
+      await ensureDeviceRegistered(api);
+    } catch {
+      return 'retry';
+    }
+    const deviceRetried = new Set();
+    while (records.length) {
+      if (syncSession.userId !== userId || syncSession.api !== api) return 'stop';
+      let activeRef = getActiveEditorRef(userId, bookId);
+      if (activeRef) {
+        try { activeRef.syncFromStorage?.(); } catch { /* ignore editor sync errors */ }
+        activeRef = getActiveEditorRef(userId, bookId);
+      }
+      const rec = records[0];
+      if (activeRef && activeRef.knowsPendingOp?.(rec.op.op_id)) {
+        activeRef.scheduleProcess?.();
+        return 'active';
+      }
+      try {
+        await api(`/api/v1/books/${encodeURIComponent(bookId)}/ops`, {
+          method: 'POST',
+          body: rec.op,
+        });
+        removePendingOps(userId, bookId, [rec.op.op_id]);
+        records = loadBookPendingOps(userId, bookId);
+      } catch (e) {
+        if (syncSession.userId !== userId || syncSession.api !== api) return 'stop';
+        if (e?.status === 400 && e?.code === 'unknown_device' && !deviceRetried.has(rec.op.op_id)) {
+          deviceRetried.add(rec.op.op_id);
+          resetDeviceRegistration();
+          try {
+            const nextDeviceId = await ensureDeviceRegistered(api, { force: true });
+            updatePendingOpDevice(userId, bookId, rec.op.op_id, nextDeviceId);
+            records = loadBookPendingOps(userId, bookId);
+            continue;
+          } catch {
+            return 'retry';
+          }
+        }
+        if (isPermanentError(e)) {
+          const failureInfo = {
+            status: Number(e?.status) || 0,
+            code: e?.code || '',
+            message: e?.message || String(e),
+          };
+          const stored = appendFailedOp(userId, bookId, rec, failureInfo);
+          if (!stored.ok) {
+            const message = `失敗した注釈を保存できませんでした（${failureInfo.code || failureInfo.status || 'error'}）`;
+            updatePendingOpFailure(userId, bookId, rec.op.op_id, failureInfo);
+            setStorageIssue(userId, bookId, message);
+            refreshGlobalAnnotationStatus();
+            return 'retry';
+          }
+          removePendingOps(userId, bookId, [rec.op.op_id]);
+          refreshGlobalAnnotationStatus();
+          records = loadBookPendingOps(userId, bookId);
+          continue;
+        }
+        return 'retry';
+      }
+    }
+    return 'done';
+  });
+}
+
+async function runPendingFlush() {
+  if (syncSession.flushing || !syncSession.api || !syncSession.userId) return;
+  syncSession.flushing = true;
+  const userId = syncSession.userId;
+  let retry = false;
+  try {
+    for (const bookId of listPendingBookIds(userId)) {
+      if (syncSession.userId !== userId || !syncSession.api) break;
+      let outcome = 'retry';
+      try {
+        outcome = await flushPersistedBook(userId, bookId);
+      } catch {
+        outcome = 'retry';
+      }
+      if (outcome === 'retry') {
+        retry = true;
+        break;
+      }
+    }
+  } finally {
+    syncSession.flushing = false;
+  }
+  refreshGlobalAnnotationStatus();
+  if (retry) {
+    scheduleSyncRetry();
+  } else {
+    clearSyncRetry();
+    syncSession.retryDelay = RETRY_BASE_MS;
+  }
+}
+
+export function flushPendingAnnotationOps() {
+  return runPendingFlush();
+}
+
+export function configureAnnotationSync({ api, userId }) {
+  if (typeof api !== 'function') return;
+  const normalizedUserId = String(userId || 'anonymous');
+  if (syncSession.api === api && syncSession.userId === normalizedUserId) return;
+  syncSession.api = api;
+  syncSession.userId = normalizedUserId;
+  syncSession.activeEditor = null;
+  syncSession.storageIssue = null;
+  syncSession.quarantineOverflow = null;
+  clearSyncRetry();
+  syncSession.retryDelay = RETRY_BASE_MS;
+  resetDeviceRegistration();
+  purgeOtherUserQueues(normalizedUserId);
+  installSyncListeners();
+  refreshGlobalAnnotationStatus();
+}
+
+export function suspendAnnotationSync() {
+  syncSession.api = null;
+  syncSession.userId = '';
+  syncSession.activeEditor = null;
+  syncSession.storageIssue = null;
+  syncSession.quarantineOverflow = null;
+  clearSyncRetry();
+  syncSession.retryDelay = RETRY_BASE_MS;
+  refreshGlobalAnnotationStatus();
+}
+
+export function clearPendingAnnotationOps(userId) {
+  const normalizedUserId = String(userId || syncSession.userId || 'anonymous');
+  clearUserPendingOps(normalizedUserId);
+  if (syncSession.userId === normalizedUserId) {
+    syncSession.activeEditor = null;
+    clearSyncRetry();
+    syncSession.retryDelay = RETRY_BASE_MS;
+    refreshGlobalAnnotationStatus();
+  }
+}
+
+function installSyncListeners() {
+  if (syncSession.listenersInstalled || typeof window === 'undefined') return;
+  syncSession.listenersInstalled = true;
+  window.addEventListener('online', () => {
+    clearSyncRetry();
+    syncSession.retryDelay = RETRY_BASE_MS;
+    void flushPendingAnnotationOps();
+  });
+  window.addEventListener('focus', () => { void flushPendingAnnotationOps(); });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') void flushPendingAnnotationOps();
+  });
+  window.addEventListener('storage', (ev) => {
+    const key = ev.key || '';
+    if (ev.key !== null &&
+        !key.startsWith(PENDING_OPS_PREFIX) &&
+        !key.startsWith(PENDING_OPS_FALLBACK_PREFIX) &&
+        !key.startsWith(FAILED_OPS_PREFIX) &&
+        !key.startsWith(FAILED_OPS_FALLBACK_PREFIX) &&
+        !key.startsWith(QUARANTINE_OVERFLOW_PREFIX) &&
+        !key.startsWith(QUARANTINE_OVERFLOW_FALLBACK_PREFIX)) return;
+    if (syncSession.userId &&
+        (ev.key === null ||
+         key.startsWith(FAILED_OPS_PREFIX) ||
+         key.startsWith(FAILED_OPS_FALLBACK_PREFIX) ||
+         key.startsWith(QUARANTINE_OVERFLOW_PREFIX) ||
+         key.startsWith(QUARANTINE_OVERFLOW_FALLBACK_PREFIX))) {
+      const storedOverflow = readStoredQuarantineOverflow(syncSession.userId);
+      const memoryOverflow = syncSession.quarantineOverflow && syncSession.quarantineOverflow.userId === syncSession.userId
+        ? syncSession.quarantineOverflow
+        : null;
+      if (memoryOverflow) {
+        const failedLeft = listUserFailedOps(syncSession.userId).length;
+        if (ev.key === null ||
+            key.startsWith(QUARANTINE_OVERFLOW_PREFIX) ||
+            key.startsWith(QUARANTINE_OVERFLOW_FALLBACK_PREFIX) ||
+            failedLeft === 0) {
+          if (!storedOverflow || failedLeft === 0) syncSession.quarantineOverflow = null;
+        }
+      }
+    }
+    refreshGlobalAnnotationStatus();
+    if (ev.key === null || key.startsWith(PENDING_OPS_PREFIX) || key.startsWith(PENDING_OPS_FALLBACK_PREFIX)) {
+      void flushPendingAnnotationOps();
+    }
+  });
+  window.setInterval(() => {
+    if (!syncSession.api || !syncSession.userId || document.visibilityState === 'hidden') return;
+    if (!listPendingBookIds(syncSession.userId).length) return;
+    void flushPendingAnnotationOps();
+  }, POLL_INTERVAL_MS);
+}
 
 function isHexColor(value) {
   return /^#[0-9a-f]{6}$/i.test(String(value || ''));
@@ -155,7 +1165,7 @@ export function isEditableTarget(target) {
 
 export function initAnnotationEditor({
   api, bookId, pageIdx, pageData, elements, onDataChanged, initialTool, onToolChange, onSwipePage,
-  pageNumberFromIndex, pageIndexFromNumber,
+  pageNumberFromIndex, pageIndexFromNumber, userId,
 }) {
   const $ = (id) => document.getElementById(id);
   const notifyDataChanged = () => {
@@ -202,8 +1212,20 @@ export function initAnnotationEditor({
 
   const savedAnnotationSettings = loadAnnotationSettings();
   const startTool = TOOL_NAMES.includes(initialTool) ? initialTool : 'hand';
+  const queueUserId = String(userId || syncSession.userId || 'anonymous');
+  const restoredPendingOps = loadBookPendingOps(queueUserId, bookId);
+  const initialElements = new Map((elements || []).filter((el) => el && el.id).map((el) => [el.id, el]));
+  for (const rec of restoredPendingOps) {
+    const op = rec.op;
+    if (pageIndexFromNumber(Number(op.page_idx)) !== pageIdx) continue;
+    if (op.kind === 'upsert' && op.element) {
+      initialElements.set(op.elem_id, JSON.parse(JSON.stringify(op.element)));
+    } else if (op.kind === 'delete') {
+      initialElements.delete(op.elem_id);
+    }
+  }
   const editor = {
-    elements: new Map((elements || []).filter((el) => el && el.id).map((el) => [el.id, el])),
+    elements: initialElements,
     tool: startTool,
     color: savedAnnotationSettings.colors.pen[savedAnnotationSettings.colorSlots.pen],
     toolColors: {
@@ -226,11 +1248,9 @@ export function initAnnotationEditor({
     selectedImageId: null,
     assetImages: new Map(),
     consumeNextTextPointer: false,
-    deviceId: getOrCreateDeviceId(),
-    devicePromise: null,
-    deviceRegistered: false,
-    pendingOps: [],
-    failedOps: [],
+    pendingOps: restoredPendingOps,
+    failedOps: loadFailedBookOps(queueUserId, bookId),
+    storageWarning: '',
     sending: false,
     syncingChanges: false,
     refreshingSnapshot: false,
@@ -256,35 +1276,6 @@ export function initAnnotationEditor({
     counter: Date.now() * 1000,
     destroyed: false,
   };
-
-  function getOrCreateDeviceId() {
-    let id = '';
-    try { id = localStorage.getItem(DEVICE_KEY) || ''; } catch { id = ''; }
-    if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/.test(id)) {
-      id = newUuid();
-      try { localStorage.setItem(DEVICE_KEY, id); } catch { /* storage can be unavailable */ }
-    }
-    return id;
-  }
-
-  function deviceName() {
-    const ua = navigator.userAgent || '';
-    if (/iPad/i.test(ua)) return 'iPad PWA';
-    return 'Web PWA';
-  }
-
-  function newUuid() {
-    if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID();
-    if (typeof globalThis.crypto?.getRandomValues !== 'function') {
-      throw new Error('secure random source unavailable');
-    }
-    const bytes = new Uint8Array(16);
-    globalThis.crypto.getRandomValues(bytes);
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
-    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
-  }
 
   function nextCounter() {
     editor.counter = Math.max(editor.counter + 1, Date.now() * 1000);
@@ -351,11 +1342,23 @@ export function initAnnotationEditor({
     return `rgba(${r},${g},${b},${a})`;
   }
 
+  function syncStatusCounts() {
+    if (!statusEl) return;
+    let pending = 0;
+    let unsaved = 0;
+    for (const rec of editor.pendingOps) {
+      if (rec.unsaved) unsaved += 1;
+      else pending += 1;
+    }
+    statusEl.dataset.pending = String(pending);
+    statusEl.dataset.unsaved = String(unsaved);
+    statusEl.dataset.failed = String(editor.failedOps.length);
+  }
+
   function setStatus(text) {
     if (!statusEl) return;
-    statusEl.textContent = text;
-    statusEl.dataset.pending = String(editor.pendingOps.length);
-    statusEl.dataset.failed = String(editor.failedOps.length);
+    statusEl.textContent = editor.storageWarning ? `${text}（${editor.storageWarning}）` : text;
+    syncStatusCounts();
   }
 
   function activeColorTool() {
@@ -677,11 +1680,10 @@ export function initAnnotationEditor({
       countEl.dataset.count = String(editor.elements.size);
     }
     if (statusEl) {
-      statusEl.dataset.pending = String(editor.pendingOps.length);
-      statusEl.dataset.failed = String(editor.failedOps.length);
+      syncStatusCounts();
     }
     if (syncDot) {
-      const pending = editor.pendingOps.length > 0;
+      const pending = editor.pendingOps.some((rec) => !rec.unsaved);
       const failed = editor.failedOps.length > 0;
       syncDot.classList.toggle('hidden', !pending && !failed);
       syncDot.classList.toggle('pending', pending && !failed);
@@ -1098,12 +2100,25 @@ export function initAnnotationEditor({
       elem_id: elemId,
       kind,
       lww: { counter: nextCounter(), hash: '' },
-      device_id: editor.deviceId,
+      device_id: getOrCreateDeviceId(),
     };
     if (kind === 'upsert') op.element = element;
     const hashInput = `${kind}|${elemId}|${kind === 'upsert' ? stableStringify(element) : ''}`;
     op.lww.hash = contentHash(hashInput);
-    editor.pendingOps.push({ op, element: kind === 'upsert' ? clone(element) : null });
+    const record = { op, element: kind === 'upsert' ? clone(element) : null };
+    editor.pendingOps.push(record);
+    const saved = appendPendingOp(queueUserId, bookId, record);
+    if (!saved.ok) {
+      markUnsaved(record);
+      let message = '注釈を保存できませんでした';
+      if (saved.reason === 'capacity') {
+        message = `保存上限（${PENDING_OPS_MAX_OPS} 件）に達したため新しい注釈を保存できませんでした`;
+      } else if (saved.reason === 'quota') {
+        message = 'ストレージ容量不足のため注釈を保存できませんでした';
+      }
+      editor.storageWarning = message;
+      setStorageIssue(queueUserId, bookId, message);
+    }
     updateUI();
     processQueue();
   }
@@ -1147,11 +2162,6 @@ export function initAnnotationEditor({
     });
   }
 
-  function isPermanentError(e) {
-    const status = Number(e?.status) || 0;
-    return status >= 400 && status < 500;
-  }
-
   function clearRetryTimer() {
     if (editor.retryTimer) {
       clearTimeout(editor.retryTimer);
@@ -1193,107 +2203,117 @@ export function initAnnotationEditor({
     setStatus(count ? `${base}（失敗 ${count} 件）` : base);
   }
 
-  async function ensureDevice({ force = false } = {}) {
-    if (editor.deviceRegistered && !force) return editor.deviceId;
-    if (!force && editor.devicePromise) return editor.devicePromise;
-    const p = (async () => {
-      try {
-        await api('/api/v1/devices', {
-          method: 'POST',
-          body: { id: editor.deviceId, name: deviceName() },
-        });
-        editor.deviceRegistered = true;
-        return editor.deviceId;
-      } catch (e) {
-        editor.deviceRegistered = false;
-        if (e?.status === 400 && e?.code === 'invalid_device_id') {
-          editor.deviceId = newUuid();
-          try { localStorage.setItem(DEVICE_KEY, editor.deviceId); } catch { /* ignore */ }
-        }
-        throw e;
-      } finally {
-        if (editor.devicePromise === p) editor.devicePromise = null;
-      }
-    })();
-    editor.devicePromise = p;
-    return p;
-  }
-
   async function processQueue() {
     if (editor.sending || editor.destroyed) return;
     editor.sending = true;
     try {
-      try {
-        await ensureDevice();
-      } catch (e) {
-        if (!editor.destroyed) {
-          scheduleRetry(`端末登録に失敗しました（${e?.message || e}）`);
-        }
-        return;
-      }
-      if (editor.destroyed) return;
-      if (!editor.pendingOps.length) {
-        resetRetryDelay();
-        if (statusEl?.textContent?.includes('再試行')) showStatusWithFailures('準備完了');
-        return;
-      }
-      while (!editor.destroyed && editor.pendingOps.length) {
-        const rec = editor.pendingOps[0];
-        let result = null;
+      await withAnnotationBookLock(queueUserId, bookId, async () => {
+        if (editor.destroyed) return;
+        mergePendingFromStorage();
+        if (editor.destroyed) return;
         try {
-          setStatus(editor.failedOps.length ? `保存中…（失敗 ${editor.failedOps.length} 件）` : '保存中…');
-          const res = await api(`/api/v1/books/${encodeURIComponent(bookId)}/ops`, {
-            method: 'POST',
-            body: rec.op,
-          });
-          if (editor.destroyed) return;
-          result = res?.results?.[0];
+          await ensureDeviceRegistered(api);
         } catch (e) {
-          if (editor.destroyed) return;
-          if (e?.status === 400 && e?.code === 'unknown_device' && !rec.deviceRetried) {
-            rec.deviceRetried = true;
-            editor.deviceRegistered = false;
-            try {
-              await ensureDevice({ force: true });
-              rec.op.device_id = editor.deviceId;
+          if (!editor.destroyed) {
+            scheduleRetry(`端末登録に失敗しました（${e?.message || e}）`);
+          }
+          return;
+        }
+        if (editor.destroyed) return;
+        if (!editor.pendingOps.length) {
+          resetRetryDelay();
+          if (statusEl?.textContent?.includes('再試行')) showStatusWithFailures('準備完了');
+          return;
+        }
+        while (!editor.destroyed && editor.pendingOps.length) {
+          const rec = editor.pendingOps[0];
+          let result = null;
+          try {
+            setStatus(editor.failedOps.length ? `保存中…（失敗 ${editor.failedOps.length} 件）` : '保存中…');
+            const res = await api(`/api/v1/books/${encodeURIComponent(bookId)}/ops`, {
+              method: 'POST',
+              body: rec.op,
+            });
+            if (editor.destroyed) return;
+            result = res?.results?.[0];
+          } catch (e) {
+            if (editor.destroyed) return;
+            if (e?.status === 400 && e?.code === 'unknown_device' && !rec.deviceRetried) {
+              rec.deviceRetried = true;
+              resetDeviceRegistration();
+              try {
+                const nextDeviceId = await ensureDeviceRegistered(api, { force: true });
+                rec.op.device_id = nextDeviceId;
+                updatePendingOpDevice(queueUserId, bookId, rec.op.op_id, nextDeviceId);
+                continue;
+              } catch (re) {
+                scheduleRetry(`端末の再登録に失敗しました（${re?.message || re}）`);
+                break;
+              }
+            }
+            if (isPermanentError(e)) {
+              const failureInfo = {
+                status: Number(e?.status) || 0,
+                code: e?.code || '',
+                message: e?.message || String(e),
+              };
+              const stored = appendFailedOp(queueUserId, bookId, rec, failureInfo);
+              if (!stored.ok) {
+                const message = `失敗した注釈を保存できませんでした（${failureInfo.code || failureInfo.status || 'error'}）`;
+                rec.failure = updatePendingOpFailure(queueUserId, bookId, rec.op.op_id, failureInfo);
+                editor.storageWarning = message;
+                setStorageIssue(queueUserId, bookId, message);
+                refreshGlobalAnnotationStatus();
+                scheduleRetry(message);
+                updateUI();
+                break;
+              }
+              removePendingOps(queueUserId, bookId, [rec.op.op_id]);
+              editor.pendingOps.shift();
+              if (editor.storageWarning && editor.storageWarning.includes('保存できませんでした')) {
+                editor.storageWarning = '';
+                clearStorageIssue(queueUserId, bookId);
+              }
+              const failedEntry = {
+                ...rec,
+                ...failureInfo,
+                failed_at: new Date().toISOString(),
+              };
+              delete failedEntry.unsaved;
+              delete failedEntry.failure;
+              editor.failedOps.push(failedEntry);
+              refreshGlobalAnnotationStatus();
+              await refreshSnapshot({ force: true });
+              reapplyPending();
+              setFailedStatus();
+              updateUI();
               continue;
-            } catch (re) {
-              scheduleRetry(`端末の再登録に失敗しました（${re?.message || re}）`);
-              break;
+            }
+            scheduleRetry(`同期に失敗しました（${e?.message || e}）`);
+            break;
+          }
+
+          removePendingOps(queueUserId, bookId, [rec.op.op_id]);
+          editor.pendingOps.shift();
+          if (!editor.pendingOps.some((r) => r.unsaved)) {
+            if (editor.storageWarning && !editor.failedOps.length) {
+              editor.storageWarning = '';
+              clearStorageIssue(queueUserId, bookId);
             }
           }
-          if (isPermanentError(e)) {
-            editor.pendingOps.shift();
-            editor.failedOps.push({
-              op: rec.op,
-              status: Number(e?.status) || 0,
-              code: e?.code || '',
-              message: e?.message || String(e),
-            });
-            if (editor.failedOps.length > 100) editor.failedOps.shift();
+          clearRetryTimer();
+          resetRetryDelay();
+          recordOwnResult(rec.op, result);
+          if (result?.status === 'stale') {
             await refreshSnapshot({ force: true });
             reapplyPending();
-            setFailedStatus();
-            updateUI();
-            continue;
+            showStatusWithFailures('他の端末の変更を反映しました');
+          } else {
+            showStatusWithFailures('保存済み');
           }
-          scheduleRetry(`同期に失敗しました（${e?.message || e}）`);
-          break;
+          updateUI();
         }
-
-        editor.pendingOps.shift();
-        clearRetryTimer();
-        resetRetryDelay();
-        recordOwnResult(rec.op, result);
-        if (result?.status === 'stale') {
-          await refreshSnapshot({ force: true });
-          reapplyPending();
-          showStatusWithFailures('他の端末の変更を反映しました');
-        } else {
-          showStatusWithFailures('保存済み');
-        }
-        updateUI();
-      }
+      });
     } finally {
       editor.sending = false;
       updateUI();
@@ -1303,6 +2323,7 @@ export function initAnnotationEditor({
   function reapplyPending() {
     for (const rec of editor.pendingOps) {
       const op = rec.op;
+      if (pageIndexFromNumber(Number(op.page_idx)) !== pageIdx) continue;
       if (op.kind === 'upsert') {
         editor.elements.set(op.elem_id, clone(op.element));
       } else if (op.kind === 'delete') {
@@ -1310,6 +2331,61 @@ export function initAnnotationEditor({
       }
     }
     redrawCommitted();
+  }
+
+  function mergePendingFromStorage() {
+    if (editor.destroyed) return false;
+    const persisted = loadBookPendingOps(queueUserId, bookId);
+    const localById = new Map(editor.pendingOps.map((rec) => [rec.op.op_id, rec]));
+    const merged = [];
+    const seen = new Set();
+    for (const prec of persisted) {
+      const id = prec.op.op_id;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const local = localById.get(id);
+      if (local) {
+        if (local.op.device_id !== prec.op.device_id) local.op.device_id = prec.op.device_id;
+        if (prec.unsaved) {
+          markUnsaved(local);
+        } else if (local.unsaved) {
+          try { delete local.unsaved; } catch { /* ignore */ }
+        }
+        merged.push(local);
+      } else {
+        merged.push(prec);
+      }
+    }
+    for (const local of editor.pendingOps) {
+      if (seen.has(local.op.op_id)) continue;
+      if (local.unsaved) {
+        seen.add(local.op.op_id);
+        merged.push(local);
+      }
+    }
+    const beforeKey = editor.pendingOps.map((rec) => `${rec.op.op_id}${rec.unsaved ? '*' : ''}`).join('|');
+    const afterKey = merged.map((rec) => `${rec.op.op_id}${rec.unsaved ? '*' : ''}`).join('|');
+    editor.pendingOps = merged;
+    const hasUnsaved = merged.some((rec) => rec.unsaved);
+    const hasFailure = merged.some((rec) => rec.failure);
+    if (hasUnsaved && !editor.storageWarning) {
+      editor.storageWarning = 'ストレージ容量不足のため注釈を保存できませんでした';
+      setStorageIssue(queueUserId, bookId, editor.storageWarning);
+    } else if (hasFailure && !editor.storageWarning) {
+      editor.storageWarning = '失敗した注釈を再試行します';
+    } else if (!hasUnsaved && !hasFailure && editor.storageWarning &&
+               (editor.storageWarning.includes('容量不足') || editor.storageWarning.includes('再試行します'))) {
+      editor.storageWarning = '';
+      clearStorageIssue(queueUserId, bookId);
+    }
+    if (beforeKey !== afterKey) {
+      notifyDataChanged();
+      reapplyPending();
+      updateUI();
+      return true;
+    }
+    if (hasUnsaved) updateUI();
+    return false;
   }
 
   async function syncChanges() {
@@ -2538,6 +3614,27 @@ export function initAnnotationEditor({
   }, { signal });
   window.addEventListener('focus', () => { syncNow(); }, { signal });
   window.addEventListener('online', () => { syncNow(); }, { signal });
+  window.addEventListener('storage', (ev) => {
+    const key = ev.key || '';
+    if (ev.key !== null &&
+        !key.startsWith(PENDING_OPS_PREFIX) &&
+        !key.startsWith(PENDING_OPS_FALLBACK_PREFIX) &&
+        !key.startsWith(FAILED_OPS_PREFIX) &&
+        !key.startsWith(FAILED_OPS_FALLBACK_PREFIX) &&
+        !key.startsWith(QUARANTINE_OVERFLOW_PREFIX) &&
+        !key.startsWith(QUARANTINE_OVERFLOW_FALLBACK_PREFIX)) return;
+    if (ev.key === null || key.startsWith(PENDING_OPS_PREFIX) || key.startsWith(PENDING_OPS_FALLBACK_PREFIX)) {
+      mergePendingFromStorage();
+      processQueue();
+    }
+    if (ev.key === null || key.startsWith(FAILED_OPS_PREFIX) || key.startsWith(FAILED_OPS_FALLBACK_PREFIX)) {
+      editor.failedOps = loadFailedBookOps(queueUserId, bookId);
+      if (editor.failedOps.length) setFailedStatus();
+      else if (statusEl) statusEl.title = '';
+      updateUI();
+    }
+    refreshGlobalAnnotationStatus();
+  }, { signal });
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') syncNow();
     else abortActivePointer();
@@ -2592,24 +3689,61 @@ export function initAnnotationEditor({
       if (!editor.destroyed) redrawCommitted();
     }, { signal });
   }
-  ensureDevice().catch((e) => {
-    if (!editor.destroyed) {
+  ensureDeviceRegistered(api).catch((e) => {
+    if (!editor.destroyed && !editor.pendingOps.length) {
       scheduleRetry(`端末登録に失敗しました（${e?.message || e}）`);
     }
   });
 
+  if (restoredPendingOps.some((rec) => rec.unsaved)) {
+    editor.storageWarning = 'ストレージ容量不足のため注釈を保存できませんでした';
+    setStorageIssue(queueUserId, bookId, editor.storageWarning);
+  } else if (restoredPendingOps.some((rec) => rec.failure)) {
+    editor.storageWarning = '失敗した注釈を再試行します';
+  }
+  const reloadFailedFromStorage = () => {
+    editor.failedOps = loadFailedBookOps(queueUserId, bookId);
+    if (editor.failedOps.length) setFailedStatus();
+    else {
+      if (statusEl) statusEl.title = '';
+      if (editor.storageWarning) setStatus('準備完了');
+      else showStatusWithFailures('準備完了');
+    }
+    updateUI();
+  };
+  const activeEditorRef = {
+    userId: queueUserId,
+    bookId,
+    editor,
+    syncFromStorage: () => {
+      const changed = mergePendingFromStorage();
+      const failed = loadFailedBookOps(queueUserId, bookId);
+      if (failed.length !== editor.failedOps.length) {
+        editor.failedOps = failed;
+        updateUI();
+      }
+      return changed;
+    },
+    reloadFailedFromStorage,
+    knowsPendingOp: (opId) => editor.pendingOps.some((rec) => rec.op.op_id === opId),
+    scheduleProcess: () => { void processQueue(); },
+  };
+  syncSession.activeEditor = activeEditorRef;
   if (editor.stylusDetected) document.documentElement.dataset.stylusDetected = 'true';
   updateUI();
-  setStatus('準備完了');
+  if (editor.failedOps.length) setFailedStatus();
+  else setStatus('準備完了');
   setupCanvas();
   if (img && img.complete && img.naturalWidth > 0) setupCanvas();
   editor.pollTimer = window.setInterval(() => {
     if (document.visibilityState === 'visible') syncChanges();
   }, POLL_INTERVAL_MS);
+  if (editor.pendingOps.length) processQueue();
 
   return {
     destroy() {
       editor.destroyed = true;
+      if (syncSession.activeEditor === activeEditorRef) syncSession.activeEditor = null;
       ac.abort();
       clearLongPress();
       if (suppressSlotClickTimer) clearTimeout(suppressSlotClickTimer);
@@ -2628,6 +3762,9 @@ export function initAnnotationEditor({
         entry.element.src = '';
       }
       editor.assetImages.clear();
+      if (loadBookPendingOps(queueUserId, bookId).length) {
+        window.setTimeout(() => { void flushPendingAnnotationOps(); }, 0);
+      }
     },
     refresh: () => syncChanges(),
     cancelActive() {
