@@ -488,6 +488,9 @@ func (w *Worker) removeUploadLocked(ctx context.Context, uploadID string) {
 	if _, err := w.Store.ReclaimUploadObjects(ctx, uploadID, 1000, w.deleteUploadBlob, w.abortUploadMultipart); err != nil {
 		log.Printf("worker: reclaim upload objects %s: %q", uploadID, err)
 	}
+	if _, err := w.Store.ReclaimUploadMultipartAborts(ctx, uploadID, 1000, w.abortUploadMultipart); err != nil {
+		log.Printf("worker: reclaim upload multipart aborts %s: %q", uploadID, err)
+	}
 }
 
 func (w *Worker) removeUpload(ctx context.Context, uploadID string) {
@@ -524,6 +527,9 @@ func (w *Worker) CleanupOnce(ctx context.Context) {
 	}
 	if _, err := w.Store.ReclaimUploadQueue(ctx, 100, now.Add(-15*time.Minute), w.deleteUploadBlob, w.abortUploadMultipart); err != nil {
 		log.Printf("cleanup queued upload objects: %q", err)
+	}
+	if _, err := w.Store.ReclaimUploadMultipartAborts(ctx, "", 100, w.abortUploadMultipart); err != nil {
+		log.Printf("cleanup upload multipart aborts: %q", err)
 	}
 	old, err := w.Store.OldDoneExportJobs(ctx, now.Add(-7*24*time.Hour))
 	if err == nil {

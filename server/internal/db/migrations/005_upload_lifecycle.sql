@@ -23,3 +23,18 @@ CREATE INDEX IF NOT EXISTS upload_reclaim_queue_upload_idx
 
 CREATE INDEX IF NOT EXISTS upload_reclaim_queue_state_idx
     ON upload_reclaim_queue (state, updated_at);
+
+CREATE TABLE IF NOT EXISTS upload_multipart_aborts (
+    object_key text NOT NULL,
+    multipart_id text NOT NULL,
+    upload_id uuid NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (object_key, multipart_id)
+);
+
+CREATE INDEX IF NOT EXISTS upload_multipart_aborts_upload_idx
+    ON upload_multipart_aborts (upload_id);
+
+CREATE INDEX IF NOT EXISTS upload_multipart_aborts_updated_idx
+    ON upload_multipart_aborts (updated_at);

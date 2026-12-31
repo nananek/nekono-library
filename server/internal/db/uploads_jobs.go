@@ -382,7 +382,7 @@ func (s *Store) BeginUploadFinalizing(ctx context.Context, id string, now time.T
 	return u, nil
 }
 
-func (s *Store) FinishUploadFinalization(ctx context.Context, id string, baseSize int64) error {
+func (s *Store) FinishUploadFinalization(ctx context.Context, id string, baseSize int64, abortMultipartID string) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -400,6 +400,14 @@ func (s *Store) FinishUploadFinalization(ctx context.Context, id string, baseSiz
 			return nil
 		}
 		return ErrUploadNotOpen
+	}
+	if abortMultipartID != "" {
+		if _, err := tx.Exec(ctx, `INSERT INTO upload_multipart_aborts(object_key, multipart_id, upload_id, created_at, updated_at)
+			VALUES($1, $2, $3::uuid, now(), now())
+			ON CONFLICT (object_key, multipart_id) DO UPDATE SET upload_id=EXCLUDED.upload_id, updated_at=now()`,
+			u.ObjectKey, abortMultipartID, id); err != nil {
+			return err
+		}
 	}
 	if _, err := tx.Exec(ctx, `UPDATE uploads SET state='open', mode='chunked', multipart_id='staged', base_size=$2, version=version+1
 		WHERE id=$1::uuid`, id, baseSize); err != nil {
@@ -795,6 +803,61 @@ func (s *Store) ReclaimUploadQueue(ctx context.Context, limit int, pendingBefore
 			continue
 		}
 		if _, err := s.pool.Exec(ctx, `DELETE FROM upload_reclaim_queue WHERE object_key=$1 AND state IN ('reclaim', 'pending')`, it.key); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		count++
+	}
+	return count, firstErr
+}
+
+func (s *Store) ReclaimUploadMultipartAborts(ctx context.Context, uploadID string, limit int, abortMultipart func(context.Context, string, string) error) (int, error) {
+	if abortMultipart == nil {
+		return 0, errors.New("abort callback required")
+	}
+	if limit <= 0 {
+		limit = 100
+	}
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if uploadID != "" {
+		rows, err = s.pool.Query(ctx, `SELECT object_key, multipart_id FROM upload_multipart_aborts
+			WHERE upload_id=$1::uuid ORDER BY updated_at, object_key, multipart_id LIMIT $2`, uploadID, limit)
+	} else {
+		rows, err = s.pool.Query(ctx, `SELECT object_key, multipart_id FROM upload_multipart_aborts
+			ORDER BY updated_at, object_key, multipart_id LIMIT $1`, limit)
+	}
+	if err != nil {
+		return 0, err
+	}
+	type item struct{ key, multipartID string }
+	var items []item
+	for rows.Next() {
+		var it item
+		if err := rows.Scan(&it.key, &it.multipartID); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		items = append(items, it)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	count := 0
+	var firstErr error
+	for _, it := range items {
+		if err := abortMultipart(ctx, it.key, it.multipartID); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if _, err := s.pool.Exec(ctx, `DELETE FROM upload_multipart_aborts WHERE object_key=$1 AND multipart_id=$2`, it.key, it.multipartID); err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}

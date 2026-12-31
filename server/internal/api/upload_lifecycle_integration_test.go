@@ -960,3 +960,57 @@ func TestIntegrationUploadLegacyMultipartAbortRetriedAfterDelete(t *testing.T) {
 		t.Fatalf("abort was not retried by worker (attempts=%d successes=%d)", wrapper.attempts.Load(), wrapper.successes.Load())
 	}
 }
+
+func TestIntegrationUploadLegacyMultipartConversionAbortRetried(t *testing.T) {
+	e := newUploadIT(t)
+	ctx := context.Background()
+	id := uuid.NewString()
+	key := storage.UploadKey(id)
+	mp, err := e.blobs.CreateMultipartUpload(ctx, key, "application/octet-stream")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.store.InsertUpload(ctx, model.Upload{
+		ID: id, State: "open", Filename: "convert-abort.bin", Size: 10, ObjectKey: key,
+		ExpiresAt: time.Now().Add(time.Hour), CreatedAt: time.Now(), ChunkSize: 4,
+		MultipartID: mp, Mode: "multipart", Parts: map[string]model.UploadPartInfo{},
+		Metadata: map[string]any{},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	wrapper := &flakyAbortBlobs{BlobStore: e.blobs}
+	wrapper.fail.Store(true)
+	e.srv = New(Options{Config: e.srv.cfg, Store: e.store, Auth: e.srv.auth, Blobs: wrapper})
+	if w := e.putID(id, 2, []byte("xx")); w.Code != http.StatusOK {
+		t.Fatalf("conversion put status=%d body=%s", w.Code, w.Body.String())
+	}
+	u, err := e.store.GetUpload(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.Mode != "chunked" || u.MultipartID != uploadStagedMode {
+		t.Fatalf("upload after conversion mode=%q multipart_id=%q", u.Mode, u.MultipartID)
+	}
+	var queued int
+	if err := e.store.Pool().QueryRow(ctx, `SELECT count(*) FROM upload_multipart_aborts WHERE upload_id=$1::uuid`, id).Scan(&queued); err != nil {
+		t.Fatal(err)
+	}
+	if queued == 0 {
+		t.Fatal("multipart abort was not durably queued during conversion")
+	}
+	wrapper.fail.Store(false)
+	worker := jobs.NewWorker(e.store, wrapper, t.TempDir(), nil)
+	worker.CleanupOnce(ctx)
+	if wrapper.successes.Load() == 0 {
+		t.Fatalf("conversion abort failure was not retried by worker (attempts=%d successes=%d)", wrapper.attempts.Load(), wrapper.successes.Load())
+	}
+	if err := e.store.Pool().QueryRow(ctx, `SELECT count(*) FROM upload_multipart_aborts WHERE upload_id=$1::uuid`, id).Scan(&queued); err != nil {
+		t.Fatal(err)
+	}
+	if queued != 0 {
+		t.Fatalf("multipart abort queue rows remained=%d", queued)
+	}
+	if w := e.do("DELETE", "/api/v1/uploads/"+id, nil, ""); w.Code != http.StatusNoContent {
+		t.Fatalf("delete after conversion status=%d body=%s", w.Code, w.Body.String())
+	}
+}

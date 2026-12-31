@@ -67,7 +67,7 @@ type Store interface {
 	MarkUploadObjectReclaim(ctx context.Context, uploadID, key string) error
 	CommitUploadPart(ctx context.Context, id, partKey string, info model.UploadPartInfo, setMultipartID string, now time.Time) (int64, error)
 	BeginUploadFinalizing(ctx context.Context, id string, now time.Time) (model.Upload, error)
-	FinishUploadFinalization(ctx context.Context, id string, baseSize int64) error
+	FinishUploadFinalization(ctx context.Context, id string, baseSize int64, abortMultipartID string) error
 	BeginUploadCompleting(ctx context.Context, id string, metadata map[string]any, now time.Time) (model.Upload, error)
 	RecordUploadFinal(ctx context.Context, id, finalKey, finalSHA string) error
 	FinalizeCompletedUpload(ctx context.Context, id string) (string, error)
@@ -75,6 +75,7 @@ type Store interface {
 	RevertCompletingToStagedBase(ctx context.Context, id string, baseSize int64) error
 	RemoveUpload(ctx context.Context, id string) (model.Upload, error)
 	ReclaimUploadObjects(ctx context.Context, uploadID string, limit int, deleteBlob func(context.Context, string) error, abortMultipart func(context.Context, string, string) error) (int, error)
+	ReclaimUploadMultipartAborts(ctx context.Context, uploadID string, limit int, abortMultipart func(context.Context, string, string) error) (int, error)
 	CreateJob(ctx context.Context, kind string, args any) (string, error)
 	GetJob(ctx context.Context, id string) (model.Job, error)
 	ListPages(ctx context.Context, bookID string) ([]model.Page, error)
@@ -1261,10 +1262,12 @@ func (s *Server) finalizeLegacyMultipart(ctx context.Context, u model.Upload) er
 			log.Printf("finalize multipart prefix size: %v stat=%+v", err, st)
 			return newUploadError(http.StatusInternalServerError, "storage_error", "failed to finalize multipart upload")
 		}
-	} else if u.MultipartID != "" && u.MultipartID != uploadStagedMode && u.MultipartID != uploadChunkedMode {
-		_ = s.blobs.AbortMultipartUpload(ctx, u.ObjectKey, u.MultipartID)
 	}
-	if err := s.store.FinishUploadFinalization(ctx, u.ID, expectedSize); err != nil {
+	abortMultipartID := ""
+	if maxPart == 0 && u.MultipartID != "" && u.MultipartID != uploadStagedMode && u.MultipartID != uploadChunkedMode {
+		abortMultipartID = u.MultipartID
+	}
+	if err := s.store.FinishUploadFinalization(ctx, u.ID, expectedSize, abortMultipartID); err != nil {
 		if errors.Is(err, db.ErrNotFound) {
 			compCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 			if expectedSize > 0 {
@@ -1273,6 +1276,9 @@ func (s *Server) finalizeLegacyMultipart(ctx context.Context, u model.Upload) er
 			cancel()
 		}
 		return err
+	}
+	if abortMultipartID != "" {
+		s.retryUploadMultipartAborts(ctx, u.ID)
 	}
 	return nil
 }
@@ -1298,6 +1304,14 @@ func (s *Server) reclaimUploadObjects(ctx context.Context, uploadID string) {
 	defer cancel()
 	if _, err := s.store.ReclaimUploadObjects(reclaimCtx, uploadID, 1000, s.deleteUploadBlob, s.abortUploadMultipart); err != nil {
 		log.Printf("reclaim upload objects %s: %q", uploadID, err)
+	}
+}
+
+func (s *Server) retryUploadMultipartAborts(ctx context.Context, uploadID string) {
+	reclaimCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	if _, err := s.store.ReclaimUploadMultipartAborts(reclaimCtx, uploadID, 1000, s.abortUploadMultipart); err != nil {
+		log.Printf("retry upload multipart abort %s: %q", uploadID, err)
 	}
 }
 
@@ -1849,6 +1863,7 @@ func (s *Server) handleDeleteUpload(w http.ResponseWriter, r *http.Request, _ mo
 	// Reclaim also retries any queued legacy multipart abort; failures stay
 	// in the durable queue for the worker.
 	s.reclaimUploadObjects(r.Context(), id)
+	s.retryUploadMultipartAborts(r.Context(), id)
 	w.WriteHeader(http.StatusNoContent)
 }
 

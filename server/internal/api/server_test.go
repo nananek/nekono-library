@@ -175,8 +175,15 @@ type fakeStore struct {
 	bookAssets         map[string]map[string]bool
 	assets             map[string]string
 	uploadQueue        map[string]fakeUploadObject
+	uploadAborts       map[string]fakeUploadAbort
 	uploadLocks        map[string]*sync.Mutex
 	uploadLockMu       sync.Mutex
+}
+
+type fakeUploadAbort struct {
+	uploadID    string
+	objectKey   string
+	multipartID string
 }
 
 type fakeUploadObject struct {
@@ -215,6 +222,7 @@ func newFakeStore() *fakeStore {
 		bookAssets:         map[string]map[string]bool{},
 		assets:             map[string]string{},
 		uploadQueue:        map[string]fakeUploadObject{},
+		uploadAborts:       map[string]fakeUploadAbort{},
 		uploadLocks:        map[string]*sync.Mutex{},
 	}
 }
@@ -681,7 +689,7 @@ func (f *fakeStore) BeginUploadFinalizing(_ context.Context, id string, now time
 	return u, nil
 }
 
-func (f *fakeStore) FinishUploadFinalization(_ context.Context, id string, baseSize int64) error {
+func (f *fakeStore) FinishUploadFinalization(_ context.Context, id string, baseSize int64, abortMultipartID string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	u, ok := f.uploads[id]
@@ -693,6 +701,10 @@ func (f *fakeStore) FinishUploadFinalization(_ context.Context, id string, baseS
 			return nil
 		}
 		return db.ErrUploadNotOpen
+	}
+	if abortMultipartID != "" {
+		key := u.ObjectKey + "\x00" + abortMultipartID
+		f.uploadAborts[key] = fakeUploadAbort{uploadID: id, objectKey: u.ObjectKey, multipartID: abortMultipartID}
 	}
 	u.State = "open"
 	u.Mode = "chunked"
@@ -916,6 +928,38 @@ func (f *fakeStore) ReclaimUploadObjects(ctx context.Context, uploadID string, l
 		if q, exists := f.uploadQueue[it.key]; exists && q.state == "reclaim" {
 			delete(f.uploadQueue, it.key)
 		}
+		f.mu.Unlock()
+		count++
+	}
+	return count, firstErr
+}
+
+func (f *fakeStore) ReclaimUploadMultipartAborts(ctx context.Context, uploadID string, limit int, abortMultipart func(context.Context, string, string) error) (int, error) {
+	f.mu.Lock()
+	var keys []string
+	var items []fakeUploadAbort
+	for key, it := range f.uploadAborts {
+		if uploadID == "" || it.uploadID == uploadID {
+			keys = append(keys, key)
+			items = append(items, it)
+		}
+	}
+	f.mu.Unlock()
+	if limit > 0 && len(items) > limit {
+		keys = keys[:limit]
+		items = items[:limit]
+	}
+	count := 0
+	var firstErr error
+	for i, it := range items {
+		if err := abortMultipart(ctx, it.objectKey, it.multipartID); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		f.mu.Lock()
+		delete(f.uploadAborts, keys[i])
 		f.mu.Unlock()
 		count++
 	}
