@@ -144,22 +144,6 @@ func readPageMetas(ctx context.Context, pc *pcmodel.Context) ([]PageMeta, error)
 	return metas, nil
 }
 
-func clampPageSize(w, h int) (int, int, float64) {
-	scale := 1.0
-	if w > MaxPageDimension || h > MaxPageDimension {
-		s := math.Min(float64(MaxPageDimension)/float64(w), float64(MaxPageDimension)/float64(h))
-		scale = math.Min(scale, s)
-	}
-	if int64(w)*int64(h) > int64(MaxPagePixels) {
-		s := math.Sqrt(float64(MaxPagePixels) / (float64(w) * float64(h)))
-		scale = math.Min(scale, s)
-	}
-	if scale >= 1 {
-		return w, h, 1
-	}
-	return max(1, int(math.Round(float64(w)*scale))), max(1, int(math.Round(float64(h)*scale))), scale
-}
-
 func (r *Rasterizer) RenderPage(ctx context.Context, page int) (*RasterPage, error) {
 	if page < 0 || page >= len(r.metas) || page >= r.PageCount() {
 		return nil, fmt.Errorf("page %d out of range", page)
@@ -327,12 +311,25 @@ func (r *Rasterizer) renderVectorPage(page int, meta PageMeta) (*RasterPage, err
 	if r.doc == nil {
 		return nil, errors.New("renderer is closed")
 	}
-	targetW := int(math.Round(meta.WidthPt * FallbackPageDPI / 72.0))
-	targetH := int(math.Round(meta.HeightPt * FallbackPageDPI / 72.0))
-	if targetW < 1 || targetH < 1 {
+	targetWF := meta.WidthPt * FallbackPageDPI / 72.0
+	targetHF := meta.HeightPt * FallbackPageDPI / 72.0
+	if math.IsNaN(targetWF) || math.IsNaN(targetHF) || math.IsInf(targetWF, 0) || math.IsInf(targetHF, 0) || targetWF < 0.5 || targetHF < 0.5 {
 		return nil, fmt.Errorf("page %d has invalid pixel dimensions", page+1)
 	}
-	tw, th, scale := clampPageSize(targetW, targetH)
+	scale := 1.0
+	if targetWF > MaxPageDimension || targetHF > MaxPageDimension {
+		s := math.Min(float64(MaxPageDimension)/targetWF, float64(MaxPageDimension)/targetHF)
+		scale = math.Min(scale, s)
+	}
+	if targetWF*targetHF*scale*scale > MaxPagePixels {
+		s := math.Sqrt(float64(MaxPagePixels) / (targetWF * targetHF))
+		scale = math.Min(scale, s)
+	}
+	if scale <= 0 || math.IsNaN(scale) || math.IsInf(scale, 0) {
+		return nil, fmt.Errorf("page %d has invalid pixel dimensions", page+1)
+	}
+	tw := max(1, int(math.Round(targetWF*scale)))
+	th := max(1, int(math.Round(targetHF*scale)))
 	dpi := FallbackPageDPI * scale
 	img, err := r.doc.ImageDPI(page, dpi)
 	if err != nil {

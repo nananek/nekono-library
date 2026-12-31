@@ -25,6 +25,8 @@ const (
 	maxAssetPixels = 50_000_000
 )
 
+var errUnsupportedAsset = errors.New("unsupported_image")
+
 func detectAssetImageType(data []byte) (contentType, format string, ok bool) {
 	switch {
 	case len(data) >= 8 && bytes.Equal(data[:8], []byte("\x89PNG\r\n\x1a\n")):
@@ -41,7 +43,7 @@ func detectAssetImageType(data []byte) (contentType, format string, ok bool) {
 func validateAssetImage(data []byte) (contentType string, width, height int, err error) {
 	ct, wantFormat, ok := detectAssetImageType(data)
 	if !ok {
-		return "", 0, 0, errors.New("unsupported_image")
+		return "", 0, 0, errUnsupportedAsset
 	}
 	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil || format != wantFormat {
@@ -68,7 +70,7 @@ func (s *Server) handleUploadBookAsset(w http.ResponseWriter, r *http.Request, _
 			writeError(w, http.StatusNotFound, "not_found", "book not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "internal", err.Error())
+		writeInternalError(w, err)
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxAssetSize)
@@ -88,7 +90,7 @@ func (s *Server) handleUploadBookAsset(w http.ResponseWriter, r *http.Request, _
 	}
 	ct, width, height, err := validateAssetImage(data)
 	if err != nil {
-		if err.Error() == "unsupported_image" {
+		if errors.Is(err, errUnsupportedAsset) {
 			writeError(w, http.StatusUnsupportedMediaType, "unsupported_image", "image must be PNG, JPEG, or WebP")
 			return
 		}
@@ -104,7 +106,7 @@ func (s *Server) handleUploadBookAsset(w http.ResponseWriter, r *http.Request, _
 			return
 		}
 	} else if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", err.Error())
+		writeInternalError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{
@@ -131,7 +133,7 @@ func (s *Server) handleGetBookAsset(w http.ResponseWriter, r *http.Request, _ mo
 			writeError(w, http.StatusNotFound, "not_found", "book not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "internal", err.Error())
+		writeInternalError(w, err)
 		return
 	}
 	key := storage.AssetKey(sha)
@@ -140,7 +142,7 @@ func (s *Server) handleGetBookAsset(w http.ResponseWriter, r *http.Request, _ mo
 			writeError(w, http.StatusNotFound, "not_found", "asset not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "internal", err.Error())
+		writeInternalError(w, err)
 		return
 	}
 	etag := `"` + sha + `"`
@@ -156,13 +158,13 @@ func (s *Server) handleGetBookAsset(w http.ResponseWriter, r *http.Request, _ mo
 			writeError(w, http.StatusNotFound, "not_found", "asset not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "internal", err.Error())
+		writeInternalError(w, err)
 		return
 	}
 	defer rc.Close()
 	data, err := io.ReadAll(rc)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", err.Error())
+		writeInternalError(w, err)
 		return
 	}
 	ct, _, _, err := validateAssetImage(data)

@@ -62,9 +62,26 @@ const ICON = {
   list: `<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>`,
 };
 
-const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({
+const escapeHtml = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
 }[c]));
+let localTokenSeq = 0;
+function safeViewerHref(value) {
+  const href = String(value ?? '');
+  return /^#\/doc\/[^/]+\/\d+$/.test(href) ? href : '#/';
+}
+
+function randomToken() {
+  try {
+    if (typeof globalThis.crypto?.getRandomValues === 'function') {
+      const bytes = new Uint8Array(8);
+      globalThis.crypto.getRandomValues(bytes);
+      return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    }
+  } catch { /* fall through to a non-secret uniqueness token */ }
+  localTokenSeq += 1;
+  return `${Date.now().toString(36)}-${localTokenSeq}`;
+}
 
 const CLIENT_APP_VERSION = (document.querySelector('meta[name="app-version"]')?.getAttribute('content') || '').trim();
 const VERSION_POLL_MS = 60_000;
@@ -307,7 +324,7 @@ async function boot() {
   try {
     state.me = await api('/api/v1/auth/me');
   } catch (e) {
-    root.innerHTML = `<div class="loading">起動に失敗しました: ${esc(e.message)}</div>`;
+    root.innerHTML = `<div class="loading">起動に失敗しました: ${escapeHtml(e.message)}</div>`;
     return;
   }
   if (!state.me.authenticated) {
@@ -403,6 +420,7 @@ function parseHash() {
 async function route() {
   if (!state.me?.authenticated) { renderLogin(); return; }
   const r = parseHash();
+  document.body.classList.toggle('viewer-open', r.name === 'viewer');
   const keepViewerShell = r.name === 'viewer' && viewerShell && viewerShell.bookId === r.bookId && document.getElementById('page-stage');
   state.route = r;
   if (!keepViewerShell) {
@@ -449,18 +467,18 @@ function viewerTopbarHtml(bookId, book, openBooks) {
     return `
       <li class="open-book-item${active ? ' active' : ''}">
         <a class="open-book-link" href="#/doc/${encodeURIComponent(b.id)}/0"${active ? ' aria-current="page"' : ''}>
-          <span class="open-book-title">${esc(title)}</span>
-          ${b.author ? `<span class="open-book-author">${esc(b.author)}</span>` : ''}
+          <span class="open-book-title">${escapeHtml(title)}</span>
+          ${b.author ? `<span class="open-book-author">${escapeHtml(b.author)}</span>` : ''}
         </a>
-        <button type="button" class="open-book-close" data-close-open-book="${esc(b.id)}" aria-label="「${esc(title)}」を閉じる" title="「${esc(title)}」を閉じる">×</button>
+        <button type="button" class="open-book-close" data-close-open-book="${escapeHtml(b.id)}" aria-label="「${escapeHtml(title)}」を閉じる" title="「${escapeHtml(title)}」を閉じる">×</button>
       </li>`;
   }).join('');
   return `
     <header class="topbar topbar-viewer">
       <div class="topbar-brand"><a class="icon-button" id="close-viewer" href="#/" aria-label="蔵書一覧へ" title="蔵書一覧へ">${ICON.chevronLeft}</a></div>
       <div class="topbar-center">
-        <button type="button" class="viewer-title-btn" id="open-books-btn" aria-haspopup="menu" aria-expanded="false" aria-controls="open-books-menu" title="${esc(book.title)}">
-          <span class="viewer-title-text" id="topbar-title">${esc(book.title)}</span>
+        <button type="button" class="viewer-title-btn" id="open-books-btn" aria-haspopup="menu" aria-expanded="false" aria-controls="open-books-menu" title="${escapeHtml(book.title)}">
+          <span class="viewer-title-text" id="topbar-title">${escapeHtml(book.title)}</span>
           ${ICON.chevronDown}
         </button>
         <div class="open-books-menu hidden" id="open-books-menu" role="menu" aria-label="開いている本">
@@ -499,7 +517,7 @@ function bindTopbar() {
 function folderTreeHtml(nodes, activeId, depth = 0) {
   return (nodes || []).map((f) => `
     <li>
-      <button class="${f.id === activeId ? 'active' : ''}" data-folder="${esc(f.id)}">${esc(f.name)}</button>
+      <button class="${f.id === activeId ? 'active' : ''}" data-folder="${escapeHtml(f.id)}">${escapeHtml(f.name)}</button>
       ${f.children?.length ? `<ul class="folder-list folder-children">${folderTreeHtml(f.children, activeId, depth + 1)}</ul>` : ''}
     </li>`).join('');
 }
@@ -507,12 +525,12 @@ function folderTreeHtml(nodes, activeId, depth = 0) {
 function passkeyListHtml(passkeys) {
   if (!passkeys.length) return '<div class="empty-inline">パスキーはまだ登録されていません。</div>';
   return `<ul class="passkey-list">${passkeys.map((p) => `
-    <li class="passkey-item" data-passkey-id="${esc(p.id)}">
+    <li class="passkey-item" data-passkey-id="${escapeHtml(p.id)}">
       <div class="passkey-info">
-        <div class="passkey-label">${esc(p.label || '名称未設定')}</div>
-        <div class="muted">登録: ${esc(formatDate(p.created_at))}</div>
+        <div class="passkey-label">${escapeHtml(p.label || '名称未設定')}</div>
+        <div class="muted">登録: ${escapeHtml(formatDate(p.created_at))}</div>
       </div>
-      <button type="button" class="danger" data-delete-passkey="${esc(p.id)}">削除</button>
+      <button type="button" class="danger" data-delete-passkey="${escapeHtml(p.id)}">削除</button>
     </li>`).join('')}</ul>`;
 }
 
@@ -525,7 +543,7 @@ async function renderSettings() {
     passkeys = data.passkeys || [];
   } catch (e) {
     if (version !== renderSeq) return;
-    root.innerHTML = `${topbarHtml()}<div class="loading">読み込みに失敗しました: ${esc(e.message)}</div>`;
+    root.innerHTML = `${topbarHtml()}<div class="loading">読み込みに失敗しました: ${escapeHtml(e.message)}</div>`;
     bindTopbar();
     return;
   }
@@ -566,7 +584,7 @@ async function renderSettings() {
           <section class="settings-section" aria-labelledby="version-heading">
             <h3 id="version-heading">バージョン</h3>
             <dl class="info-list">
-              <div><dt>アプリ</dt><dd id="settings-app-version">${esc(CLIENT_APP_VERSION || '不明')}</dd></div>
+              <div><dt>アプリ</dt><dd id="settings-app-version">${escapeHtml(CLIENT_APP_VERSION || '不明')}</dd></div>
               <div><dt>サーバー</dt><dd id="settings-server-version">確認中…</dd></div>
             </dl>
           </section>
@@ -575,7 +593,7 @@ async function renderSettings() {
           <section class="settings-section" aria-labelledby="account-heading">
             <h3 id="account-heading">アカウント</h3>
             <dl class="info-list">
-              <div><dt>ユーザー名</dt><dd id="settings-username">${esc(state.me.username || '')}</dd></div>
+              <div><dt>ユーザー名</dt><dd id="settings-username">${escapeHtml(state.me.username || '')}</dd></div>
             </dl>
           </section>
           <section class="settings-section" aria-labelledby="passkeys-heading">
@@ -597,10 +615,10 @@ async function renderSettings() {
             <h3 id="cache-settings-heading">低画質キャッシュ設定</h3>
             <form id="cache-settings-form" class="cache-settings-form">
               <label for="cache-max-mib">最大サイズ (MiB)
-                <input id="cache-max-mib" type="number" min="${MIN_LOWRES_MAX_MIB}" max="${MAX_LOWRES_MAX_MIB}" step="1" value="${cacheSettings.maxMiB}">
+                <input id="cache-max-mib" type="number" min="${MIN_LOWRES_MAX_MIB}" max="${MAX_LOWRES_MAX_MIB}" step="1" value="${escapeHtml(cacheSettings.maxMiB)}">
               </label>
               <label for="cache-stale-days">未使用削除のしきい値 (日)
-                <input id="cache-stale-days" type="number" min="${MIN_LOWRES_STALE_DAYS}" max="${MAX_LOWRES_STALE_DAYS}" step="1" value="${cacheSettings.staleDays}">
+                <input id="cache-stale-days" type="number" min="${MIN_LOWRES_STALE_DAYS}" max="${MAX_LOWRES_STALE_DAYS}" step="1" value="${escapeHtml(cacheSettings.staleDays)}">
               </label>
               <button id="cache-settings-save" class="primary" type="submit">保存</button>
             </form>
@@ -618,7 +636,7 @@ async function renderSettings() {
             <h3 id="cache-list-heading">キャッシュされた本</h3>
             <div class="muted" id="cache-summary"></div>
             <div class="row cache-actions">
-              <button id="cache-delete-stale" type="button">最近使っていない本のキャッシュを削除（${cacheSettings.staleDays}日以上）</button>
+              <button id="cache-delete-stale" type="button">最近使っていない本のキャッシュを削除（${escapeHtml(cacheSettings.staleDays)}日以上）</button>
               <button id="cache-clear-all" type="button" class="danger">すべてのキャッシュを削除</button>
             </div>
             <div id="cache-book-list" class="cache-book-list"></div>
@@ -816,7 +834,7 @@ async function renderSettings() {
       const apiTimes = [];
       for (let i = 0; i < 10; i++) {
         const start = performance.now();
-        const url = `/api/v1/version?_=${Date.now()}-${i}-${Math.random().toString(36).slice(2)}`;
+        const url = `/api/v1/version?_=${Date.now()}-${i}-${randomToken()}`;
         const res = await fetch(url, { credentials: 'same-origin', cache: 'no-store' });
         observeVersionResponse(res);
         await res.text();
@@ -837,7 +855,7 @@ async function renderSettings() {
       const payloadBytes = 1048576;
       const payloadSamples = [];
       for (let i = 0; i < 3; i++) {
-        const url = `/api/v1/bench/payload?bytes=${payloadBytes}&_=${Date.now()}-${i}-${Math.random().toString(36).slice(2)}`;
+        const url = `/api/v1/bench/payload?bytes=${payloadBytes}&_=${Date.now()}-${i}-${randomToken()}`;
         const sample = await measurePayload(url, payloadBytes);
         if (i > 0) payloadSamples.push(sample);
       }
@@ -866,7 +884,7 @@ async function renderSettings() {
       }
       if (books.length) {
         const book = books[0];
-        const imageUrl = `/api/v1/books/${encodeURIComponent(book.id)}/pages/0/image?w=400&_=${Date.now()}-${Math.random().toString(36).slice(2)}`;
+        const imageUrl = `/api/v1/books/${encodeURIComponent(book.id)}/pages/0/image?w=400&_=${Date.now()}-${randomToken()}`;
         const start = performance.now();
         const res = await fetch(imageUrl, { credentials: 'same-origin', cache: 'no-store' });
         observeVersionResponse(res);
@@ -1194,24 +1212,24 @@ function setView(view) {
 }
 
 function tagsHtml(tags) {
-  return tags?.length ? `<div class="book-tags">${tags.map((t) => `<span class="badge">${esc(t)}</span>`).join(' ')}</div>` : '';
+  return tags?.length ? `<div class="book-tags">${tags.map((t) => `<span class="badge">${escapeHtml(t)}</span>`).join(' ')}</div>` : '';
 }
 
 function bookCardHtml(b) {
   const href = `#/doc/${encodeURIComponent(b.id)}/0`;
   const legacy = !!b.legacy_pdf_background;
   const legacyNotice = legacy ? '<div class="legacy-notice" role="note">旧形式の本です。削除して取り込み直してください</div>' : '';
-  const menuButton = `<button type="button" class="book-menu-btn" aria-label="${esc(b.title)} の操作メニュー" title="操作メニュー" aria-haspopup="menu" aria-expanded="false" data-book-menu="${esc(b.id)}">⋯</button>`;
+  const menuButton = `<button type="button" class="book-menu-btn" aria-label="${escapeHtml(b.title)} の操作メニュー" title="操作メニュー" aria-haspopup="menu" aria-expanded="false" data-book-menu="${escapeHtml(b.id)}">⋯</button>`;
   if (state.view === 'list') {
     return `
-      <article class="book-card book-row${legacy ? ' book-legacy' : ''}" data-book-id="${esc(b.id)}"${legacy ? ' data-legacy-pdf="true"' : ''}>
-        <a class="book-card-link" href="${href}">
-          ${legacy ? '<div class="book-thumb book-thumb-legacy" aria-hidden="true">旧形式</div>' : `<img class="book-thumb" loading="lazy" src="/api/v1/books/${encodeURIComponent(b.id)}/pages/0/image?w=120" alt="">`}
+      <article class="book-card book-row${legacy ? ' book-legacy' : ''}" data-book-id="${escapeHtml(b.id)}"${legacy ? ' data-legacy-pdf="true"' : ''}>
+        <a class="book-card-link" href="${escapeHtml(href)}">
+          ${legacy ? '<div class="book-thumb book-thumb-legacy" aria-hidden="true">旧形式</div>' : `<img class="book-thumb" loading="lazy" src="${escapeHtml(`/api/v1/books/${encodeURIComponent(b.id)}/pages/0/image?w=120`)}" alt="">`}
           <div class="row-main">
-            <div class="title">${esc(b.title)}</div>
+            <div class="title">${escapeHtml(b.title)}</div>
             <div class="row-meta">
-              <span>${esc(b.author || '著者不明')}</span>
-              <span>${b.page_count} ページ</span>
+              <span>${escapeHtml(b.author || '著者不明')}</span>
+              <span>${escapeHtml(b.page_count)} ページ</span>
             </div>
             ${legacyNotice}
             ${tagsHtml(b.tags)}
@@ -1221,12 +1239,12 @@ function bookCardHtml(b) {
       </article>`;
   }
   return `
-    <article class="book-card${legacy ? ' book-legacy' : ''}" data-book-id="${esc(b.id)}"${legacy ? ' data-legacy-pdf="true"' : ''}>
-      <a class="book-card-link" href="${href}">
-        ${legacy ? '<div class="book-thumb book-thumb-legacy" aria-hidden="true">旧形式</div>' : `<img loading="lazy" src="/api/v1/books/${encodeURIComponent(b.id)}/pages/0/image?w=400" alt="">`}
+    <article class="book-card${legacy ? ' book-legacy' : ''}" data-book-id="${escapeHtml(b.id)}"${legacy ? ' data-legacy-pdf="true"' : ''}>
+      <a class="book-card-link" href="${escapeHtml(href)}">
+        ${legacy ? '<div class="book-thumb book-thumb-legacy" aria-hidden="true">旧形式</div>' : `<img loading="lazy" src="${escapeHtml(`/api/v1/books/${encodeURIComponent(b.id)}/pages/0/image?w=400`)}" alt="">`}
         <div class="meta">
-          <div class="title">${esc(b.title)}</div>
-          <div class="sub">${esc(b.author || '著者不明')} · ${b.page_count} ページ</div>
+          <div class="title">${escapeHtml(b.title)}</div>
+          <div class="sub">${escapeHtml(b.author || '著者不明')} · ${escapeHtml(b.page_count)} ページ</div>
           ${legacyNotice}
           ${tagsHtml(b.tags)}
         </div>
@@ -1271,7 +1289,7 @@ async function renderLibrary() {
     }
   } catch (e) {
     if (version !== renderSeq) return;
-    root.innerHTML = `${topbarHtml()}<div class="loading">読み込みに失敗しました: ${esc(e.message)}</div>`;
+    root.innerHTML = `${topbarHtml()}<div class="loading">読み込みに失敗しました: ${escapeHtml(e.message)}</div>`;
     bindTopbar();
     return;
   }
@@ -1290,14 +1308,14 @@ async function renderLibrary() {
         <div class="panel-section">
           <h2>タグ</h2>
           <div class="tag-cloud">
-            ${tags.map((t) => `<button class="${state.tag === t.name ? 'active' : ''}" data-tag="${esc(t.name)}">${esc(t.name)} <span class="muted">${t.count}</span></button>`).join('') || '<span class="muted">タグはありません</span>'}
+            ${tags.map((t) => `<button class="${state.tag === t.name ? 'active' : ''}" data-tag="${escapeHtml(t.name)}">${escapeHtml(t.name)} <span class="muted">${escapeHtml(t.count)}</span></button>`).join('') || '<span class="muted">タグはありません</span>'}
           </div>
         </div>
       </aside>
       <main>
         <div class="library-toolbar">
           <div class="search-box">
-            <input id="search-input" type="search" placeholder="蔵書・本文を検索" value="${esc(state.q)}">
+            <input id="search-input" type="search" placeholder="蔵書・本文を検索" value="${escapeHtml(state.q)}">
             <button id="search-button" type="button">検索</button>
           </div>
           <div class="view-toggle" role="group" aria-label="表示切替">
@@ -1307,12 +1325,12 @@ async function renderLibrary() {
         </div>
         <div class="drophint" id="dropzone">ここに PDF / .goodnotes / スキャン本 ZIP をドロップしてアップロード</div>
         ${state.q ? `
-          <h2>検索結果: ${hits.length} 件</h2>
+          <h2>検索結果: ${escapeHtml(hits.length)} 件</h2>
           ${hits.length ? `<div class="search-results">${hits.map((h) => `
-            <a class="search-hit" href="${esc(h.viewer_url)}">
-              <div class="search-title">${esc(h.book_title)} <span class="muted">p.${h.page + 1}</span></div>
-              <div class="search-snippet">${esc(h.snippet || h.text || '')}</div>
-              <div class="muted">${esc(h.viewer_url)}</div>
+            <a class="search-hit" href="${escapeHtml(safeViewerHref(h.viewer_url))}">
+              <div class="search-title">${escapeHtml(h.book_title)} <span class="muted">p.${escapeHtml(Number(h.page) + 1)}</span></div>
+              <div class="search-snippet">${escapeHtml(h.snippet || h.text || '')}</div>
+              <div class="muted">${escapeHtml(h.viewer_url)}</div>
             </a>`).join('')}</div>` : '<div class="empty">一致する本文はありません。</div>'}
         ` : (books.length ? (state.view === 'list'
           ? `<div class="book-list" id="book-list">${books.map(bookCardHtml).join('')}</div>`
@@ -1570,7 +1588,7 @@ function folderOptionsHtml(nodes, selectedId, depth = 0, parentPath = '') {
     const path = parentPath ? `${parentPath} / ${f.name}` : f.name;
     const indent = depth ? '\u3000'.repeat(depth) : '';
     const selected = f.id === selectedId ? ' selected' : '';
-    return `<option value="${esc(f.id)}"${selected}>${esc(indent + path)}</option>${folderOptionsHtml(f.children, selectedId, depth + 1, path)}`;
+    return `<option value="${escapeHtml(f.id)}"${selected}>${escapeHtml(indent + path)}</option>${folderOptionsHtml(f.children, selectedId, depth + 1, path)}`;
   }).join('');
 }
 
@@ -1582,20 +1600,20 @@ function openBookEditModal(book) {
       <h2 id="edit-modal-title">情報を編集</h2>
       <form id="edit-book-form">
         <label for="edit-title">タイトル（必須）</label>
-        <input id="edit-title" type="text" required value="${esc(book.title)}">
+        <input id="edit-title" type="text" required value="${escapeHtml(book.title)}">
         <label for="edit-author">著者</label>
-        <input id="edit-author" type="text" value="${esc(book.author || '')}">
+        <input id="edit-author" type="text" value="${escapeHtml(book.author || '')}">
         <label for="edit-folder">フォルダ</label>
         <select id="edit-folder">
           <option value=""${!book.folder_id ? ' selected' : ''}>ルート（フォルダなし）</option>
           ${folderOptionsHtml(state.folders, book.folder_id)}
         </select>
         <label for="edit-tags">タグ（カンマ区切り）</label>
-        <input id="edit-tags" type="text" value="${esc((book.tags || []).join(', '))}">
+        <input id="edit-tags" type="text" value="${escapeHtml((book.tags || []).join(', '))}">
         <dl class="info-list readonly-info">
-          <div><dt>ページ数</dt><dd id="edit-page-count">${book.page_count}</dd></div>
-          <div><dt>source_kind</dt><dd id="edit-source-kind">${esc(book.source_kind || '—')}</dd></div>
-          <div><dt>作成日時</dt><dd id="edit-created-at" title="${esc(book.created_at || '')}">${esc(formatDate(book.created_at))}</dd></div>
+          <div><dt>ページ数</dt><dd id="edit-page-count">${escapeHtml(book.page_count)}</dd></div>
+          <div><dt>source_kind</dt><dd id="edit-source-kind">${escapeHtml(book.source_kind || '—')}</dd></div>
+          <div><dt>作成日時</dt><dd id="edit-created-at" title="${escapeHtml(book.created_at || '')}">${escapeHtml(formatDate(book.created_at))}</dd></div>
         </dl>
         <div class="error" id="edit-error" role="alert"></div>
         <div class="actions">
@@ -1657,7 +1675,7 @@ function openExportModal(book) {
   backdrop.innerHTML = `
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="export-modal-title">
       <h2 id="export-modal-title">PDF を書き出す</h2>
-      <p>${esc(book.title)}</p>
+      <p>${escapeHtml(book.title)}</p>
       <p class="muted">注釈を含めて書き出します</p>
       <div class="progress"><div id="export-progress"></div></div>
       <div class="muted" id="export-status">準備中…</div>
@@ -1718,12 +1736,12 @@ function openConfirmModal({ title, message, confirmLabel = 'OK', onConfirm }) {
   backdrop.className = 'modal-backdrop';
   backdrop.innerHTML = `
     <div class="modal confirm-modal" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
-      <h2 id="confirm-title">${esc(title)}</h2>
-      <p class="confirm-message">${esc(message)}</p>
+      <h2 id="confirm-title">${escapeHtml(title)}</h2>
+      <p class="confirm-message">${escapeHtml(message)}</p>
       <div class="error" id="confirm-error" role="alert"></div>
       <div class="actions">
         <button id="confirm-cancel" type="button">キャンセル</button>
-        <button id="confirm-ok" type="button" class="danger">${esc(confirmLabel)}</button>
+        <button id="confirm-ok" type="button" class="danger">${escapeHtml(confirmLabel)}</button>
       </div>
     </div>`;
   document.body.appendChild(backdrop);
@@ -1769,9 +1787,9 @@ function openUploadModal(file) {
   backdrop.innerHTML = `
     <div class="modal">
       <h2>アップロード</h2>
-      <div class="muted">${esc(file.name)} (${(file.size / 1024 / 1024).toFixed(2)} MB)</div>
+      <div class="muted">${escapeHtml(file.name)} (${(file.size / 1024 / 1024).toFixed(2)} MB)</div>
       <label for="up-title">タイトル</label>
-      <input id="up-title" type="text" value="${esc(defaultTitle)}">
+      <input id="up-title" type="text" value="${escapeHtml(defaultTitle)}">
       <label for="up-author">著者</label>
       <input id="up-author" type="text">
       <label for="up-folder">取り込み先フォルダ（例: 演習/民事）</label>
@@ -2107,8 +2125,8 @@ function notificationItemHtml(n) {
   const failed = progress ? Math.max(0, Number(progress.failed) || 0) : 0;
   const qualityLabel = n.cache?.label || CACHE_QUALITY_LABEL[n.cache?.quality] || '';
   const detailParts = [];
-  if (qualityLabel && n.type === 'cache-job') detailParts.push(`<span class="notification-quality" data-notification-quality>${esc(qualityLabel)}</span>`);
-  if (n.detail) detailParts.push(`<span class="notification-detail-text">${esc(n.detail)}</span>`);
+  if (qualityLabel && n.type === 'cache-job') detailParts.push(`<span class="notification-quality" data-notification-quality>${escapeHtml(qualityLabel)}</span>`);
+  if (n.detail) detailParts.push(`<span class="notification-detail-text">${escapeHtml(n.detail)}</span>`);
   let progressHtml = '';
   if (progress) {
     progressHtml = `
@@ -2117,20 +2135,20 @@ function notificationItemHtml(n) {
         <span class="notification-percent" data-notification-percent>${percent}%</span>
         <span class="notification-failed" data-notification-failed>失敗 ${failed}</span>
       </div>
-      <div class="notification-progress" role="progressbar" aria-label="${esc(n.title || '通知')} ${esc(qualityLabel || '進捗')}" aria-valuemin="0" aria-valuemax="${total}" aria-valuenow="${current}" aria-valuetext="${current}/${total} ページ (${percent}%)">
+      <div class="notification-progress" role="progressbar" aria-label="${escapeHtml(n.title || '通知')} ${escapeHtml(qualityLabel || '進捗')}" aria-valuemin="0" aria-valuemax="${total}" aria-valuenow="${current}" aria-valuetext="${current}/${total} ページ (${percent}%)">
         <div class="notification-progress-bar" style="width:${percent}%"></div>
       </div>`;
   }
-  const actions = (n.actions || []).map((a) => `<button type="button" class="notification-action" data-notification-action="${esc(a.id)}" data-notification-id="${esc(n.id)}" data-focus-key="action:${esc(n.id)}:${esc(a.id)}">${esc(a.label || a.id)}</button>`).join('');
+  const actions = (n.actions || []).map((a) => `<button type="button" class="notification-action" data-notification-action="${escapeHtml(a.id)}" data-notification-id="${escapeHtml(n.id)}" data-focus-key="action:${escapeHtml(n.id)}:${escapeHtml(a.id)}">${escapeHtml(a.label || a.id)}</button>`).join('');
   return `
-    <article class="notification-item" role="listitem" data-notification-id="${esc(n.id)}" data-notification-type="${esc(n.type)}" data-status="${esc(n.status)}" data-read="${n.read ? 'true' : 'false'}">
+    <article class="notification-item" role="listitem" data-notification-id="${escapeHtml(n.id)}" data-notification-type="${escapeHtml(n.type)}" data-status="${escapeHtml(n.status)}" data-read="${n.read ? 'true' : 'false'}">
       <div class="notification-item-head">
         <div class="notification-item-titles">
-          <div class="notification-title">${esc(n.title || '通知')}</div>
+          <div class="notification-title">${escapeHtml(n.title || '通知')}</div>
           ${detailParts.length ? `<div class="notification-detail">${detailParts.join('')}</div>` : ''}
         </div>
-        <span class="notification-status status-${esc(n.status)}" data-notification-status>${esc(statusLabel)}</span>
-        <button type="button" class="notification-dismiss" data-notification-dismiss="${esc(n.id)}" data-focus-key="dismiss:${esc(n.id)}" aria-label="「${esc(n.title || '通知')}」の通知を閉じる" title="通知を閉じる">×</button>
+        <span class="notification-status status-${escapeHtml(n.status)}" data-notification-status>${escapeHtml(statusLabel)}</span>
+        <button type="button" class="notification-dismiss" data-notification-dismiss="${escapeHtml(n.id)}" data-focus-key="dismiss:${escapeHtml(n.id)}" aria-label="「${escapeHtml(n.title || '通知')}」の通知を閉じる" title="通知を閉じる">×</button>
       </div>
       ${progressHtml}
       ${actions ? `<div class="notification-actions">${actions}</div>` : ''}
@@ -2443,7 +2461,7 @@ function withPageCacheLock(bookId, fn) {
 }
 
 async function withFallbackCacheLock(fn) {
-  const token = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const token = `${Date.now()}-${randomToken()}`;
   const tryAcquire = () => {
     try {
       const raw = localStorage.getItem(CACHE_FALLBACK_LOCK_KEY);
@@ -3775,7 +3793,7 @@ function storedOutlineCollapsed() {
 function outlineHtml(nodes, current) {
   return (nodes || []).map((n) => `
     <li>
-      <button data-page="${n.page_idx}" class="${n.page_idx === current ? 'active' : ''}">${esc(n.title)} <span class="muted">${n.page_idx + 1}</span></button>
+      <button data-page="${escapeHtml(n.page_idx)}" class="${n.page_idx === current ? 'active' : ''}">${escapeHtml(n.title)} <span class="muted">${escapeHtml(Number(n.page_idx) + 1)}</span></button>
       ${n.children?.length ? `<ul class="outline-list outline-children">${outlineHtml(n.children, current)}</ul>` : ''}
     </li>`).join('');
 }
@@ -3813,7 +3831,7 @@ async function renderViewer(bookId, page) {
       });
       return;
     }
-    root.innerHTML = `${topbarHtml()}<div class="loading">ページを開けません: ${esc(e.message)} <a href="#/">蔵書一覧へ</a></div>`;
+    root.innerHTML = `${topbarHtml()}<div class="loading">ページを開けません: ${escapeHtml(e.message)} <a href="#/">蔵書一覧へ</a></div>`;
     bindTopbar();
     return;
   }
@@ -3895,9 +3913,9 @@ async function renderViewer(bookId, page) {
             <button type="button" id="outline-toggle" class="icon-button${outlineCollapsed ? '' : ' active'}" aria-label="${outlineToggleLabel}" title="${outlineToggleLabel}" aria-expanded="${!outlineCollapsed}" aria-controls="viewer-side">${ICON.panelLeft}</button>
             <span class="pagebar-sep" aria-hidden="true"></span>
             <button type="button" id="prev-btn" class="icon-button page-nav-btn" aria-label="前のページ" title="前のページ" ${page <= 0 ? 'disabled' : ''}>${ICON.chevronLeft}</button>
-            <span class="page-indicator" id="page-indicator" aria-live="polite">${page + 1} / ${total}</span>
+            <span class="page-indicator" id="page-indicator" aria-live="polite">${escapeHtml(page + 1)} / ${escapeHtml(total)}</span>
             <button type="button" id="next-btn" class="icon-button page-nav-btn" aria-label="次のページ" title="次のページ" ${page >= total - 1 ? 'disabled' : ''}>${ICON.chevronRight}</button>
-            <input id="page-input" type="number" min="1" max="${total}" value="${page + 1}" aria-label="ページ番号">
+            <input id="page-input" type="number" min="1" max="${escapeHtml(total)}" value="${escapeHtml(page + 1)}" aria-label="ページ番号">
             <span class="pagebar-sep" aria-hidden="true"></span>
             <div class="zoom-controls" role="group" aria-label="ズーム">
               <button type="button" id="zoom-out-btn" class="icon-button" aria-label="縮小" title="縮小">${ICON.minus}</button>
@@ -3912,7 +3930,7 @@ async function renderViewer(bookId, page) {
           <div class="page-stage" id="page-stage">
             <div class="page-stage-inner">
             <div class="page-canvas-wrap" id="page-canvas-wrap">
-              <img id="page-image" data-high-src="${highResImgUrl}" alt="ページ ${page + 1}" decoding="async" fetchpriority="high">
+              <img id="page-image" data-high-src="${escapeHtml(highResImgUrl)}" alt="ページ ${escapeHtml(page + 1)}" decoding="async" fetchpriority="high">
               <canvas id="annot-committed" class="annot-canvas" aria-hidden="true"></canvas>
               <canvas id="annot-drawing" class="annot-canvas" aria-label="注釈キャンバス"></canvas>
               <div id="text-selection-box" class="text-selection-box hidden">

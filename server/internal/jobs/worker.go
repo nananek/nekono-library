@@ -39,10 +39,10 @@ func NewWorker(store *db.Store, blobs storage.BlobStore, cacheDir string, hub *e
 
 func (w *Worker) Start(ctx context.Context) {
 	if err := os.MkdirAll(filepath.Join(w.CacheDir, "tmp"), 0o755); err != nil {
-		log.Printf("worker: mkdir cache: %v", err)
+		log.Printf("worker: mkdir cache: %q", err)
 	}
 	if err := w.Store.RecoverJobs(ctx); err != nil {
-		log.Printf("worker: recover jobs: %v", err)
+		log.Printf("worker: recover jobs: %q", err)
 	}
 	go func() {
 		t := time.NewTicker(w.Cleanup)
@@ -68,7 +68,7 @@ func (w *Worker) Start(ctx context.Context) {
 			}
 			processed, err := w.RunOnce(ctx)
 			if err != nil {
-				log.Printf("worker: %v", err)
+				log.Printf("worker: %q", err)
 			}
 			if processed {
 				continue
@@ -105,7 +105,8 @@ func (w *Worker) RunOnce(ctx context.Context) (bool, error) {
 	}
 	if err != nil {
 		state = "failed"
-		errMsg = err.Error()
+		log.Printf("job %s (%s) failed: %q", job.ID, job.Kind, err)
+		errMsg = publicJobError(err)
 	}
 	if ferr := w.Store.FinishJob(ctx, job.ID, state, errMsg, result); ferr != nil {
 		return true, fmt.Errorf("finish job %s: %w", job.ID, ferr)
@@ -116,6 +117,19 @@ func (w *Worker) RunOnce(ctx context.Context) (bool, error) {
 	}
 	w.publish(job.ID, state, progress, result, errMsg)
 	return true, nil
+}
+
+func publicJobError(err error) string {
+	switch {
+	case errors.Is(err, importer.ErrInvalidArchive), errors.Is(err, importer.ErrInvalidBook):
+		return "invalid book file"
+	case strings.Contains(err.Error(), "legacy_pdf_background"):
+		return "legacy_pdf_background: 旧形式の本です。削除して取り込み直してください"
+	case strings.Contains(err.Error(), "font_missing"):
+		return "font_missing: テキスト注釈に必要なフォントが見つかりません"
+	default:
+		return "internal error"
+	}
 }
 
 func (w *Worker) publish(jobID, state string, progress int, result any, errMsg string) {
@@ -287,7 +301,7 @@ func (w *Worker) handleImport(ctx context.Context, jobID string, args any) (any,
 	}
 	w.progress(ctx, jobID, 70)
 	for _, warning := range parsed.Warnings {
-		log.Printf("import warning (%s): %s", uploadID, warning)
+		log.Printf("import warning (%s): %q", uploadID, warning)
 	}
 	var title, author, folderID, folderPath string
 	if v, ok := up.Metadata["title"].(string); ok {
