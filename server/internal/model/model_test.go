@@ -4,6 +4,20 @@ import (
 	"testing"
 )
 
+func ClampPageNumber(number PageNumber, pageCount int) PageNumber {
+	if number < 1 {
+		return 1
+	}
+	if pageCount > 0 && int(number) > pageCount {
+		return PageNumber(pageCount)
+	}
+	return number
+}
+
+func ClampPageIndex(index PageIndex, pageCount int) PageIndex {
+	return PageIndexFromNumber(ClampPageNumber(PageNumberFromIndex(index), pageCount))
+}
+
 func TestPageNumberConversions(t *testing.T) {
 	cases := []struct {
 		index  PageIndex
@@ -51,6 +65,21 @@ func TestClampPageNumberAndIndex(t *testing.T) {
 	}
 	if got := ClampPageIndex(-1, 10); got != 0 {
 		t.Errorf("ClampPageIndex(-1,10)=%d want 0", got)
+	}
+}
+
+func TestClampPageNumberAndIndexEdgeCases(t *testing.T) {
+	if got := ClampPageNumber(-5, 10); got != 1 {
+		t.Errorf("ClampPageNumber(-5,10)=%d want 1", got)
+	}
+	if got := ClampPageNumber(100, 0); got != 100 {
+		t.Errorf("ClampPageNumber(100,0)=%d want 100", got)
+	}
+	if got := ClampPageIndex(-5, 10); got != 0 {
+		t.Errorf("ClampPageIndex(-5,10)=%d want 0", got)
+	}
+	if got := ClampPageIndex(10, 0); got != 10 {
+		t.Errorf("ClampPageIndex(10,0)=%d want 10", got)
 	}
 }
 

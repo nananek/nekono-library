@@ -247,8 +247,16 @@ func TestIntegrationStoreAuthImportAndSearch(t *testing.T) {
 	if err := store.DeleteFolder(ctx, root.ID, true); err != nil {
 		t.Fatalf("recursive delete: %v", err)
 	}
-	if _, err := store.CreateFolderByPath(ctx, "deep/a/b"); err != nil {
-		t.Fatal(err)
+	firstPathID, err := store.GetOrCreateFolderPath(ctx, "deep/a/b")
+	if err != nil {
+		t.Fatalf("get-or-create folder path: %v", err)
+	}
+	secondPathID, err := store.GetOrCreateFolderPath(ctx, "deep/a/b")
+	if err != nil {
+		t.Fatalf("reuse folder path: %v", err)
+	}
+	if firstPathID == nil || secondPathID == nil || *firstPathID != *secondPathID {
+		t.Fatalf("folder path reuse first=%v second=%v", firstPathID, secondPathID)
 	}
 
 	// --- uploads and jobs ---

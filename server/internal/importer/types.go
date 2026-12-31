@@ -2,7 +2,6 @@ package importer
 
 import (
 	"context"
-	"encoding/json"
 
 	"github.com/nananek/nekono-library/server/internal/model"
 )
@@ -49,15 +48,4 @@ type ParsedElement struct {
 type AssetSink interface {
 	// PutBytes stores bytes under assets/<sha256> and returns the object key.
 	PutBytes(ctx context.Context, data []byte, contentType string) (string, error)
-}
-
-type AssetSinkFunc func(ctx context.Context, data []byte, contentType string) (string, error)
-
-func (f AssetSinkFunc) PutBytes(ctx context.Context, data []byte, contentType string) (string, error) {
-	return f(ctx, data, contentType)
-}
-
-func rawJSON(v any) json.RawMessage {
-	b, _ := json.Marshal(v)
-	return b
 }

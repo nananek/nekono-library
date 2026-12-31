@@ -366,12 +366,6 @@ func pbFieldDouble(num int, v float64) []byte {
 	binary.LittleEndian.PutUint64(buf[:], math.Float64bits(v))
 	return append(out, buf[:]...)
 }
-func gnEventBytes(kind int, payload []byte) []byte {
-	b := pbFieldVarint(1, uint64(kind))
-	b = append(b, pbFieldBytes(2, payload)...)
-	return b
-}
-
 func buildTwoPagePDF() []byte {
 	var b bytes.Buffer
 	var offsets []int
@@ -948,6 +942,48 @@ func TestGoodNotesRTFSampleCP932(t *testing.T) {
 	}
 }
 
+func TestGoodNotesRTFMissingColorDefaultsBlack(t *testing.T) {
+	rtf := `{\rtf1\ansi{\fonttbl\f0\fnil Helvetica;}\pard\f0\fs24 No Color}`
+	data := parseGNTextElementData(t, "38383838-3838-4838-8838-383838383838", rtf, 0, 0)
+	assertGNTextStyle(t, data, "No Color", "sans", "left", (24.0/2.0)*6.0/11.0, [4]float64{0, 0, 0, 1})
+}
+
+func TestParseGoodNotesType30TitleFallback(t *testing.T) {
+	imgData := makeImage(t, "png", 20, 20)
+	docUUID := "DOC-TYPE30"
+	attObj := "ATT-TYPE30"
+	fileUUID := "type30-file"
+	pageUUID := "PAGE-TYPE30"
+	entryUUID := "ENTRY-TYPE30"
+	var events [][]byte
+	type30Payload := append(pbFieldBytes(1, []byte(docUUID)),
+		pbFieldBytes(2, lwwString("folder/type30 fallback title.goodnotes", 1))...)
+	events = append(events, gnEventRecord(30, docUUID, type30Payload))
+	attPayload := append(pbFieldBytes(1, []byte(attObj)), pbFieldBytes(2, []byte(fileUUID))...)
+	attPayload = append(attPayload, pbFieldVarint(5, uint64(len(imgData)))...)
+	attPayload = append(attPayload, pbFieldBytes(6, []byte(docUUID))...)
+	events = append(events, gnEventRecord(6, attObj, attPayload))
+	pagePayload := append(pbFieldBytes(1, []byte(docUUID)), pbFieldBytes(2, []byte(pageUUID))...)
+	pagePayload = append(pagePayload, pbFieldBytes(4, []byte(attObj))...)
+	pagePayload = append(pagePayload, pbFieldVarint(5, 1)...)
+	events = append(events, gnEventRecord(2, pageUUID, pagePayload))
+	entryPayload := append(pbFieldBytes(1, []byte(docUUID)), pbFieldBytes(2, []byte(entryUUID))...)
+	entryPayload = append(entryPayload, pbFieldBytes(3, lwwString(pageUUID, 1))...)
+	entryPayload = append(entryPayload, pbFieldBytes(4, lwwString("0001", 1))...)
+	events = append(events, gnEventRecord(54, entryUUID, entryPayload))
+	zipPath := writeZip(t, map[string][]byte{
+		"index.events.pb":         pbDelimited(events...),
+		"attachments/" + fileUUID: imgData,
+	})
+	book, err := ParseGoodNotes(context.Background(), zipPath, newMemSink())
+	if err != nil {
+		t.Fatalf("ParseGoodNotes type30 fallback: %v", err)
+	}
+	if book.Title != "type30 fallback title" {
+		t.Fatalf("title=%q want %q", book.Title, "type30 fallback title")
+	}
+}
+
 func parseGNTextElementData(t *testing.T, elemID, rtf string, field10, field27 float64) map[string]any {
 	t.Helper()
 	ver := append(pbFieldBytes(1, []byte(elemID)), pbFieldBytes(2, append(pbFieldVarint(1, 1), pbFieldVarint(2, 55)...))...)
@@ -1364,6 +1400,22 @@ func TestParseBV41RealSamples(t *testing.T) {
 	}
 	if math.Abs(data["width"].(float64)-24.0*6.0/11.0) > 1e-4 {
 		t.Fatalf("page39 output width=%v", data["width"])
+	}
+}
+
+func TestBV41IsSmoothBoundary(t *testing.T) {
+	if bv41IsSmooth(nil, 40) {
+		t.Fatal("empty points must not be smooth")
+	}
+	if bv41IsSmooth([][2]float64{{0, 0}}, 40) {
+		t.Fatal("single point must not be smooth")
+	}
+	pts := [][2]float64{{0, 0}, {10, 0}, {30, 0}}
+	if bv41IsSmooth(pts, 15) {
+		t.Fatal("median 15 at threshold 15 must be false")
+	}
+	if !bv41IsSmooth(pts, 15.1) {
+		t.Fatal("median 15 below threshold 15.1 must be true")
 	}
 }
 
