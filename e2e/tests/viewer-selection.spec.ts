@@ -297,3 +297,52 @@ test('overlays and legacy error remain selectable while viewer is open', async (
     if (bookId) await deleteBook(page, bookId);
   }
 });
+
+test('annotation text selection clears when switching tools and deleting', async ({ page }) => {
+  test.setTimeout(180_000);
+  await login(page);
+  const bookId = await uploadAndOpen(page, 'Annotation Selection Cleanup Book');
+  const waitOps = () => page.waitForResponse(
+    (resp) => resp.url().includes('/api/v1/books/') && resp.url().endsWith('/ops') && resp.request().method() === 'POST',
+  );
+  try {
+    await page.click('[data-tool="text"]');
+    await expect(page.locator('#annot-text-size-control')).toBeVisible();
+    const canvasBox = (await page.locator('#annot-drawing').boundingBox())!;
+    const textPoint = { x: canvasBox.x + canvasBox.width * 0.3, y: canvasBox.y + canvasBox.height * 0.25 };
+    await page.mouse.click(textPoint.x, textPoint.y);
+    const inline = page.locator('#text-inline-editor');
+    await expect(inline).toBeVisible();
+    await inline.fill('選択解除の確認');
+    const createOps = waitOps();
+    await page.keyboard.press('Escape');
+    await createOps;
+    await expect(page.locator('#annot-status')).toHaveAttribute('data-pending', '0');
+    await expect(page.locator('#annot-count')).toHaveAttribute('data-count', '1');
+    const selectionBox = page.locator('#text-selection-box');
+    await expect(selectionBox).toBeVisible();
+
+    // Switching to another tool clears the annotation text selection overlay.
+    await page.click('[data-tool="pen"]');
+    await expect(page.locator('[data-tool="pen"]')).toHaveAttribute('aria-pressed', 'true');
+    await expect(selectionBox).toBeHidden();
+    await expect(page.locator('#annot-text-size-control')).toBeHidden();
+
+    await page.click('[data-tool="hand"]');
+    await expect(page.locator('[data-tool="hand"]')).toHaveAttribute('aria-pressed', 'true');
+    await expect(selectionBox).toBeHidden();
+
+    // Re-select the text, then delete it with the selection toolbar button.
+    await page.click('[data-tool="text"]');
+    await page.mouse.click(textPoint.x + 24, textPoint.y + 24);
+    await expect(selectionBox).toBeVisible();
+    const deleteOps = waitOps();
+    await page.click('#text-delete-btn');
+    await deleteOps;
+    await expect(page.locator('#annot-status')).toHaveAttribute('data-pending', '0');
+    await expect(selectionBox).toBeHidden();
+    await expect(page.locator('#annot-count')).toHaveAttribute('data-count', '0');
+  } finally {
+    await deleteBook(page, bookId);
+  }
+});
