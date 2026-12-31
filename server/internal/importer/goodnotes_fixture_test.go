@@ -3,9 +3,12 @@ package importer
 import (
 	"context"
 	"math"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	pdfpkg "github.com/nananek/nekono-library/server/internal/pdf"
 )
 
 func loadGoodNotesFixture(t *testing.T, name string) *ParsedBook {
@@ -17,6 +20,19 @@ func loadGoodNotesFixture(t *testing.T, name string) *ParsedBook {
 	return book
 }
 
+func loadFixturePDF(t *testing.T, name string) *pdfpkg.Doc {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("testdata", name))
+	if err != nil {
+		t.Fatalf("read %s: %v", name, err)
+	}
+	doc, err := pdfpkg.Parse(data)
+	if err != nil {
+		t.Fatalf("parse %s: %v", name, err)
+	}
+	return doc
+}
+
 func assertApprox(t *testing.T, label string, got, want, tol float64) {
 	t.Helper()
 	if math.Abs(got-want) > tol {
@@ -24,14 +40,25 @@ func assertApprox(t *testing.T, label string, got, want, tol float64) {
 	}
 }
 
+func assertFixturePagesMatchPDF(t *testing.T, book *ParsedBook, pdf *pdfpkg.Doc, wantW, wantH float64) {
+	t.Helper()
+	if len(book.Pages) != len(pdf.Pages) || len(book.Pages) != 1 {
+		t.Fatalf("pages book=%d pdf=%d want 1", len(book.Pages), len(pdf.Pages))
+	}
+	assertApprox(t, "book width", book.Pages[0].WidthPt, wantW, 0.01)
+	assertApprox(t, "book height", book.Pages[0].HeightPt, wantH, 0.01)
+	assertApprox(t, "pdf width", pdf.Pages[0].WidthPt, book.Pages[0].WidthPt, 0.01)
+	assertApprox(t, "pdf height", pdf.Pages[0].HeightPt, book.Pages[0].HeightPt, 0.01)
+}
+
 func TestGoodNotesFixtureHighlights(t *testing.T) {
 	book := loadGoodNotesFixture(t, "goodnotes-highlights.goodnotes")
-	if len(book.Pages) != 1 {
-		t.Fatalf("pages=%d want 1", len(book.Pages))
-	}
-	assertApprox(t, "width", book.Pages[0].WidthPt, 455.04, 0.01)
-	assertApprox(t, "height", book.Pages[0].HeightPt, 588.45, 0.01)
+	pdf := loadFixturePDF(t, "goodnotes-highlights.pdf")
+	assertFixturePagesMatchPDF(t, book, pdf, 455.04, 588.45)
 
+	if len(book.Elements) != 6 {
+		t.Fatalf("elements=%d want 6 (5 strokes + 1 text)", len(book.Elements))
+	}
 	type wantStroke struct {
 		startX, startY float64
 		endX, endY     float64
@@ -45,9 +72,13 @@ func TestGoodNotesFixtureHighlights(t *testing.T) {
 		{27.5813, 28.1604, 104.9124, 28.1604, [4]float64{1, 0.5333334, 0.8352941, 0.5}},
 	}
 	var strokes []ParsedElement
+	var texts []ParsedElement
 	for _, el := range book.Elements {
-		if el.Kind == "stroke" {
+		switch el.Kind {
+		case "stroke":
 			strokes = append(strokes, el)
+		case "text":
+			texts = append(texts, el)
 		}
 	}
 	if len(strokes) != len(want) {
@@ -79,15 +110,44 @@ func TestGoodNotesFixtureHighlights(t *testing.T) {
 			t.Fatalf("stroke[%d] width=%v", i, width)
 		}
 	}
+
+	if len(texts) != 1 {
+		t.Fatalf("text elements=%d want 1", len(texts))
+	}
+	txt := texts[0]
+	if txt.PageIdx != 0 || txt.ElemID != "D4D25263-32E6-47B9-97C2-7081B29EA10C" {
+		t.Fatalf("text meta=%+v", txt)
+	}
+	td := txt.Data.(map[string]any)
+	body, _ := td["text"].(string)
+	if !strings.Contains(body, "絵のない絵本") || !strings.Contains(body, "わたしは貧しい若者で") {
+		t.Fatalf("text body=%q", body)
+	}
+	if td["font"] != "serif" || td["align"] != "left" {
+		t.Fatalf("font=%v align=%v", td["font"], td["align"])
+	}
+	// The long body runs use 12 GN units (title uses 22), so the dominant
+	// style is the body style.
+	assertApprox(t, "text font_size", td["font_size"].(float64), 12.0*6.0/11.0, 1e-6)
+	col := td["color"].([]float64)
+	wantColor := [4]float64{0, 0, 0, 1}
+	for i := range wantColor {
+		assertApprox(t, "text color", col[i], wantColor[i], 1e-6)
+	}
+	frame := td["frame"].([]float64)
+	wantFrame := []float64{22.344123146750707, 10.993825045498934, 420.0, 343.09090909090907}
+	for i := range wantFrame {
+		assertApprox(t, "text frame", frame[i], wantFrame[i], 0.01)
+	}
+	if !strings.Contains(book.Pages[0].Text, "絵のない絵本") {
+		t.Fatalf("page text missing highlights field 32 text")
+	}
 }
 
 func TestGoodNotesFixtureTextboxField32(t *testing.T) {
 	book := loadGoodNotesFixture(t, "goodnotes-textbox.goodnotes")
-	if len(book.Pages) != 1 {
-		t.Fatalf("pages=%d want 1", len(book.Pages))
-	}
-	assertApprox(t, "width", book.Pages[0].WidthPt, 595.276, 0.01)
-	assertApprox(t, "height", book.Pages[0].HeightPt, 841.89, 0.01)
+	pdf := loadFixturePDF(t, "goodnotes-textbox.pdf")
+	assertFixturePagesMatchPDF(t, book, pdf, 595.276, 841.89)
 
 	const wantText = "LOREM IPSUM DOLOR SIT AMET\n\nLorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat. Duis aute irure dolor in reprehenderit in voluptate velit esse cillum dolore eu fugiat nulla pariatur. Excepteur sint occaecat cupidatat non proident, sunt in culpa qui officia deserunt mollit anim id est laborum."
 	if len(book.Elements) != 1 {

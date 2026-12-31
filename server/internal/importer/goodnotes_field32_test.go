@@ -1,0 +1,180 @@
+package importer
+
+import (
+	"encoding/binary"
+	"math"
+	"strings"
+	"testing"
+)
+
+func f32TestLZ4Literals(raw []byte) []byte {
+	var out []byte
+	n := len(raw)
+	if n < 15 {
+		out = append(out, byte(n<<4))
+	} else {
+		out = append(out, 0xF0)
+		rem := n - 15
+		for rem >= 255 {
+			out = append(out, 255)
+			rem -= 255
+		}
+		out = append(out, byte(rem))
+	}
+	return append(out, raw...)
+}
+
+func f32TestTextBlob(raw []byte) []byte {
+	cs := f32TestLZ4Literals(raw)
+	blob := make([]byte, 12+len(cs)+4)
+	copy(blob, "bv41")
+	binary.LittleEndian.PutUint32(blob[4:8], uint32(len(raw)))
+	binary.LittleEndian.PutUint32(blob[8:12], uint32(len(cs)))
+	copy(blob[12:], cs)
+	copy(blob[12+len(cs):], "bv4$")
+	return blob
+}
+
+func f32TestRunRecord(text string, fontSize float32, font string) []byte {
+	style := append(pbFieldBytes(30, []byte(font)), pbFieldFixed32(40, fontSize)...)
+	run := append(pbFieldBytes(1, []byte(text)), pbFieldBytes(2, style)...)
+	return pbFieldBytes(1, run)
+}
+
+func f32TestTextField(rawRuns []byte) []byte {
+	blob := f32TestTextBlob(rawRuns)
+	return pbFieldBytes(1, pbFieldBytes(2, blob))
+}
+
+func f32TestWrapper(textField []byte, outerW, innerW, innerH float32, insets [4]float32) []byte {
+	posSub := append(pbFieldFixed32(1, 10), pbFieldFixed32(2, 10)...)
+	f20 := pbFieldBytes(20, pbFieldBytes(1, posSub))
+	sizeSub := append(pbFieldFixed32(1, outerW), pbFieldFixed32(2, 32)...)
+	f21 := pbFieldBytes(21, pbFieldBytes(2, sizeSub))
+	inner := append(pbFieldFixed32(1, innerW), pbFieldFixed32(2, innerH)...)
+	f32 := pbFieldBytes(2, inner)
+	var insetBytes []byte
+	for i := range insets {
+		insetBytes = append(insetBytes, pbFieldFixed32(i+1, insets[i])...)
+	}
+	f32 = append(f32, pbFieldBytes(10, insetBytes)...)
+	if textField != nil {
+		f32 = append(f32, textField...)
+	}
+	wrapper := pbFieldBytes(1, []byte("6A09E06F-FDE9-442F-ABE4-0BAC67EF647A"))
+	wrapper = append(wrapper, f20...)
+	wrapper = append(wrapper, f21...)
+	wrapper = append(wrapper, pbFieldBytes(32, f32)...)
+	return wrapper
+}
+
+func f32TestNotes(wrapper []byte) []byte {
+	const id = "6A09E06F-FDE9-442F-ABE4-0BAC67EF647A"
+	ver := append(pbFieldBytes(1, []byte(id)), pbFieldBytes(2, pbFieldVarint(1, 1))...)
+	return pbDelimited(ver, pbFieldBytes(21, wrapper))
+}
+
+func TestGoodNotesField32MixedRunStyleSelection(t *testing.T) {
+	raw := append(
+		f32TestRunRecord("HEAD", 22, "Hiragino Mincho ProN"),
+		f32TestRunRecord("body text is much longer", 12, "Hiragino Mincho ProN")...,
+	)
+	text, style, ok := parseGNTextRuns(raw)
+	if !ok {
+		t.Fatal("mixed runs rejected")
+	}
+	if text != "HEADbody text is much longer" {
+		t.Fatalf("text=%q", text)
+	}
+	if style.fontName != "Hiragino Mincho ProN" || !style.hasFontSize || style.fontSize != 12 {
+		t.Fatalf("dominant style=%+v", style)
+	}
+
+	tie := append(
+		f32TestRunRecord("AAAA", 22, "Helvetica"),
+		f32TestRunRecord("BBBB", 12, "Helvetica")...,
+	)
+	_, style, ok = parseGNTextRuns(tie)
+	if !ok || style.fontSize != 22 {
+		t.Fatalf("tie style=%+v ok=%v", style, ok)
+	}
+}
+
+func TestGoodNotesField32LimitsAndValidation(t *testing.T) {
+	validRuns := f32TestRunRecord("A", 12, "Helvetica")
+	textField := f32TestTextField(validRuns)
+	validWrapper := f32TestWrapper(textField, 120, 100, 100, [4]float32{10, 10, 10, 10})
+	sub, err := parsePBFields(validWrapper)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	data, text, status := parseGNTextField32WithBudget(sub, newGNTextField32Budget())
+	if status != gnTextField32OK || text != "A" {
+		t.Fatalf("valid status=%v text=%q data=%+v", status, text, data)
+	}
+	if data["align"] != "left" || data["color"].([]float64)[0] != 0 {
+		t.Fatalf("default style=%+v", data)
+	}
+
+	limited := &gnTextField32Budget{expanded: zipReadBudget{limit: 1}}
+	if _, _, status := parseGNTextField32WithBudget(sub, limited); status != gnTextField32Limit {
+		t.Fatalf("expanded budget status=%v want limit", status)
+	}
+	countLimited := newGNTextField32Budget()
+	countLimited.elements = maxGNTextField32Elements
+	if _, _, status := parseGNTextField32WithBudget(sub, countLimited); status != gnTextField32Limit {
+		t.Fatalf("element budget status=%v want limit", status)
+	}
+
+	notes := f32TestNotes(validWrapper)
+	elems, texts, warnings := parseGNNotesWithBudget(notes, 0, func(string) (string, bool) { return "", false }, limited)
+	if len(elems) != 0 || len(texts) != 0 {
+		t.Fatalf("budget-limited elems=%+v texts=%v", elems, texts)
+	}
+	if len(warnings) == 0 || !strings.Contains(warnings[0], "field 32") {
+		t.Fatalf("warnings=%v", warnings)
+	}
+
+	// Non-finite geometry and font sizes must be rejected before producing data.
+	inf := float32(math.Inf(1))
+	infWrapper := f32TestWrapper(textField, inf, 100, 100, [4]float32{10, 10, 10, 10})
+	infSub, err := parsePBFields(infWrapper)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, status := parseGNTextField32WithBudget(infSub, newGNTextField32Budget()); status == gnTextField32OK {
+		t.Fatal("infinite outer width accepted")
+	}
+	badSizeRuns := f32TestRunRecord("A", inf, "Helvetica")
+	if _, _, ok := parseGNTextRuns(badSizeRuns); ok {
+		t.Fatal("infinite font size accepted")
+	}
+
+	// Asymmetric insets: only top/bottom (field 2 and 4) contribute to height.
+	insetWrapper := f32TestWrapper(textField, 120, 100, 100, [4]float32{10, 0, 10, 0})
+	insetSub, err := parsePBFields(insetWrapper)
+	if err != nil {
+		t.Fatal(err)
+	}
+	insetData, _, status := parseGNTextField32WithBudget(insetSub, newGNTextField32Budget())
+	if status != gnTextField32OK {
+		t.Fatalf("inset status=%v", status)
+	}
+	assertApprox(t, "asymmetric inset height", insetData["frame"].([]float64)[3], 100.0*6.0/11.0, 0.01)
+}
+
+func TestDecodeGNTextBlobRejectsMalformedHeaders(t *testing.T) {
+	blob := make([]byte, 16)
+	copy(blob, "bv41")
+	binary.LittleEndian.PutUint32(blob[4:8], maxGNTextBlobDecodedSize*2)
+	binary.LittleEndian.PutUint32(blob[8:12], 0)
+	copy(blob[12:], "bv4$")
+	if _, ok := decodeGNTextBlob(blob); ok {
+		t.Fatal("oversized empty compressed blob accepted")
+	}
+	binary.LittleEndian.PutUint32(blob[4:8], 16)
+	if _, ok := decodeGNTextBlob(blob); ok {
+		t.Fatal("empty compressed payload accepted")
+	}
+}

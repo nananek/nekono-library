@@ -279,6 +279,27 @@ type zipReadBudget struct {
 	limit int64
 }
 
+func (b *zipReadBudget) allows(n int64) bool {
+	if b == nil || b.limit <= 0 {
+		return true
+	}
+	if n < 0 || b.used > b.limit-n {
+		return false
+	}
+	return true
+}
+
+func (b *zipReadBudget) tryConsume(n int64) bool {
+	if b == nil || b.limit <= 0 {
+		return true
+	}
+	if n < 0 || b.used > b.limit-n {
+		return false
+	}
+	b.used += n
+	return true
+}
+
 func readZipFileBudget(f *zip.File, limit int64, budget *zipReadBudget) ([]byte, error) {
 	rc, err := f.Open()
 	if err != nil {

@@ -29,7 +29,21 @@ import (
 	"github.com/nananek/nekono-library/server/internal/textsanitize"
 )
 
-const gnCoordScale = 6.0 / 11.0
+const (
+	gnCoordScale                   = 6.0 / 11.0
+	maxGNTextBlobDecodedSize       = 1 << 20
+	maxGNTextField32ExpandedTotal  = 8 << 20
+	maxGNTextField32Elements       = 4096
+	maxGNTextField32Runs           = 1024
+	maxGNTextField32RunLength      = 256 << 10
+	maxGNTextField32TopFields      = 2048
+	maxGNTextField32RunFields      = 32
+	maxGNTextField32StyleFields    = 64
+	maxGNTextField32FontNameLength = 256
+	maxGNTextField32GeometryPt     = 100000.0
+	maxGNTextField32FontSizeUnits  = 2000.0
+	maxGNTextField32FontSizePt     = maxGNTextField32FontSizeUnits * gnCoordScale
+)
 
 type gnPageObj struct {
 	PageUUID  string
@@ -453,6 +467,7 @@ func ParseGoodNotes(ctx context.Context, zipPath string, sink AssetSink) (*Parse
 
 	// Parse notes/<entryUUID last byte +1> for annotation elements.
 	var extraText = make(map[int][]string)
+	field32Budget := newGNTextField32Budget()
 	for _, bp := range built {
 		data, found, err := readEntry(bp.notesPath, maxZipFileSize)
 		if err != nil {
@@ -462,14 +477,15 @@ func ParseGoodNotes(ctx context.Context, zipPath string, sink AssetSink) (*Parse
 		if !found || len(data) == 0 {
 			continue
 		}
-		elems, texts := parseGNNotes(data, bp.idx, func(attachmentUUID string) (string, bool) {
+		elems, texts, warnings := parseGNNotesWithBudget(data, bp.idx, func(attachmentUUID string) (string, bool) {
 			imgPath := attachmentPath(attachmentUUID)
 			key, _, _, err := processAttachedImage(imgPath)
 			if err != nil {
 				return "", false
 			}
 			return strings.TrimPrefix(key, "assets/"), true
-		})
+		}, field32Budget)
+		book.Warnings = append(book.Warnings, warnings...)
 		if len(elems) > 0 {
 			book.Elements = append(book.Elements, elems...)
 		}
@@ -815,9 +831,16 @@ func inverseDeriveUUID(name string) string {
 }
 
 func parseGNNotes(data []byte, pageIdx int, resolveAttachment func(string) (string, bool)) ([]ParsedElement, []string) {
+	elems, texts, _ := parseGNNotesWithBudget(data, pageIdx, resolveAttachment, newGNTextField32Budget())
+	return elems, texts
+}
+
+func parseGNNotesWithBudget(data []byte, pageIdx int, resolveAttachment func(string) (string, bool), budget *gnTextField32Budget) ([]ParsedElement, []string, []string) {
 	records := parseDelimitedFields(data)
 	var elems []ParsedElement
 	var texts []string
+	var warnings []string
+	limitWarnings := 0
 	for i := 0; i+1 < len(records); i += 2 {
 		ver := records[i]
 		payload := records[i+1]
@@ -956,8 +979,15 @@ func parseGNNotes(data []byte, pageIdx int, resolveAttachment func(string) (stri
 				texts = append(texts, text)
 			}
 		case 21: // GoodNotes 6 text element wrapping field 32
-			data, text, ok := parseGNTextField32(sub)
-			if !ok {
+			data, text, status := parseGNTextField32WithBudget(sub, budget)
+			if status == gnTextField32Limit {
+				if limitWarnings < 4 {
+					warnings = append(warnings, fmt.Sprintf("page %d: field 32 text element skipped: archive limit exceeded", pageIdx+1))
+					limitWarnings++
+				}
+				continue
+			}
+			if status != gnTextField32OK {
 				continue
 			}
 			elems = append(elems, ParsedElement{
@@ -970,7 +1000,7 @@ func parseGNNotes(data []byte, pageIdx int, resolveAttachment func(string) (stri
 			}
 		}
 	}
-	return elems, texts
+	return elems, texts, warnings
 }
 
 func firstElementField(fs []pbField) (pbField, int, bool) {
@@ -990,20 +1020,70 @@ type gnTextField32RunStyle struct {
 	fontName    string
 	fontSize    float64 // GoodNotes internal units
 	hasFontSize bool
-	align       string
+}
+
+type gnTextField32Status int
+
+const (
+	gnTextField32OK gnTextField32Status = iota
+	gnTextField32Invalid
+	gnTextField32Limit
+)
+
+type gnTextField32Budget struct {
+	expanded zipReadBudget
+	elements int
+}
+
+func newGNTextField32Budget() *gnTextField32Budget {
+	return &gnTextField32Budget{expanded: zipReadBudget{limit: maxGNTextField32ExpandedTotal}}
+}
+
+func (b *gnTextField32Budget) reserveElement() bool {
+	if b == nil {
+		return true
+	}
+	if b.elements >= maxGNTextField32Elements {
+		return false
+	}
+	b.elements++
+	return true
+}
+
+func isFiniteFloat(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
+}
+
+func isValidGNExtent(v, max float64) bool {
+	return isFiniteFloat(v) && v > 0 && v <= max
+}
+
+func isValidGNCoordinate(v, max float64) bool {
+	return isFiniteFloat(v) && math.Abs(v) <= max
 }
 
 // parseGNTextField32 converts the GoodNotes 6 field 21 wrapper containing a
 // field 32 text payload into the shared text element contract. Coordinates use
 // the same GoodNotes units * 6/11 PDF pt top-left convention as parseGNFrame.
 func parseGNTextField32(sub []pbField) (map[string]any, string, bool) {
+	data, text, status := parseGNTextField32WithBudget(sub, newGNTextField32Budget())
+	return data, text, status == gnTextField32OK
+}
+
+func parseGNTextField32WithBudget(sub []pbField, budget *gnTextField32Budget) (map[string]any, string, gnTextField32Status) {
+	if budget == nil {
+		budget = newGNTextField32Budget()
+	}
 	f32Field := firstField(sub, 32)
 	if f32Field == nil || f32Field.Wire != 2 {
-		return nil, "", false
+		return nil, "", gnTextField32Invalid
+	}
+	if !budget.reserveElement() {
+		return nil, "", gnTextField32Limit
 	}
 	f32, err := parsePBFields(f32Field.Bytes)
 	if err != nil {
-		return nil, "", false
+		return nil, "", gnTextField32Invalid
 	}
 
 	// Frame: field 20 carries the absolute top-left position and field 21
@@ -1012,36 +1092,36 @@ func parseGNTextField32(sub []pbField) (map[string]any, string, bool) {
 	posField := firstField(sub, 20)
 	sizeField := firstField(sub, 21)
 	if posField == nil || posField.Wire != 2 || sizeField == nil || sizeField.Wire != 2 {
-		return nil, "", false
+		return nil, "", gnTextField32Invalid
 	}
 	posFields, err := parsePBFields(posField.Bytes)
 	if err != nil {
-		return nil, "", false
+		return nil, "", gnTextField32Invalid
 	}
 	posOuter := firstField(posFields, 1)
 	if posOuter == nil || posOuter.Wire != 2 {
-		return nil, "", false
+		return nil, "", gnTextField32Invalid
 	}
 	posSub, err := parsePBFields(posOuter.Bytes)
 	if err != nil {
-		return nil, "", false
+		return nil, "", gnTextField32Invalid
 	}
 	x, okx := firstNum(posSub, 1)
 	y, oky := firstNum(posSub, 2)
 	if !okx || !oky {
-		return nil, "", false
+		return nil, "", gnTextField32Invalid
 	}
 	sizeFields, err := parsePBFields(sizeField.Bytes)
 	if err != nil {
-		return nil, "", false
+		return nil, "", gnTextField32Invalid
 	}
 	outerSize := firstField(sizeFields, 2)
 	if outerSize == nil || outerSize.Wire != 2 {
-		return nil, "", false
+		return nil, "", gnTextField32Invalid
 	}
 	outerSizeSub, err := parsePBFields(outerSize.Bytes)
 	if err != nil {
-		return nil, "", false
+		return nil, "", gnTextField32Invalid
 	}
 	width, _ := firstNum(outerSizeSub, 1)
 
@@ -1050,33 +1130,43 @@ func parseGNTextField32(sub []pbField) (map[string]any, string, bool) {
 		if innerSize, err := parsePBFields(innerSizeField.Bytes); err == nil {
 			innerW, _ = firstNum(innerSize, 1)
 			innerH, _ = firstNum(innerSize, 2)
+		} else {
+			return nil, "", gnTextField32Invalid
 		}
 	}
 	var insets [4]float64
 	if insetField := firstField(f32, 10); insetField != nil && insetField.Wire == 2 {
 		if insetFields, err := parsePBFields(insetField.Bytes); err == nil {
 			for i := 1; i <= 4; i++ {
-				if v, ok := firstNum(insetFields, i); ok {
-					insets[i-1] = v
+				v, ok := firstNum(insetFields, i)
+				if !ok {
+					continue
 				}
+				if !isFiniteFloat(v) {
+					return nil, "", gnTextField32Invalid
+				}
+				insets[i-1] = v
 			}
+		} else {
+			return nil, "", gnTextField32Invalid
 		}
 	}
+	if !isFiniteFloat(x) || !isFiniteFloat(y) || !isFiniteFloat(width) ||
+		!isFiniteFloat(innerW) || !isFiniteFloat(innerH) {
+		return nil, "", gnTextField32Invalid
+	}
+	// Field 32.10 is interpreted as [left, top, right, bottom]. The committed
+	// fixtures use equal values on all four sides, so the ordering assumption
+	// is recorded in docs/import-formats.md.
 	if width <= 0 && innerW > 0 {
 		width = innerW + insets[0] + insets[2]
 	}
 	height := 0.0
 	if innerH > 0 {
 		height = innerH + insets[1] + insets[3]
-		if height == innerH || insets[1]+insets[3] == 0 {
-			// Some payloads order insets as [left, top, right, bottom].
-			if alt := innerH + insets[0] + insets[2]; alt > height {
-				height = alt
-			}
-		}
 	}
-	if width <= 0 || height <= 0 {
-		return nil, "", false
+	if !isFiniteFloat(width) || !isFiniteFloat(height) || width <= 0 || height <= 0 {
+		return nil, "", gnTextField32Invalid
 	}
 	frame := []float64{
 		x * gnCoordScale,
@@ -1084,21 +1174,36 @@ func parseGNTextField32(sub []pbField) (map[string]any, string, bool) {
 		width * gnCoordScale,
 		height * gnCoordScale,
 	}
+	if !isValidGNCoordinate(frame[0], maxGNTextField32GeometryPt) ||
+		!isValidGNCoordinate(frame[1], maxGNTextField32GeometryPt) ||
+		!isValidGNExtent(frame[2], maxGNTextField32GeometryPt) ||
+		!isValidGNExtent(frame[3], maxGNTextField32GeometryPt) {
+		return nil, "", gnTextField32Invalid
+	}
 
 	// Text payload lives in field 32.1.2 as a bv41 LZ4-compressed protobuf
 	// stream of repeated field 1 runs {1: text, 2: style}.
 	var text string
 	style := gnTextField32RunStyle{}
 	if textDataField := firstField(f32, 1); textDataField != nil && textDataField.Wire == 2 {
-		if textData, err := parsePBFields(textDataField.Bytes); err == nil {
-			if blobField := firstField(textData, 2); blobField != nil && blobField.Wire == 2 {
-				if raw, ok := decodeGNTextBlob(blobField.Bytes); ok {
-					if t, st, ok := parseGNTextRuns(raw); ok {
-						text = t
-						style = st
-					}
-				}
+		textData, err := parsePBFields(textDataField.Bytes)
+		if err != nil {
+			return nil, "", gnTextField32Invalid
+		}
+		if blobField := firstField(textData, 2); blobField != nil && blobField.Wire == 2 {
+			raw, status := decodeGNTextBlobWithBudget(blobField.Bytes, budget)
+			switch status {
+			case gnBlobLimit:
+				return nil, "", gnTextField32Limit
+			case gnBlobInvalid:
+				return nil, "", gnTextField32Invalid
 			}
+			t, st, ok := parseGNTextRuns(raw)
+			if !ok {
+				return nil, "", gnTextField32Invalid
+			}
+			text = t
+			style = st
 		}
 	}
 
@@ -1110,7 +1215,8 @@ func parseGNTextField32(sub []pbField) (map[string]any, string, bool) {
 			if fontField := firstField(styleFields, 1); fontField != nil && fontField.Wire == 2 {
 				if fontAttrs, err := parsePBFields(fontField.Bytes); err == nil {
 					outerStyleFont = stringFieldValue(fontAttrs, 30)
-					if v, ok := firstNum(fontAttrs, 40); ok && v > 0 {
+					if v, ok := firstNum(fontAttrs, 40); ok &&
+						isFiniteFloat(v) && v > 0 && v <= maxGNTextField32FontSizeUnits*2 {
 						outerStyleSize = v
 					}
 				}
@@ -1132,43 +1238,64 @@ func parseGNTextField32(sub []pbField) (map[string]any, string, bool) {
 		// Outer style field 40 is stored at twice the run size (half-points).
 		fontSize = (outerStyleSize / 2.0) * gnCoordScale
 	}
-	align := style.align
-	if align != "center" && align != "right" {
-		align = "left"
+	if !isValidGNExtent(fontSize, maxGNTextField32FontSizePt) {
+		return nil, "", gnTextField32Invalid
 	}
-	// Fields 30/31 are white fill/outline metadata; text color is not present
-	// in the field 32 payload, and GoodNotes exports these runs as black.
+	// Fields 30/31 are white fill/outline metadata; text color and alignment
+	// fields are not present in the field 32 payload, so text is always black
+	// and left-aligned (documented in docs/import-formats.md).
 	return map[string]any{
 		"id": stringFieldValue(sub, 1), "type": "text", "frame": frame, "text": text,
 		"font": fontFamily, "font_size": fontSize,
 		"color": []float64{0, 0, 0, 1},
-		"align": align,
-	}, text, true
+		"align": "left",
+	}, text, gnTextField32OK
 }
 
-const maxGNTextBlobSize = 16 << 20
+type gnBlobStatus int
+
+const (
+	gnBlobOK gnBlobStatus = iota
+	gnBlobInvalid
+	gnBlobLimit
+)
 
 func decodeGNTextBlob(blob []byte) ([]byte, bool) {
+	out, status := decodeGNTextBlobWithBudget(blob, nil)
+	return out, status == gnBlobOK
+}
+
+func decodeGNTextBlobWithBudget(blob []byte, budget *gnTextField32Budget) ([]byte, gnBlobStatus) {
 	if len(blob) < 16 || string(blob[:4]) != "bv41" || string(blob[len(blob)-4:]) != "bv4$" {
-		return nil, false
+		return nil, gnBlobInvalid
 	}
-	usize := binary.LittleEndian.Uint32(blob[4:8])
-	csize := binary.LittleEndian.Uint32(blob[8:12])
-	if usize == 0 || usize > maxGNTextBlobSize || int(csize) > len(blob)-16 {
-		return nil, false
+	usize32 := binary.LittleEndian.Uint32(blob[4:8])
+	csize32 := binary.LittleEndian.Uint32(blob[8:12])
+	if usize32 == 0 || usize32 > maxGNTextBlobDecodedSize || csize32 == 0 {
+		return nil, gnBlobInvalid
 	}
-	out, ok := decompressLZ4Block(blob[12:12+int(csize)], int(usize))
+	if uint64(csize32) != uint64(len(blob)-16) {
+		return nil, gnBlobInvalid
+	}
+	usize := int(usize32)
+	if budget != nil && !budget.expanded.allows(int64(usize)) {
+		return nil, gnBlobLimit
+	}
+	out, ok := decompressLZ4Block(blob[12:12+int(csize32)], usize)
 	if !ok {
-		return nil, false
+		return nil, gnBlobInvalid
 	}
-	return out, true
+	if budget != nil && !budget.expanded.tryConsume(int64(len(out))) {
+		return nil, gnBlobLimit
+	}
+	return out, gnBlobOK
 }
 
 func decompressLZ4Block(src []byte, size int) ([]byte, bool) {
-	if size < 0 || size > maxGNTextBlobSize {
+	if size <= 0 || size > maxGNTextBlobDecodedSize || len(src) == 0 {
 		return nil, false
 	}
-	out := make([]byte, 0, size)
+	var out []byte
 	for i := 0; i < len(src); {
 		token := src[i]
 		i++
@@ -1231,9 +1358,78 @@ func decompressLZ4Block(src []byte, size int) ([]byte, bool) {
 	return out, true
 }
 
+type pbFieldView struct {
+	num     int
+	wire    int
+	varint  uint64
+	fixed32 uint32
+	fixed64 uint64
+	bytes   []byte
+}
+
+func nextPBField(data []byte, pos int) (pbFieldView, int, bool) {
+	if pos < 0 || pos >= len(data) {
+		return pbFieldView{}, 0, false
+	}
+	tag, n := binary.Uvarint(data[pos:])
+	if n <= 0 {
+		return pbFieldView{}, 0, false
+	}
+	pos += n
+	num := int(tag >> 3)
+	wire := int(tag & 7)
+	if num <= 0 {
+		return pbFieldView{}, 0, false
+	}
+	f := pbFieldView{num: num, wire: wire}
+	switch wire {
+	case 0:
+		v, n := binary.Uvarint(data[pos:])
+		if n <= 0 {
+			return pbFieldView{}, 0, false
+		}
+		f.varint = v
+		pos += n
+	case 1:
+		if pos+8 > len(data) {
+			return pbFieldView{}, 0, false
+		}
+		f.fixed64 = binary.LittleEndian.Uint64(data[pos : pos+8])
+		pos += 8
+	case 2:
+		l, n := binary.Uvarint(data[pos:])
+		if n <= 0 || l > uint64(len(data)-pos-n) {
+			return pbFieldView{}, 0, false
+		}
+		pos += n
+		f.bytes = data[pos : pos+int(l)]
+		pos += int(l)
+	case 5:
+		if pos+4 > len(data) {
+			return pbFieldView{}, 0, false
+		}
+		f.fixed32 = binary.LittleEndian.Uint32(data[pos : pos+4])
+		pos += 4
+	default:
+		return pbFieldView{}, 0, false
+	}
+	return f, pos, true
+}
+
+func (f pbFieldView) floatValue() (float64, bool) {
+	switch f.wire {
+	case 0:
+		return float64(f.varint), true
+	case 1:
+		return math.Float64frombits(f.fixed64), true
+	case 5:
+		return float64(math.Float32frombits(f.fixed32)), true
+	}
+	return 0, false
+}
+
 func parseGNTextRuns(raw []byte) (string, gnTextField32RunStyle, bool) {
-	fs, err := parsePBFields(raw)
-	if err != nil {
+	if len(raw) == 0 || len(raw) > maxGNTextBlobDecodedSize {
 		return "", gnTextField32RunStyle{}, false
 	}
 	type styleAccum struct {
@@ -1245,41 +1441,48 @@ func parseGNTextRuns(raw []byte) (string, gnTextField32RunStyle, bool) {
 	var accum []styleAccum
 	byKey := map[string]int{}
 	var b strings.Builder
-	for _, runField := range fieldByNum(fs, 1) {
-		if runField.Wire != 2 {
+	totalText := 0
+	runCount := 0
+	fieldCount := 0
+	for pos := 0; pos < len(raw); {
+		f, next, ok := nextPBField(raw, pos)
+		if !ok {
+			return "", gnTextField32RunStyle{}, false
+		}
+		pos = next
+		fieldCount++
+		if fieldCount > maxGNTextField32TopFields {
+			return "", gnTextField32RunStyle{}, false
+		}
+		if f.num != 1 || f.wire != 2 {
 			continue
 		}
-		rfs, err := parsePBFields(runField.Bytes)
-		if err != nil {
-			continue
+		runCount++
+		if runCount > maxGNTextField32Runs {
+			return "", gnTextField32RunStyle{}, false
 		}
-		runText := ""
-		if textField := firstField(rfs, 1); textField != nil && textField.Wire == 2 {
-			runText = string(textField.Bytes)
+		runText, st, hasStyle, ok := parseGNTextRun(f.bytes)
+		if !ok {
+			return "", gnTextField32RunStyle{}, false
 		}
-		b.WriteString(runText)
-		weight := 0
-		for _, r := range runText {
-			if !unicode.IsSpace(r) {
-				weight++
-			}
+		if len(runText) > maxGNTextField32RunLength {
+			return "", gnTextField32RunStyle{}, false
 		}
+		totalText += len(runText)
+		if totalText > maxGNTextBlobDecodedSize {
+			return "", gnTextField32RunStyle{}, false
+		}
+		b.Write(runText)
+		weight := visibleRuneCount(runText)
 		if weight == 0 {
 			continue
 		}
-		var st gnTextField32RunStyle
-		if styleField := firstField(rfs, 2); styleField != nil && styleField.Wire == 2 {
-			if styleFields, err := parsePBFields(styleField.Bytes); err == nil {
-				st.fontName = stringFieldValue(styleFields, 30)
-				if v, ok := firstNum(styleFields, 40); ok && v > 0 {
-					st.fontSize = v
-					st.hasFontSize = true
-				}
-			}
+		if !hasStyle {
+			st = gnTextField32RunStyle{}
 		}
 		family := rtfFontFamily(st.fontName)
 		key := st.fontName + "|" + strconv.FormatBool(st.hasFontSize) + "|" +
-			strconv.FormatFloat(st.fontSize, 'g', -1, 64) + "|" + st.align + "|" + family
+			strconv.FormatFloat(st.fontSize, 'g', -1, 64) + "|" + family
 		idx, ok := byKey[key]
 		if !ok {
 			idx = len(accum)
@@ -1298,6 +1501,92 @@ func parseGNTextRuns(raw []byte) (string, gnTextField32RunStyle, bool) {
 		}
 	}
 	return textsanitize.String(strings.TrimSpace(b.String())), best.style, true
+}
+
+func visibleRuneCount(b []byte) int {
+	weight := 0
+	for len(b) > 0 {
+		r, size := utf8.DecodeRune(b)
+		if size <= 0 {
+			break
+		}
+		if !unicode.IsSpace(r) {
+			weight++
+		}
+		b = b[size:]
+	}
+	return weight
+}
+
+func parseGNTextRun(run []byte) ([]byte, gnTextField32RunStyle, bool, bool) {
+	var text []byte
+	var styleBytes []byte
+	hasText := false
+	hasStyleField := false
+	fieldCount := 0
+	for pos := 0; pos < len(run); {
+		f, next, ok := nextPBField(run, pos)
+		if !ok {
+			return nil, gnTextField32RunStyle{}, false, false
+		}
+		pos = next
+		fieldCount++
+		if fieldCount > maxGNTextField32RunFields {
+			return nil, gnTextField32RunStyle{}, false, false
+		}
+		if f.wire != 2 {
+			continue
+		}
+		if f.num == 1 && !hasText {
+			text = f.bytes
+			hasText = true
+		} else if f.num == 2 && !hasStyleField {
+			styleBytes = f.bytes
+			hasStyleField = true
+		}
+	}
+	if !hasStyleField {
+		return text, gnTextField32RunStyle{}, false, true
+	}
+	st, ok := parseGNTextRunStyle(styleBytes)
+	if !ok {
+		return nil, gnTextField32RunStyle{}, false, false
+	}
+	return text, st, true, true
+}
+
+func parseGNTextRunStyle(style []byte) (gnTextField32RunStyle, bool) {
+	var st gnTextField32RunStyle
+	fieldCount := 0
+	for pos := 0; pos < len(style); {
+		f, next, ok := nextPBField(style, pos)
+		if !ok {
+			return gnTextField32RunStyle{}, false
+		}
+		pos = next
+		fieldCount++
+		if fieldCount > maxGNTextField32StyleFields {
+			return gnTextField32RunStyle{}, false
+		}
+		switch {
+		case f.num == 30 && f.wire == 2 && st.fontName == "":
+			if len(f.bytes) > maxGNTextField32FontNameLength {
+				return gnTextField32RunStyle{}, false
+			}
+			if !utf8.Valid(f.bytes) {
+				return gnTextField32RunStyle{}, false
+			}
+			st.fontName = string(f.bytes)
+		case f.num == 40 && !st.hasFontSize:
+			v, ok := f.floatValue()
+			if !ok || !isFiniteFloat(v) || v <= 0 || v > maxGNTextField32FontSizeUnits {
+				return gnTextField32RunStyle{}, false
+			}
+			st.fontSize = v
+			st.hasFontSize = true
+		}
+	}
+	return st, true
 }
 
 func colorFromFields(fs []pbField, num int) [4]float64 {

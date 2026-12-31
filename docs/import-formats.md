@@ -13,19 +13,23 @@
   - type 65: 目次項目（LWW で最新のタイトル・対象を採用）
 - 背景は type 2 → type 6 → `attachments/` のファイルを解決します。PDF 添付はチャンク分割を考慮し、元 PDF のページ番号からチャンク内のページを特定します。ページごとに画像化して `assets/<sha256>` へ保存し、PDF チャンク自体は保存しません。
 - 画像添付は JPEG/PNG/WebP の元の画素寸法・形式を尊重し、`assets/<sha256>` へ保存します。EXIF の向きと JPEG の向き情報は取り込み時に反映します。
-- 本文は埋め込み PDF のテキスト層から取り、`search/` の手書き認識結果とテキストボックスの RTF を加えます。手書き認識の行は `✍` を付けます。
-- 注釈は `notes/<entryUUID の最終バイト + 1>` のレコードから取り込みます。対象はストローク（field 7、`bv41` とパック形式の近似）、画像（field 1）、テキストボックス（field 8）です。
+- 本文は埋め込み PDF のテキスト層から取り、`search/` の手書き認識結果とテキストボックスの RTF・field 21/32 テキストを加えます。手書き認識の行は `✍` を付けます。
+- 注釈は `notes/<entryUUID の最終バイト + 1>` のレコードから取り込みます。対象はストローク（field 7、`bv41` とパック形式の近似）、画像（field 1）、テキストボックス（field 8 の RTF と field 21 で包まれた field 32 テキスト）です。
 - テキストボックスのスタイルは RTF から読み取ります。`font_size` は `\fsN` の半ポイント値を 2 で割って GoodNotes 寸法に戻し、6/11 を掛けた PDF pt です。field 10 は余白なので使いません。`\fs` が無い場合だけ field 27 を半ポイント値として使い、それも無ければ GoodNotes の既定 12pt を使います。
 - テキスト色は `\colortbl` と `\cfN` から RGB を 0〜1・alpha 1 で取り、未指定は黒です。field 4 はテキスト色に使いません。配置は `\ql`・`\qc`・`\qr` を left/center/right に対応させ、`\qj` は left にします。
 - フォント名は `\fonttbl` の現在 `\fN` から読み、HiraMaru・Hiragino Maru・ヒラギノ丸・丸ゴ・Rounded などを `rounded`、Mincho・HiraMin・Serif・Times・明朝などの明朝系を `serif`、それ以外を `sans` にします。複数 run がある場合は空白を除いた表示文字数が最も多い run のスタイルを採用し、同数なら先頭の run を使います。
+- GoodNotes 6 の新しいテキスト要素は field 21 のラッパーに入り、本体は field 32 です。位置は field 20.1、外側幅は field 21.2.1、内側サイズは field 32.2、余白は field 32.10 から取ります。field 32.10 は `[left, top, right, bottom]` とみなし、高さは内側高さに top と bottom だけを足して計算します（同梱 fixture は四辺同値のため、順序は実データで未確定の前提です）。
+- field 32 の本文は field 32.1.2 の `bv41` ブロックです。先頭 `bv41`、展開後サイズと圧縮後サイズの uint32 LE、LZ4 ブロック、末尾 `bv4$` の構成で、展開後は repeated field 1 のラン列です。各ランの field 1 が UTF-8 テキスト、field 2 の field 30 がフォント名、field 40 がサイズ（GoodNotes 内部単位、6/11 を掛けて PDF pt）です。フォントは field 8 と同じ名前判定、複数ランは表示文字数が最大のランのスタイルを採用し、同数なら先頭を採ります。
+- field 32 の LZ4 展開は 1 要素 1 MiB、アーカイブ全体で 8 MiB、要素数 4096 までに制限します。不正なヘッダや空圧縮は割り当て前に拒否し、展開出力は宣言サイズを先に確保せず伸長します。アーカイブ上限超過時はその要素をスキップして警告を残します。ラン数は 1024、1 ランのテキストは 256 KiB、フォント名は 256 バイトまでです。frame と font_size は非有限値や範囲外（寸法 100000 pt 超など）を拒否します。
+- field 32 にはテキスト色と配置（align）のフィールドがないため、色は黒・align は常に `left` として扱います。
 - `bv41` の生ストロークは `vA(f)` 以降で座標域 10〜1300 の float32 `(x, y)` を探し、直前の点からマンハッタン距離 50 以内の次の点を 80 バイト窓で再同期しながら連結します。パック形式は始点と終点が読める場合だけ直線近似し、点が 2 点未満の退化ブロブや座標が取れないストロークは要素を生成しません。
 - 形式解析で例外が出たページは警告を残してスキップし、取り込み全体は継続します。共有される添付ファイルは展開バジェットを共有し、1回だけ読み込みます。
 
 ### 1.1 注釈付き PDF 書き出しとの対応
 
-`.goodnotes` 取り込みで保存した `elements` は、そのまま注釈付き PDF 書き出しの入力になります。ストロークは `pen` / `marker` の種別・色（`color[3]` が 1 未満なら marker）・幅・点列、テキストボックスは RTF 由来の `text`・`frame`・`font`（sans/serif/rounded）・`font_size`（PDF pt）・`color`・`align`、画像は `attachment` の sha256 と `frame` を使います。書き出しはページ順と要素順を保ち、背景のページ画像の上にベクターで重ねます。
+`.goodnotes` 取り込みで保存した `elements` は、そのまま注釈付き PDF 書き出しの入力になります。ストロークは `pen` / `marker` の種別・色（`color[3]` が 1 未満なら marker）・幅・点列、テキストボックスは field 8 の RTF または field 21/32 由来の `text`・`frame`・`font`（sans/serif/rounded）・`font_size`（PDF pt）・`color`・`align`、画像は `attachment` の sha256 と `frame` を使います。書き出しはページ順と要素順を保ち、背景のページ画像の上にベクターで重ねます。
 
-`.goodnotes` への書き戻しは行いません。実サンプルの `.goodnotes` と、GoodNotes から注釈付きで書き出した PDF の比較はリポジトリにファイルを置かず、`KEISO_GOODNOTES` と `KEISO_PDF` を指定した `go test ./internal/jobs -run TestRealSampleAnnotatedExportCompare -v` で行います。同一 DPI でラスタライズし、ページ数・ページ寸法・注釈領域の位置/色/太さ/文字を許容閾値で比較します。詳細は `README.md` のテスト節と `docs/design.md` の「PDF 書き出し」を参照してください。
+`.goodnotes` への書き戻しは行いません。リポジトリには小さな固定 fixture（`server/internal/importer/testdata/` の `goodnotes-*.goodnotes` と書き出し PDF）を同梱し、通常のテストで構造と寸法を検証します。外部公開できない実サンプルの `.goodnotes` と、GoodNotes から注釈付きで書き出した PDF の比較はリポジトリにファイルを置かず、`KEISO_GOODNOTES` と `KEISO_PDF` を指定した `go test ./internal/jobs -run TestRealSampleAnnotatedExportCompare -v` で行います。同一 DPI でラスタライズし、ページ数・ページ寸法・注釈領域の位置/色/太さ/文字を許容閾値で比較します。詳細は `README.md` のテスト節と `docs/design.md` の「PDF 書き出し」を参照してください。
 
 ## 2. スキャン本 ZIP
 
