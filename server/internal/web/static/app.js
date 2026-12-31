@@ -65,6 +65,21 @@ const ICON = {
 const escapeHtml = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
 }[c]));
+
+function isEditableTarget(target) {
+  const el = target?.nodeType === 1 ? target : target?.parentElement;
+  if (!el || typeof el.closest !== 'function') return false;
+  return !!el.closest('input, textarea, select, [contenteditable="true"]');
+}
+
+function blockViewerTextSelection(ev) {
+  if (!document.body.classList.contains('viewer-open')) return;
+  if (isEditableTarget(ev.target)) return;
+  ev.preventDefault();
+}
+
+document.addEventListener('selectstart', blockViewerTextSelection, true);
+document.addEventListener('dragstart', blockViewerTextSelection, true);
 let localTokenSeq = 0;
 function safeViewerHref(value) {
   const href = String(value ?? '');
@@ -4014,11 +4029,10 @@ async function renderViewer(bookId, page) {
   const clearPagebarSelectionIfNeeded = () => {
     const sel = window.getSelection?.();
     if (!sel || sel.rangeCount === 0) return;
-    const active = document.activeElement;
-    if (active?.matches?.('input, textarea, [contenteditable="true"], [contenteditable=""]')) return;
+    if (isEditableTarget(document.activeElement)) return;
     const node = sel.anchorNode;
     const el = node && (node.nodeType === 1 ? node : node.parentElement);
-    if (!el || el.closest('input, textarea, [contenteditable="true"], [contenteditable=""], #text-inline-editor')) return;
+    if (!el || isEditableTarget(el)) return;
     if (!el.closest('.viewer-pagebar, .annot-toolbar')) return;
     sel.removeAllRanges();
   };
