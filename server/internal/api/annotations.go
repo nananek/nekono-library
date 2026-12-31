@@ -229,6 +229,9 @@ func (s *Server) handlePostOps(w http.ResponseWriter, r *http.Request, _ model.S
 		writeError(w, http.StatusNotFound, "not_found", "book not found")
 		return
 	}
+	if _, ok := s.requireActiveBook(w, r); !ok {
+		return
+	}
 	ops, err := parseOpsRequest(r)
 	if err != nil {
 		var re *requestError
@@ -248,6 +251,8 @@ func (s *Server) handlePostOps(w http.ResponseWriter, r *http.Request, _ model.S
 			writeError(w, http.StatusBadRequest, "unknown_device", "device_id is not registered")
 		case errors.Is(err, db.ErrPageNotFound):
 			writeError(w, http.StatusNotFound, "page_not_found", "page not found")
+		case errors.Is(err, db.ErrAssetNotFound):
+			writeError(w, http.StatusNotFound, "asset_not_found", "attachment asset not found")
 		case errors.Is(err, db.ErrOpConflict):
 			writeError(w, http.StatusConflict, "op_conflict", "op_id already exists with different content")
 		default:
@@ -265,6 +270,9 @@ func (s *Server) handleGetChanges(w http.ResponseWriter, r *http.Request, _ mode
 	bookID := r.PathValue("id")
 	if _, err := uuid.Parse(bookID); err != nil {
 		writeError(w, http.StatusNotFound, "not_found", "book not found")
+		return
+	}
+	if _, ok := s.requireActiveBook(w, r); !ok {
 		return
 	}
 	q := r.URL.Query()

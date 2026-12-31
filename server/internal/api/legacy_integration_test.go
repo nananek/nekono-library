@@ -45,7 +45,7 @@ func TestIntegrationLegacyPDFBackgroundRejectedAndDeleted(t *testing.T) {
 	defer lockConn.Exec(context.Background(), `SELECT pg_advisory_unlock(4242424242)`)
 	if _, err := store.Pool().Exec(ctx, `TRUNCATE books, folders, tags, book_tags, pages, page_text_revisions,
 		ops, elements, outlines, jobs, uploads, users, passkeys, auth_challenges, sessions,
-		agent_tokens, approvals, audit_log, devices RESTART IDENTITY CASCADE`); err != nil {
+		agent_tokens, approvals, audit_log, devices, assets, book_assets, asset_reservations, asset_reclaim_queue RESTART IDENTITY CASCADE`); err != nil {
 		t.Fatal(err)
 	}
 

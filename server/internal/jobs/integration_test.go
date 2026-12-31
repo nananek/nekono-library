@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -19,6 +20,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/nananek/nekono-library/server/internal/db"
+	"github.com/nananek/nekono-library/server/internal/importer"
 	"github.com/nananek/nekono-library/server/internal/jobs"
 	"github.com/nananek/nekono-library/server/internal/model"
 	"github.com/nananek/nekono-library/server/internal/search"
@@ -74,7 +76,7 @@ func TestIntegrationWorkerImportExport(t *testing.T) {
 	defer lockConn.Exec(context.Background(), `SELECT pg_advisory_unlock(4242424242)`)
 	if _, err := store.Pool().Exec(ctx, `TRUNCATE books, folders, tags, book_tags, pages, page_text_revisions,
 		ops, elements, outlines, jobs, uploads, users, passkeys, auth_challenges, sessions,
-		agent_tokens, approvals, audit_log, devices RESTART IDENTITY CASCADE`); err != nil {
+		agent_tokens, approvals, audit_log, devices, assets, book_assets, asset_reservations, asset_reclaim_queue RESTART IDENTITY CASCADE`); err != nil {
 		t.Fatalf("truncate: %v", err)
 	}
 	blobs, err := storage.NewLocal(t.TempDir())
@@ -366,6 +368,159 @@ func TestIntegrationWorkerImportExport(t *testing.T) {
 	}
 	if _, err := blobs.Stat(ctx, expKey); err == nil {
 		t.Fatal("expired upload object should be removed")
+	}
+}
+
+func TestIntegrationFailedImportCleansUpNewAssetsOnly(t *testing.T) {
+	dsn := os.Getenv("LIBRARY_TEST_DATABASE_DSN")
+	if dsn == "" {
+		t.Skip("LIBRARY_TEST_DATABASE_DSN is not set")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	store, err := db.Open(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	lockConn, err := store.Pool().Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lockConn.Release()
+	if _, err := lockConn.Exec(ctx, `SELECT pg_advisory_lock(4242424242)`); err != nil {
+		t.Fatal(err)
+	}
+	defer lockConn.Exec(context.Background(), `SELECT pg_advisory_unlock(4242424242)`)
+	if _, err := store.Pool().Exec(ctx, `TRUNCATE books, folders, tags, book_tags, pages, page_text_revisions,
+		elements, ops, outlines, jobs, uploads, users, passkeys, auth_challenges, sessions,
+		agent_tokens, approvals, audit_log, devices, assets, book_assets, asset_reservations, asset_reclaim_queue RESTART IDENTITY CASCADE`); err != nil {
+		t.Fatalf("truncate: %v", err)
+	}
+	blobs, err := storage.NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker := jobs.NewWorker(store, blobs, t.TempDir(), nil)
+
+	scanPNG := func(w, h int) []byte {
+		img := image.NewRGBA(image.Rect(0, 0, w, h))
+		for y := 0; y < h; y++ {
+			for x := 0; x < w; x++ {
+				img.Set(x, y, color.RGBA{uint8(x * 13), uint8(y * 17), uint8(w + h), 255})
+			}
+		}
+		var buf bytes.Buffer
+		if err := png.Encode(&buf, img); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+	scanZip := func(title string, img []byte) []byte {
+		meta, _ := json.Marshal(map[string]any{
+			"format": "nekono-library-scan/1",
+			"title":  title,
+			"pages":  []any{map[string]any{"file": "p.png", "text": "scan"}},
+			"outline": []any{
+				map[string]any{"title": "bad", "page": 99, "children": []any{}},
+			},
+		})
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		for name, data := range map[string][]byte{"meta.json": meta, "p.png": img} {
+			w, err := zw.Create(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := w.Write(data); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+	enqueue := func(name string, data []byte) (string, string) {
+		sum := sha256.Sum256(data)
+		uploadID := uuid.NewString()
+		key := storage.UploadKey(uploadID)
+		if err := blobs.Put(ctx, key, bytes.NewReader(data), int64(len(data)), "application/octet-stream"); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.InsertUpload(ctx, model.Upload{
+			ID: uploadID, State: "open", Filename: name, Size: int64(len(data)),
+			SHA256: hex.EncodeToString(sum[:]), Received: int64(len(data)), ObjectKey: key,
+			ExpiresAt: time.Now().Add(time.Hour), CreatedAt: time.Now(), ChunkSize: 16 << 20,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		jobID, err := store.CreateJob(ctx, "import_upload", map[string]any{"upload_id": uploadID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.CompleteUpload(ctx, uploadID, map[string]any{"title": name}, jobID); err != nil {
+			t.Fatal(err)
+		}
+		return uploadID, jobID
+	}
+
+	existingImage := scanPNG(20, 20)
+	existingSum := sha256.Sum256(existingImage)
+	existingKey := storage.AssetKey(hex.EncodeToString(existingSum[:]))
+	if err := blobs.Put(ctx, existingKey, bytes.NewReader(existingImage), int64(len(existingImage)), "image/png"); err != nil {
+		t.Fatal(err)
+	}
+	anchorID, _, err := store.PersistImportedBook(ctx, db.ImportBookInput{Filename: "anchor.zip"}, &importer.ParsedBook{
+		Title: "Anchor", SourceKind: "images",
+		Pages: []importer.ParsedPage{{
+			Idx: 0, WidthPt: 10, HeightPt: 10,
+			BgRef: map[string]any{"kind": "image", "object_key": existingKey},
+		}},
+	}, "failed-import-anchor")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Reusing an existing asset in a failed import must keep that asset.
+	existingUpload, existingJob := enqueue("reuse.zip", scanZip("ReuseExisting", existingImage))
+	if ok, err := worker.RunOnce(ctx); err != nil || !ok {
+		t.Fatalf("RunOnce existing reuse: %v %v", ok, err)
+	}
+	ej, err := store.GetJob(ctx, existingJob)
+	if err != nil || ej.State != "failed" {
+		t.Fatalf("reuse job=%+v err=%v", ej, err)
+	}
+	if info, err := blobs.Stat(ctx, existingKey); err != nil || info.Size == 0 {
+		t.Fatalf("existing asset was deleted by failed import: %+v err=%v", info, err)
+	}
+	if _, err := blobs.Stat(ctx, storage.UploadKey(existingUpload)); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("failed import upload object still exists: err=%v", err)
+	}
+	if _, err := store.GetBook(ctx, anchorID); err != nil {
+		t.Fatalf("anchor book: %v", err)
+	}
+
+	// A newly created asset from a failed import must be removed.
+	newImage := scanPNG(31, 29)
+	newSum := sha256.Sum256(newImage)
+	newKey := storage.AssetKey(hex.EncodeToString(newSum[:]))
+	newUpload, newJob := enqueue("leak.zip", scanZip("LeakNew", newImage))
+	if ok, err := worker.RunOnce(ctx); err != nil || !ok {
+		t.Fatalf("RunOnce new asset leak: %v %v", ok, err)
+	}
+	nj, err := store.GetJob(ctx, newJob)
+	if err != nil || nj.State != "failed" {
+		t.Fatalf("leak job=%+v err=%v", nj, err)
+	}
+	if _, err := blobs.Stat(ctx, newKey); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("failed import leaked asset %s: err=%v", newKey, err)
+	}
+	if _, err := blobs.Stat(ctx, storage.UploadKey(newUpload)); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("failed import upload object still exists: err=%v", err)
 	}
 }
 

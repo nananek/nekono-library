@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/google/uuid"
@@ -14,16 +15,19 @@ import (
 	"github.com/nananek/nekono-library/server/internal/importer"
 	"github.com/nananek/nekono-library/server/internal/model"
 	"github.com/nananek/nekono-library/server/internal/search"
+	"github.com/nananek/nekono-library/server/internal/storage"
 	"github.com/nananek/nekono-library/server/internal/textsanitize"
 )
 
 type ImportBookInput struct {
-	Title      string
-	Author     string
-	FolderID   string
-	FolderPath string
-	Tags       []string
-	Filename   string
+	Title         string
+	Author        string
+	FolderID      string
+	FolderPath    string
+	Tags          []string
+	Filename      string
+	ReservationID string
+	VerifyAsset   func(context.Context, string) error
 }
 
 func (s *Store) PersistImportedBook(ctx context.Context, input ImportBookInput, parsed *importer.ParsedBook, sha string) (bookID string, duplicate bool, err error) {
@@ -36,6 +40,11 @@ func (s *Store) PersistImportedBook(ctx context.Context, input ImportBookInput, 
 	var existing string
 	err = tx.QueryRow(ctx, `SELECT id::text FROM books WHERE sha256=$1 AND deleted_at IS NULL`, sha).Scan(&existing)
 	if err == nil {
+		if input.ReservationID != "" {
+			if _, err := tx.Exec(ctx, `DELETE FROM asset_reservations WHERE owner_id=$1`, input.ReservationID); err != nil {
+				return "", false, err
+			}
+		}
 		if err := tx.Commit(ctx); err != nil {
 			return "", false, err
 		}
@@ -167,10 +176,81 @@ func (s *Store) PersistImportedBook(ctx context.Context, input ImportBookInput, 
 			return "", false, err
 		}
 	}
+	assetKeys := map[string]struct{}{}
+	addAssetKey := func(key string) {
+		key = textsanitize.String(key)
+		if key != "" && storage.ValidateKey(key) == nil {
+			assetKeys[key] = struct{}{}
+		}
+	}
+	addAssetKey(parsed.CoverKey)
+	for _, p := range parsed.Pages {
+		addAssetKey(objectKeyFromValue(textsanitize.Value(p.BgRef)))
+	}
+	for _, el := range parsed.Elements {
+		addAssetKey(attachmentKeyFromValue(textsanitize.Value(el.Data)))
+	}
+	sortedKeys := make([]string, 0, len(assetKeys))
+	for key := range assetKeys {
+		sortedKeys = append(sortedKeys, key)
+	}
+	sort.Strings(sortedKeys)
+	for _, key := range sortedKeys {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, key); err != nil {
+			return "", false, err
+		}
+		if input.VerifyAsset != nil {
+			if err := input.VerifyAsset(ctx, key); err != nil {
+				return "", false, err
+			}
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO assets(object_key, state) VALUES($1, 'active')
+			ON CONFLICT (object_key) DO UPDATE SET state='active', updated_at=now()`, key); err != nil {
+			return "", false, err
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO book_assets(book_id, object_key) VALUES($1::uuid, $2)
+			ON CONFLICT DO NOTHING`, bookID, key); err != nil {
+			return "", false, err
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM asset_reclaim_queue WHERE object_key=$1`, key); err != nil {
+			return "", false, err
+		}
+	}
+	if input.ReservationID != "" {
+		if _, err := tx.Exec(ctx, `DELETE FROM asset_reservations WHERE owner_id=$1`, input.ReservationID); err != nil {
+			return "", false, err
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return "", false, err
 	}
 	return bookID, false, nil
+}
+
+func objectKeyFromValue(v any) string {
+	switch m := v.(type) {
+	case map[string]any:
+		key, _ := m["object_key"].(string)
+		return strings.TrimSpace(key)
+	case map[string]string:
+		return strings.TrimSpace(m["object_key"])
+	}
+	return ""
+}
+
+func attachmentKeyFromValue(v any) string {
+	var attachment string
+	switch m := v.(type) {
+	case map[string]any:
+		attachment, _ = m["attachment"].(string)
+	case map[string]string:
+		attachment = m["attachment"]
+	}
+	attachment = strings.ToLower(strings.TrimSpace(attachment))
+	if attachment == "" {
+		return ""
+	}
+	return storage.AssetKey(attachment)
 }
 
 func insertOutlineTx(ctx context.Context, tx pgx.Tx, bookID string, nodes []importer.OutlineInput, parentID *string, prefix string) error {

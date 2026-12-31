@@ -45,7 +45,7 @@ func TestIntegrationStoreAuthImportAndSearch(t *testing.T) {
 	// Idempotent reruns against the same test database.
 	_, err = store.Pool().Exec(ctx, `TRUNCATE books, folders, tags, book_tags, pages, page_text_revisions,
 		elements, ops, outlines, jobs, uploads, users, passkeys, auth_challenges, sessions,
-		agent_tokens, approvals, audit_log, devices RESTART IDENTITY CASCADE`)
+		agent_tokens, approvals, audit_log, devices, assets, book_assets, asset_reservations, asset_reclaim_queue RESTART IDENTITY CASCADE`)
 	if err != nil {
 		t.Fatalf("truncate: %v", err)
 	}
@@ -414,7 +414,7 @@ func TestIntegrationPersistNUlIsSanitized(t *testing.T) {
 	defer lockConn.Exec(context.Background(), `SELECT pg_advisory_unlock(4242424242)`)
 	if _, err := store.Pool().Exec(ctx, `TRUNCATE books, folders, tags, book_tags, pages, page_text_revisions,
 		elements, ops, outlines, jobs, uploads, users, passkeys, auth_challenges, sessions,
-		agent_tokens, approvals, audit_log, devices RESTART IDENTITY CASCADE`); err != nil {
+		agent_tokens, approvals, audit_log, devices, assets, book_assets, asset_reservations, asset_reclaim_queue RESTART IDENTITY CASCADE`); err != nil {
 		t.Fatalf("truncate: %v", err)
 	}
 
@@ -527,5 +527,121 @@ func TestIntegrationPersistNUlIsSanitized(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("folders=%+v", folders)
+	}
+}
+
+func TestIntegrationAssetReferencesIncludeAnnotationsAndDeletedBooksAreHidden(t *testing.T) {
+	dsn := os.Getenv("LIBRARY_TEST_DATABASE_DSN")
+	if dsn == "" {
+		t.Skip("LIBRARY_TEST_DATABASE_DSN is not set")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	store, err := db.Open(ctx, dsn)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer store.Close()
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	lockConn, err := store.Pool().Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lockConn.Release()
+	if _, err := lockConn.Exec(ctx, `SELECT pg_advisory_lock(4242424242)`); err != nil {
+		t.Fatal(err)
+	}
+	defer lockConn.Exec(context.Background(), `SELECT pg_advisory_unlock(4242424242)`)
+	if _, err := store.Pool().Exec(ctx, `TRUNCATE books, folders, tags, book_tags, pages, page_text_revisions,
+		elements, ops, outlines, jobs, uploads, users, passkeys, auth_challenges, sessions,
+		agent_tokens, approvals, audit_log, devices, assets, book_assets, asset_reservations, asset_reclaim_queue RESTART IDENTITY CASCADE`); err != nil {
+		t.Fatalf("truncate: %v", err)
+	}
+
+	sharedSha := strings.Repeat("a", 64)
+	sharedKey := "assets/" + sharedSha
+	otherKey := "assets/other"
+	elemID := "11111111-1111-4111-8111-111111111111"
+	bookA, _, err := store.PersistImportedBook(ctx, db.ImportBookInput{Filename: "a.zip"}, &importer.ParsedBook{
+		Title: "A", SourceKind: "images",
+		Pages: []importer.ParsedPage{{
+			Idx: 0, WidthPt: 10, HeightPt: 10,
+			BgRef: map[string]any{"kind": "image", "object_key": sharedKey},
+		}},
+		Outline: []importer.OutlineInput{{Title: "A outline", PageIdx: 0}},
+	}, "asset-ref-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bookB, _, err := store.PersistImportedBook(ctx, db.ImportBookInput{Filename: "b.zip"}, &importer.ParsedBook{
+		Title: "B", SourceKind: "images",
+		Pages: []importer.ParsedPage{{
+			Idx: 0, WidthPt: 10, HeightPt: 10,
+			BgRef: map[string]any{"kind": "image", "object_key": otherKey},
+		}},
+		Elements: []importer.ParsedElement{{
+			PageIdx: 0, ElemID: elemID, Kind: "image",
+			Data: map[string]any{
+				"id": elemID, "type": "image", "attachment": sharedSha, "frame": []float64{1, 1, 10, 10},
+			},
+			LWWCounter: 1, LWWHash: "h",
+		}},
+	}, "asset-ref-b")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	refs, err := store.CountAssetReferences(ctx, sharedKey)
+	if err != nil || refs != 2 {
+		t.Fatalf("shared refs=%d err=%v want 2 (page + annotation)", refs, err)
+	}
+	keys, err := store.ListBookAssetKeys(ctx, bookB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundShared := false
+	for _, key := range keys {
+		if key == sharedKey {
+			foundShared = true
+		}
+	}
+	if !foundShared {
+		t.Fatalf("ListBookAssetKeys(B)=%v missing annotation attachment %s", keys, sharedKey)
+	}
+	if _, err := store.GetPage(ctx, bookA, 0); err != nil {
+		t.Fatalf("get page before delete: %v", err)
+	}
+	if outline, err := store.ListOutlines(ctx, bookA); err != nil || len(outline) != 1 {
+		t.Fatalf("outline before delete=%+v err=%v", outline, err)
+	}
+	if err := store.DeleteBook(ctx, bookA); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.GetPage(ctx, bookA, 0); !errors.Is(err, db.ErrNotFound) {
+		t.Fatalf("deleted book page err=%v want ErrNotFound", err)
+	}
+	if _, err := store.ListOutlines(ctx, bookA); !errors.Is(err, db.ErrNotFound) {
+		t.Fatalf("deleted book outline err=%v want ErrNotFound", err)
+	}
+	refs, err = store.CountAssetReferences(ctx, sharedKey)
+	if err != nil || refs != 1 {
+		t.Fatalf("shared refs after deleting A=%d err=%v want 1 (B annotation)", refs, err)
+	}
+	owners, err := store.CountActiveAssetOwners(ctx, sharedKey)
+	if err != nil || owners != 1 {
+		t.Fatalf("shared owners after deleting A=%d err=%v want 1", owners, err)
+	}
+	if err := store.DeleteBook(ctx, bookB); err != nil {
+		t.Fatal(err)
+	}
+	refs, err = store.CountAssetReferences(ctx, sharedKey)
+	if err != nil || refs != 0 {
+		t.Fatalf("shared refs after deleting B=%d err=%v want 0", refs, err)
+	}
+	owners, err = store.CountActiveAssetOwners(ctx, sharedKey)
+	if err != nil || owners != 0 {
+		t.Fatalf("shared owners after deleting B=%d err=%v want 0", owners, err)
 	}
 }

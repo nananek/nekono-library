@@ -172,6 +172,8 @@ type fakeStore struct {
 	opLog              []fakeOpRecord
 	opByID             map[string]int
 	nextCursor         int64
+	bookAssets         map[string]map[string]bool
+	assets             map[string]string
 }
 
 type fakeAnnotationElement struct {
@@ -201,6 +203,8 @@ func newFakeStore() *fakeStore {
 		devices:            map[string]model.Device{},
 		annotationElements: map[string]map[int]map[string]*fakeAnnotationElement{},
 		opByID:             map[string]int{},
+		bookAssets:         map[string]map[string]bool{},
+		assets:             map[string]string{},
 	}
 }
 
@@ -269,7 +273,19 @@ func (f *fakeStore) DeleteBook(_ context.Context, id string) error {
 		return db.ErrNotFound
 	}
 	delete(f.bookByID, id)
+	delete(f.bookAssets, id)
 	return nil
+}
+
+func (f *fakeStore) DeleteBookAndListAssets(ctx context.Context, id string) ([]string, error) {
+	keys, err := f.ListBookAssetKeys(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := f.DeleteBook(ctx, id); err != nil {
+		return nil, err
+	}
+	return keys, nil
 }
 func (f *fakeStore) GetPage(_ context.Context, bookID string, idx int) (model.Page, error) {
 	f.mu.Lock()
@@ -451,6 +467,13 @@ func (f *fakeStore) AppendOps(_ context.Context, bookID string, ops []model.OpIn
 		wins := cur == nil || model.CompareLWW(op.LWW.Counter, op.LWW.Hash, op.DeviceID,
 			cur.lww.Counter, cur.lww.Hash, cur.deviceID) > 0
 		if wins {
+			if op.Kind == "upsert" {
+				if key := fakeAttachmentKey(op.Element); key != "" {
+					if f.assets[key] != "active" {
+						return nil, db.ErrAssetNotFound
+					}
+				}
+			}
 			if cur == nil {
 				cur = &fakeAnnotationElement{}
 				f.annotationElements[bookID][op.PageIdx][op.ElemID] = cur
@@ -621,6 +644,20 @@ func (f *fakeStore) GetJob(_ context.Context, id string) (model.Job, error) {
 	}
 	return j, nil
 }
+func fakeAttachmentKey(raw []byte) string {
+	var el struct {
+		Attachment string `json:"attachment"`
+	}
+	if json.Unmarshal(raw, &el) != nil {
+		return ""
+	}
+	att := strings.ToLower(strings.TrimSpace(el.Attachment))
+	if att == "" {
+		return ""
+	}
+	return "assets/" + att
+}
+
 func (f *fakeStore) CountAssetReferences(_ context.Context, key string) (int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -641,7 +678,140 @@ func (f *fakeStore) CountAssetReferences(_ context.Context, key string) (int, er
 			n++
 		}
 	}
+	for id := range f.bookByID {
+		if pages := f.annotationElements[id]; pages != nil {
+			for _, elems := range pages {
+				for _, el := range elems {
+					if !el.deleted && fakeAttachmentKey(el.data) == key {
+						n++
+					}
+				}
+			}
+		}
+		if pages := f.elements[id]; pages != nil {
+			for _, elems := range pages {
+				for _, raw := range elems {
+					if fakeAttachmentKey(raw) == key {
+						n++
+					}
+				}
+			}
+		}
+	}
 	return n, nil
+}
+
+func (f *fakeStore) CountActiveAssetOwners(_ context.Context, key string) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for id, keys := range f.bookAssets {
+		if _, active := f.bookByID[id]; active && keys[key] {
+			n++
+		}
+	}
+	return n, nil
+}
+
+func (f *fakeStore) RecordBookAsset(_ context.Context, bookID, key string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.bookByID[bookID]; !ok {
+		return db.ErrNotFound
+	}
+	if f.bookAssets[bookID] == nil {
+		f.bookAssets[bookID] = map[string]bool{}
+	}
+	f.bookAssets[bookID][key] = true
+	f.assets[key] = "active"
+	return nil
+}
+
+func (f *fakeStore) RegisterBookAsset(ctx context.Context, bookID, key string, ensureBlob func(context.Context) error) error {
+	f.mu.Lock()
+	_, ok := f.bookByID[bookID]
+	f.mu.Unlock()
+	if !ok {
+		return db.ErrNotFound
+	}
+	if ensureBlob != nil {
+		if err := ensureBlob(ctx); err != nil {
+			return err
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.bookByID[bookID]; !ok {
+		return db.ErrNotFound
+	}
+	if f.bookAssets[bookID] == nil {
+		f.bookAssets[bookID] = map[string]bool{}
+	}
+	f.bookAssets[bookID][key] = true
+	f.assets[key] = "active"
+	return nil
+}
+
+func (f *fakeStore) ReclaimAssetIfUnused(ctx context.Context, key string, deleteBlob func(context.Context, string) error) (bool, error) {
+	refs, err := f.CountAssetReferences(ctx, key)
+	if err != nil || refs != 0 {
+		return false, err
+	}
+	owners, err := f.CountActiveAssetOwners(ctx, key)
+	if err != nil || owners != 0 {
+		return false, err
+	}
+	if deleteBlob != nil {
+		if err := deleteBlob(ctx, key); err != nil {
+			return false, err
+		}
+	}
+	f.mu.Lock()
+	delete(f.assets, key)
+	f.mu.Unlock()
+	return true, nil
+}
+
+func (f *fakeStore) ListBookAssetKeys(_ context.Context, bookID string) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	keys := map[string]bool{}
+	for key := range f.bookAssets[bookID] {
+		keys[key] = true
+	}
+	if b, ok := f.bookByID[bookID]; ok && b.CoverPath != "" {
+		keys[b.CoverPath] = true
+	}
+	for _, p := range f.pages[bookID] {
+		var ref map[string]any
+		if json.Unmarshal(p.BgRef, &ref) == nil {
+			if key, _ := ref["object_key"].(string); key != "" {
+				keys[key] = true
+			}
+		}
+	}
+	for _, elems := range f.elements[bookID] {
+		for _, raw := range elems {
+			if key := fakeAttachmentKey(raw); key != "" {
+				keys[key] = true
+			}
+		}
+	}
+	for _, pages := range f.annotationElements[bookID] {
+		for _, el := range pages {
+			if !el.deleted {
+				if key := fakeAttachmentKey(el.data); key != "" {
+					keys[key] = true
+				}
+			}
+		}
+	}
+	out := make([]string, 0, len(keys))
+	for key := range keys {
+		out = append(out, key)
+	}
+	sort.Strings(out)
+	return out, nil
 }
 
 func (f *fakeStore) ListPages(_ context.Context, bookID string) ([]model.Page, error) {
@@ -1443,6 +1613,126 @@ var _ = multipart.NewWriter
 var _ = sha256.Sum256
 var _ = filepath.Join
 var _ = os.TempDir
+
+func TestDeletedAndMissingBookScopedEndpointsReturnNotFound(t *testing.T) {
+	e := newTestEnv(t)
+	cookie := e.login(t)
+	ctx := context.Background()
+	bookID := uuid.NewString()
+	sha := strings.Repeat("f", 64)
+	assetKey := "assets/" + sha
+	imgData := testJPEG(t, 80, 40)
+	if err := e.blobs.Put(ctx, assetKey, bytes.NewReader(imgData), int64(len(imgData)), "image/jpeg"); err != nil {
+		t.Fatal(err)
+	}
+	e.store.bookByID[bookID] = model.Book{
+		ID: bookID, Title: "Scoped", SourceKind: "images", CoverPath: assetKey, PageCount: 1,
+	}
+	e.store.pages[bookID] = map[int]model.Page{
+		0: {BookID: bookID, Idx: 0, WidthPt: 100, HeightPt: 50,
+			BgRef: json.RawMessage(`{"kind":"image","object_key":"` + assetKey + `"}`)},
+	}
+	e.store.outlines[bookID] = []model.OutlineNode{{ID: "n1", Title: "Chapter"}}
+	imageRR := e.request(t, "GET", "/api/v1/books/"+bookID+"/pages/1/image?w=80", nil, cookie)
+	if imageRR.Code != http.StatusOK {
+		t.Fatalf("setup page image status=%d body=%s", imageRR.Code, imageRR.Body.String())
+	}
+	etag := imageRR.Header().Get("ETag")
+	if rr := e.request(t, "GET", "/api/v1/books/"+bookID+"/assets/"+sha, nil, cookie); rr.Code != http.StatusOK {
+		t.Fatalf("setup asset status=%d", rr.Code)
+	}
+	if rr := e.request(t, "DELETE", "/api/v1/books/"+bookID, nil, cookie); rr.Code != http.StatusNoContent {
+		t.Fatalf("delete book status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	for _, path := range []string{
+		"/api/v1/books/" + bookID + "/pages/1",
+		"/api/v1/books/" + bookID + "/pages/1/image?w=80",
+		"/api/v1/books/" + bookID + "/outline",
+		"/api/v1/books/" + bookID + "/assets/" + sha,
+	} {
+		rr := e.request(t, "GET", path, nil, cookie)
+		if rr.Code != http.StatusNotFound && rr.Code != http.StatusGone {
+			t.Fatalf("deleted book %s status=%d body=%s", path, rr.Code, rr.Body.String())
+		}
+	}
+	// Cached page images must not be served even for a conditional request.
+	req := httptest.NewRequest("GET", "/api/v1/books/"+bookID+"/pages/1/image?w=80", nil)
+	req.Header.Set("Cookie", cookie)
+	req.Header.Set("If-None-Match", etag)
+	rr2 := httptest.NewRecorder()
+	e.srv.ServeHTTP(rr2, req)
+	if rr2.Code != http.StatusNotFound {
+		t.Fatalf("deleted cached page image status=%d want 404", rr2.Code)
+	}
+	missingID := uuid.NewString()
+	for _, path := range []string{
+		"/api/v1/books/" + missingID + "/pages/1",
+		"/api/v1/books/" + missingID + "/pages/1/image?w=80",
+		"/api/v1/books/" + missingID + "/outline",
+		"/api/v1/books/" + missingID + "/assets/" + sha,
+	} {
+		rr := e.request(t, "GET", path, nil, cookie)
+		if rr.Code != http.StatusNotFound && rr.Code != http.StatusGone {
+			t.Fatalf("missing book %s status=%d body=%s", path, rr.Code, rr.Body.String())
+		}
+	}
+}
+
+func TestDeleteBookPreservesAnnotationAssetsAndRemovesOrphans(t *testing.T) {
+	e := newTestEnv(t)
+	cookie := e.login(t)
+	ctx := context.Background()
+	pngSum := sha256.Sum256(testPNGAsset)
+	pngSha := hex.EncodeToString(pngSum[:])
+	pngKey := "assets/" + pngSha
+	if err := e.blobs.Put(ctx, pngKey, bytes.NewReader(testPNGAsset), int64(len(testPNGAsset)), "image/png"); err != nil {
+		t.Fatal(err)
+	}
+
+	bookA := uuid.NewString()
+	e.store.bookByID[bookA] = model.Book{
+		ID: bookA, Title: "A", SourceKind: "images", CoverPath: pngKey, PageCount: 1,
+	}
+	e.store.pages[bookA] = map[int]model.Page{
+		0: {BookID: bookA, Idx: 0, WidthPt: 12, HeightPt: 8,
+			BgRef: json.RawMessage(`{"kind":"image","object_key":"` + pngKey + `"}`)},
+	}
+
+	bookB := uuid.NewString()
+	e.store.bookByID[bookB] = model.Book{ID: bookB, Title: "B", SourceKind: "goodnotes", PageCount: 1}
+	if rr := doAssetRequest(t, e, "POST", "/api/v1/books/"+bookB+"/assets", testPNGAsset, "image/png", cookie); rr.Code != http.StatusCreated {
+		t.Fatalf("upload asset to B status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	elemID := uuid.NewString()
+	elemData, _ := json.Marshal(map[string]any{
+		"id": elemID, "type": "image", "attachment": pngSha, "frame": []float64{1, 1, 10, 10},
+	})
+	e.store.annotationElements[bookB] = map[int]map[string]*fakeAnnotationElement{
+		0: {elemID: {kind: "image", data: elemData}},
+	}
+	if rr := e.request(t, "DELETE", "/api/v1/books/"+bookA, nil, cookie); rr.Code != http.StatusNoContent {
+		t.Fatalf("delete A status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	rc, err := e.blobs.Get(ctx, pngKey)
+	if err != nil {
+		t.Fatalf("asset referenced by B annotation was deleted: %v", err)
+	}
+	rc.Close()
+
+	bookC := uuid.NewString()
+	e.store.bookByID[bookC] = model.Book{ID: bookC, Title: "C", SourceKind: "goodnotes", PageCount: 1}
+	if rr := doAssetRequest(t, e, "POST", "/api/v1/books/"+bookC+"/assets", testWEBPAsset, "image/webp", cookie); rr.Code != http.StatusCreated {
+		t.Fatalf("upload asset to C status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	webpSum := sha256.Sum256(testWEBPAsset)
+	webpKey := "assets/" + hex.EncodeToString(webpSum[:])
+	if rr := e.request(t, "DELETE", "/api/v1/books/"+bookC, nil, cookie); rr.Code != http.StatusNoContent {
+		t.Fatalf("delete C status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	if _, err := e.blobs.Get(ctx, webpKey); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("orphan asset from deleted C still exists: err=%v", err)
+	}
+}
 
 func TestLegacyPDFBackgroundRejectedAndDeletedWithAssets(t *testing.T) {
 	e := newTestEnv(t)

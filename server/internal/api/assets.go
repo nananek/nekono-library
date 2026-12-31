@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -65,12 +66,7 @@ func validateAssetImage(data []byte) (contentType string, width, height int, err
 
 func (s *Server) handleUploadBookAsset(w http.ResponseWriter, r *http.Request, _ model.Session) {
 	bookID := r.PathValue("id")
-	if _, err := s.store.GetBook(r.Context(), bookID); err != nil {
-		if errors.Is(err, db.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "not_found", "book not found")
-			return
-		}
-		writeInternalError(w, err)
+	if _, ok := s.requireActiveBook(w, r); !ok {
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxAssetSize)
@@ -100,12 +96,28 @@ func (s *Server) handleUploadBookAsset(w http.ResponseWriter, r *http.Request, _
 	sum := sha256.Sum256(data)
 	sha := hex.EncodeToString(sum[:])
 	key := storage.AssetKey(sha)
-	if _, err := s.blobs.Stat(r.Context(), key); errors.Is(err, storage.ErrNotFound) {
-		if err := s.blobs.Put(r.Context(), key, bytes.NewReader(data), int64(len(data)), ct); err != nil {
+	var blobErr error
+	err = s.store.RegisterBookAsset(r.Context(), bookID, key, func(ctx context.Context) error {
+		if _, err := s.blobs.Stat(ctx, key); err == nil {
+			return nil
+		} else if !errors.Is(err, storage.ErrNotFound) {
+			return err
+		}
+		if err := s.blobs.Put(ctx, key, bytes.NewReader(data), int64(len(data)), ct); err != nil {
+			blobErr = err
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "book not found")
+			return
+		}
+		if blobErr != nil {
 			writeError(w, http.StatusInternalServerError, "storage_error", "failed to store image asset")
 			return
 		}
-	} else if err != nil {
 		writeInternalError(w, err)
 		return
 	}
@@ -118,7 +130,9 @@ func (s *Server) handleUploadBookAsset(w http.ResponseWriter, r *http.Request, _
 }
 
 func (s *Server) handleGetBookAsset(w http.ResponseWriter, r *http.Request, _ model.Session) {
-	bookID := r.PathValue("id")
+	if _, ok := s.requireActiveBook(w, r); !ok {
+		return
+	}
 	sha := strings.ToLower(r.PathValue("sha256"))
 	if len(sha) != 64 {
 		writeError(w, http.StatusBadRequest, "invalid_attachment", "attachment must be a sha256 hex digest")
@@ -126,14 +140,6 @@ func (s *Server) handleGetBookAsset(w http.ResponseWriter, r *http.Request, _ mo
 	}
 	if _, err := hex.DecodeString(sha); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_attachment", "attachment must be a sha256 hex digest")
-		return
-	}
-	if _, err := s.store.GetBook(r.Context(), bookID); err != nil {
-		if errors.Is(err, db.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "not_found", "book not found")
-			return
-		}
-		writeInternalError(w, err)
 		return
 	}
 	key := storage.AssetKey(sha)
