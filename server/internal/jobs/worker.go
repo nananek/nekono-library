@@ -537,6 +537,9 @@ func (w *Worker) CleanupOnce(ctx context.Context) {
 			_ = w.Blobs.Delete(ctx, storage.ExportKey(id))
 		}
 	}
+	if err := w.Store.PurgeExpiredAuth(ctx, now); err != nil {
+		log.Printf("purge expired auth: %q", err)
+	}
 	if err := w.Store.PurgeStaleAssetReservations(ctx, now.Add(-24*time.Hour)); err != nil {
 		log.Printf("purge stale asset reservations: %q", err)
 	}

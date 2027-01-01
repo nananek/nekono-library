@@ -228,6 +228,16 @@ func (s *Store) ConsumeChallenge(ctx context.Context, id, kind string) ([]byte, 
 	return ch, outUID, exp, nil
 }
 
+// PurgeExpiredAuth deletes challenges and sessions whose expires_at has passed.
+// The boundary matches the validity queries: expires_at <= now is expired.
+func (s *Store) PurgeExpiredAuth(ctx context.Context, now time.Time) error {
+	if _, err := s.pool.Exec(ctx, `DELETE FROM auth_challenges WHERE expires_at <= $1`, now); err != nil {
+		return err
+	}
+	_, err := s.pool.Exec(ctx, `DELETE FROM sessions WHERE expires_at <= $1`, now)
+	return err
+}
+
 func (s *Store) InsertSession(ctx context.Context, sess model.Session, tokenHash []byte) error {
 	_, err := s.pool.Exec(ctx, `INSERT INTO sessions(id, token_hash, user_id, created_at, expires_at, last_seen_at, user_agent)
 		VALUES($1::uuid, $2, $3::uuid, $4, $5, $6, $7)`,

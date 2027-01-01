@@ -326,7 +326,11 @@ func (s *Server) handlePasswordLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_json", "invalid JSON body")
 		return
 	}
-	tok, _, err := s.auth.LoginPassword(r.Context(), in.Username, in.Password, r.UserAgent(), r.RemoteAddr)
+	if len(in.Username) > auth.MaxUsernameLength {
+		writeError(w, http.StatusBadRequest, "invalid_request", "username is too long")
+		return
+	}
+	tok, _, err := s.auth.LoginPassword(r.Context(), in.Username, in.Password, r.UserAgent(), clientSourceIP(r))
 	if err != nil {
 		switch {
 		case errors.Is(err, auth.ErrPasskeyRequired):
@@ -411,8 +415,12 @@ func (s *Server) handlePasskeyRegisterVerify(w http.ResponseWriter, r *http.Requ
 }
 
 func (s *Server) handlePasskeyLoginOptions(w http.ResponseWriter, r *http.Request) {
-	opts, challengeID, err := s.auth.BeginLogin(r.Context())
+	opts, challengeID, err := s.auth.BeginLogin(r.Context(), clientSourceIP(r))
 	if err != nil {
+		if errors.Is(err, auth.ErrRateLimited) {
+			writeError(w, http.StatusTooManyRequests, "rate_limited", "too many login attempts")
+			return
+		}
 		if errors.Is(err, auth.ErrNotFound) {
 			writeError(w, http.StatusConflict, "no_passkeys", "no passkeys registered")
 			return
@@ -435,7 +443,7 @@ func (s *Server) handlePasskeyLoginVerify(w http.ResponseWriter, r *http.Request
 		return
 	}
 	challengeID = parsedChallengeID
-	tok, _, err := s.auth.FinishLogin(r.Context(), challengeID, r, r.UserAgent())
+	tok, _, err := s.auth.FinishLogin(r.Context(), challengeID, r, r.UserAgent(), clientSourceIP(r))
 	if err != nil {
 		if errors.Is(err, auth.ErrRateLimited) {
 			writeError(w, http.StatusTooManyRequests, "rate_limited", "too many login attempts")

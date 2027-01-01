@@ -101,7 +101,7 @@ func (f *fakeAuthStore) ConsumeChallenge(_ context.Context, id, kind string) ([]
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	c, ok := f.challenges[id]
-	if !ok || c.used || c.kind != kind || time.Now().After(c.expires) {
+	if !ok || c.used || c.kind != kind || !time.Now().Before(c.expires) {
 		return nil, "", time.Time{}, errors.New("invalid challenge")
 	}
 	c.used = true

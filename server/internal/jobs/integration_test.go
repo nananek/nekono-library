@@ -14,6 +14,7 @@ import (
 	"image/png"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -529,4 +530,131 @@ func min(a, b int) int {
 		return a
 	}
 	return b
+}
+
+func TestIntegrationCleanupPurgesExpiredAuthRows(t *testing.T) {
+	dsn := os.Getenv("LIBRARY_TEST_DATABASE_DSN")
+	if dsn == "" {
+		t.Skip("LIBRARY_TEST_DATABASE_DSN is not set")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	store, err := db.Open(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	lockConn, err := store.Pool().Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lockConn.Release()
+	if _, err := lockConn.Exec(ctx, `SELECT pg_advisory_lock(4242424242)`); err != nil {
+		t.Fatal(err)
+	}
+	defer lockConn.Exec(context.Background(), `SELECT pg_advisory_unlock(4242424242)`)
+	if _, err := store.Pool().Exec(ctx, `TRUNCATE books, folders, tags, book_tags, pages, page_text_revisions,
+		ops, elements, outlines, jobs, uploads, users, passkeys, auth_challenges, sessions,
+		agent_tokens, approvals, audit_log, devices, assets, book_assets, asset_reservations, asset_reclaim_queue RESTART IDENTITY CASCADE`); err != nil {
+		t.Fatalf("truncate: %v", err)
+	}
+
+	ownerID := uuid.NewString()
+	otherID := uuid.NewString()
+	if err := store.EnsureOwner(ctx, ownerID, "owner"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.EnsureOwner(ctx, otherID, "other"); err != nil {
+		t.Fatal(err)
+	}
+	base := time.Now().UTC().Truncate(time.Microsecond)
+	mkChallenge := func(tag string, exp time.Time, userID string) string {
+		id, err := store.CreateChallenge(ctx, "login", []byte(tag), userID, exp)
+		if err != nil {
+			t.Fatalf("CreateChallenge %s: %v", tag, err)
+		}
+		return id
+	}
+	mkSession := func(tag string, exp time.Time, userID string) string {
+		id := uuid.NewString()
+		sess := model.Session{
+			ID: id, UserID: userID, CreatedAt: exp.Add(-48 * time.Hour),
+			ExpiresAt: exp, LastSeen: exp.Add(-time.Hour), UserAgent: tag,
+		}
+		if err := store.InsertSession(ctx, sess, []byte(uuid.NewString())); err != nil {
+			t.Fatalf("InsertSession %s: %v", tag, err)
+		}
+		return id
+	}
+	expiredCh := mkChallenge("expired", base.Add(-time.Hour), ownerID)
+	boundaryCh := mkChallenge("boundary", base, ownerID)
+	activeCh := mkChallenge("active", base.Add(time.Hour), ownerID)
+	expiredSe := mkSession("expired", base.Add(-time.Hour), ownerID)
+	boundarySe := mkSession("boundary", base, otherID)
+	activeOwnerSe := mkSession("active-owner", base.Add(time.Hour), ownerID)
+	activeOtherSe := mkSession("active-other", base.Add(time.Hour), otherID)
+
+	if err := store.PurgeExpiredAuth(ctx, base); err != nil {
+		t.Fatalf("PurgeExpiredAuth: %v", err)
+	}
+	countPresent := func(table, id string) int {
+		t.Helper()
+		var n int
+		if err := store.Pool().QueryRow(ctx, `SELECT count(*) FROM `+table+` WHERE id=$1::uuid`, id).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	for _, tc := range []struct {
+		table, id string
+		want      int
+	}{
+		{"auth_challenges", expiredCh, 0},
+		{"auth_challenges", boundaryCh, 0},
+		{"auth_challenges", activeCh, 1},
+		{"sessions", expiredSe, 0},
+		{"sessions", boundarySe, 0},
+		{"sessions", activeOwnerSe, 1},
+		{"sessions", activeOtherSe, 1},
+	} {
+		if got := countPresent(tc.table, tc.id); got != tc.want {
+			t.Fatalf("after purge %s %s count=%d want=%d", tc.table, tc.id, got, tc.want)
+		}
+	}
+
+	// Run multiple workers concurrently through the periodic cleanup path.
+	workerExpiredCh := mkChallenge("worker-expired", time.Now().Add(-time.Minute), ownerID)
+	workerExpiredSe := mkSession("worker-expired", time.Now().Add(-time.Minute), ownerID)
+	blobs, err := storage.NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	w1 := jobs.NewWorker(store, blobs, t.TempDir(), nil)
+	w2 := jobs.NewWorker(store, blobs, t.TempDir(), nil)
+	var wg sync.WaitGroup
+	for _, w := range []*jobs.Worker{w1, w2} {
+		wg.Add(1)
+		go func(w *jobs.Worker) {
+			defer wg.Done()
+			w.CleanupOnce(ctx)
+		}(w)
+	}
+	wg.Wait()
+	for _, tc := range []struct {
+		table, id string
+		want      int
+	}{
+		{"auth_challenges", workerExpiredCh, 0},
+		{"auth_challenges", activeCh, 1},
+		{"sessions", workerExpiredSe, 0},
+		{"sessions", activeOwnerSe, 1},
+		{"sessions", activeOtherSe, 1},
+	} {
+		if got := countPresent(tc.table, tc.id); got != tc.want {
+			t.Fatalf("after concurrent cleanup %s %s count=%d want=%d", tc.table, tc.id, got, tc.want)
+		}
+	}
 }
