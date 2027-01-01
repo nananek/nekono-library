@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/nananek/nekono-library/server/internal/model"
 	"github.com/nananek/nekono-library/server/internal/search"
@@ -52,6 +53,24 @@ func getOrCreateFolderPathTx(ctx context.Context, tx pgx.Tx, folderPath string) 
 	return last, nil
 }
 
+var (
+	ErrFolderExists   = errors.New("folder already exists")
+	ErrFolderNotFound = errors.New("folder not found")
+)
+
+func isPgErrorCode(err error, code string) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == code
+}
+
+func isUniqueViolation(err error) bool {
+	return isPgErrorCode(err, "23505")
+}
+
+func isForeignKeyViolation(err error) bool {
+	return isPgErrorCode(err, "23503")
+}
+
 func (s *Store) ListFolders(ctx context.Context) ([]model.Folder, error) {
 	rows, err := s.pool.Query(ctx, `SELECT id::text, parent_id::text, name, sort_key FROM folders ORDER BY sort_key, name, id`)
 	if err != nil {
@@ -78,6 +97,12 @@ func (s *Store) CreateFolder(ctx context.Context, parentID *string, name string)
 	_, err := s.pool.Exec(ctx, `INSERT INTO folders(id, parent_id, name, sort_key) VALUES($1::uuid, $2::uuid, $3, $4)`,
 		f.ID, parentID, f.Name, f.SortKey)
 	if err != nil {
+		if isUniqueViolation(err) {
+			return model.Folder{}, ErrFolderExists
+		}
+		if isForeignKeyViolation(err) {
+			return model.Folder{}, ErrFolderNotFound
+		}
 		return model.Folder{}, err
 	}
 	return f, nil
@@ -89,6 +114,13 @@ func (s *Store) UpdateFolder(ctx context.Context, id string, name *string, paren
 		return err
 	}
 	defer tx.Rollback(ctx)
+	var exists bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM folders WHERE id=$1::uuid)`, id).Scan(&exists); err != nil {
+		return err
+	}
+	if !exists {
+		return ErrNotFound
+	}
 	if parentSet && parentID != nil {
 		if *parentID == id {
 			return errors.New("folder cannot be its own parent")
@@ -111,14 +143,23 @@ func (s *Store) UpdateFolder(ctx context.Context, id string, name *string, paren
 		if nameVal == "" {
 			return errors.New("folder name is required")
 		}
-		_, err = tx.Exec(ctx, `UPDATE folders SET name=$2, sort_key=$2 WHERE id=$1::uuid`, id, nameVal)
+		tag, err := tx.Exec(ctx, `UPDATE folders SET name=$2, sort_key=$2 WHERE id=$1::uuid`, id, nameVal)
 		if err != nil {
+			if isUniqueViolation(err) {
+				return ErrFolderExists
+			}
 			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrNotFound
 		}
 	}
 	if parentSet {
 		tag, err := tx.Exec(ctx, `UPDATE folders SET parent_id=$2::uuid WHERE id=$1::uuid`, id, parentID)
 		if err != nil {
+			if isForeignKeyViolation(err) {
+				return ErrFolderNotFound
+			}
 			return err
 		}
 		if tag.RowsAffected() == 0 {
@@ -680,6 +721,9 @@ func (s *Store) UpdateBook(ctx context.Context, id string, title, author *string
 	if folderSet {
 		tag, err := tx.Exec(ctx, `UPDATE books SET folder_id=$2::uuid, updated_at=now() WHERE id=$1::uuid AND deleted_at IS NULL`, id, folderID)
 		if err != nil {
+			if isForeignKeyViolation(err) {
+				return ErrFolderNotFound
+			}
 			return err
 		}
 		if tag.RowsAffected() == 0 {

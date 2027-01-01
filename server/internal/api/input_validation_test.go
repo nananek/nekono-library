@@ -1,0 +1,147 @@
+package api
+
+import (
+	"context"
+	"net/http"
+	"testing"
+
+	"github.com/google/uuid"
+
+	"github.com/nananek/nekono-library/server/internal/db"
+	"github.com/nananek/nekono-library/server/internal/model"
+	"github.com/nananek/nekono-library/server/internal/search"
+)
+
+func TestInvalidUUIDPathReturnsNotFound(t *testing.T) {
+	e := newTestEnv(t)
+	cookie := e.login(t)
+	cases := []struct {
+		method string
+		path   string
+		body   any
+	}{
+		{"GET", "/api/v1/books/not-a-uuid", nil},
+		{"PATCH", "/api/v1/books/not-a-uuid", map[string]any{"title": "x"}},
+		{"DELETE", "/api/v1/books/not-a-uuid", nil},
+		{"GET", "/api/v1/books/not-a-uuid/pages/1", nil},
+		{"GET", "/api/v1/books/not-a-uuid/pages/1/image", nil},
+		{"GET", "/api/v1/books/not-a-uuid/outline", nil},
+		{"POST", "/api/v1/books/not-a-uuid/assets", nil},
+		{"POST", "/api/v1/books/not-a-uuid/ops", map[string]any{"op_id": "x"}},
+		{"GET", "/api/v1/books/not-a-uuid/changes", nil},
+		{"POST", "/api/v1/books/not-a-uuid/exports", map[string]any{"annotations": true}},
+		{"GET", "/api/v1/jobs/not-a-uuid", nil},
+		{"GET", "/api/v1/exports/not-a-uuid/file", nil},
+		{"DELETE", "/api/v1/auth/sessions/not-a-uuid", nil},
+		{"DELETE", "/api/v1/auth/passkeys/not-a-uuid", nil},
+		{"PATCH", "/api/v1/folders/not-a-uuid", map[string]any{"name": "x"}},
+		{"DELETE", "/api/v1/folders/not-a-uuid", nil},
+	}
+	for _, tc := range cases {
+		rr := e.request(t, tc.method, tc.path, tc.body, cookie)
+		if rr.Code != http.StatusNotFound {
+			t.Errorf("%s %s status=%d body=%s want 404", tc.method, tc.path, rr.Code, rr.Body.String())
+			continue
+		}
+		errObj, ok := decodeBody(t, rr)["error"].(map[string]any)
+		if !ok || errObj["code"] != "not_found" {
+			t.Errorf("%s %s error=%v want not_found", tc.method, tc.path, errObj)
+		}
+	}
+}
+
+func TestInvalidUUIDQueryAndBodyReturnBadRequest(t *testing.T) {
+	e := newTestEnv(t)
+	cookie := e.login(t)
+	for _, path := range []string{
+		"/api/v1/books?folder=not-a-uuid",
+		"/api/v1/search?q=hello&folder=not-a-uuid",
+		"/api/v1/search?q=hello&doc_id=not-a-uuid",
+		"/api/v1/search?q=hello&book_id=not-a-uuid",
+	} {
+		rr := e.request(t, "GET", path, nil, cookie)
+		if rr.Code != http.StatusBadRequest {
+			t.Errorf("GET %s status=%d body=%s want 400", path, rr.Code, rr.Body.String())
+			continue
+		}
+		errObj := decodeBody(t, rr)["error"].(map[string]any)
+		if errObj["code"] != "invalid_request" {
+			t.Errorf("GET %s error=%v want invalid_request", path, errObj)
+		}
+	}
+	if e.store.lastList != nil {
+		t.Fatalf("invalid folder query reached store: %v", e.store.lastList)
+	}
+	if e.searcher.got != (search.Query{}) {
+		t.Fatalf("invalid search query reached searcher: %+v", e.searcher.got)
+	}
+
+	bookID := uuid.NewString()
+	e.store.bookByID[bookID] = model.Book{ID: bookID, Title: "Book", SourceKind: "pdf"}
+	bodyCases := []struct {
+		method string
+		path   string
+		body   any
+	}{
+		{"POST", "/api/v1/folders", map[string]any{"name": "child", "parent_id": "not-a-uuid"}},
+		{"PATCH", "/api/v1/folders/" + uuid.NewString(), map[string]any{"parent_id": "not-a-uuid"}},
+		{"PATCH", "/api/v1/books/" + bookID, map[string]any{"folder_id": "not-a-uuid"}},
+	}
+	for _, tc := range bodyCases {
+		rr := e.request(t, tc.method, tc.path, tc.body, cookie)
+		if rr.Code != http.StatusBadRequest {
+			t.Errorf("%s %s status=%d body=%s want 400", tc.method, tc.path, rr.Code, rr.Body.String())
+			continue
+		}
+		errObj := decodeBody(t, rr)["error"].(map[string]any)
+		if errObj["code"] != "invalid_request" {
+			t.Errorf("%s %s error=%v want invalid_request", tc.method, tc.path, errObj)
+		}
+	}
+}
+
+func TestCreateFolderDuplicateReturnsConflict(t *testing.T) {
+	e := newTestEnv(t)
+	cookie := e.login(t)
+	e.srv.store = failingStore{Store: e.srv.store, createFolderErr: db.ErrFolderExists}
+	rr := e.request(t, "POST", "/api/v1/folders", map[string]any{"name": "dup"}, cookie)
+	if rr.Code != http.StatusConflict {
+		t.Fatalf("duplicate folder status=%d body=%s want 409", rr.Code, rr.Body.String())
+	}
+	errObj := decodeBody(t, rr)["error"].(map[string]any)
+	if errObj["code"] != "folder_exists" || errObj["message"] != "folder already exists" {
+		t.Fatalf("duplicate folder error=%v", errObj)
+	}
+}
+
+type failingFolderStore struct {
+	Store
+	updateErr error
+}
+
+func (s failingFolderStore) UpdateFolder(context.Context, string, *string, bool, *string) error {
+	return s.updateErr
+}
+
+func TestUpdateFolderErrors(t *testing.T) {
+	e := newTestEnv(t)
+	cookie := e.login(t)
+	for _, tc := range []struct {
+		err    error
+		status int
+		code   string
+	}{
+		{db.ErrNotFound, http.StatusNotFound, "not_found"},
+		{db.ErrFolderExists, http.StatusConflict, "folder_exists"},
+	} {
+		e.srv.store = failingFolderStore{Store: e.store, updateErr: tc.err}
+		rr := e.request(t, "PATCH", "/api/v1/folders/"+uuid.NewString(), map[string]any{"name": "x"}, cookie)
+		if rr.Code != tc.status {
+			t.Errorf("err=%v status=%d body=%s want %d", tc.err, rr.Code, rr.Body.String(), tc.status)
+			continue
+		}
+		if errObj := decodeBody(t, rr)["error"].(map[string]any); errObj["code"] != tc.code {
+			t.Errorf("err=%v code=%v want %s", tc.err, errObj["code"], tc.code)
+		}
+	}
+}

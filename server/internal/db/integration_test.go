@@ -233,6 +233,13 @@ func TestIntegrationStoreAuthImportAndSearch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := store.CreateFolder(ctx, nil, "親"); !errors.Is(err, db.ErrFolderExists) {
+		t.Fatalf("duplicate folder err=%v want ErrFolderExists", err)
+	}
+	missingFolderName := "存在しない"
+	if err := store.UpdateFolder(ctx, uuid.NewString(), &missingFolderName, false, nil); !errors.Is(err, db.ErrNotFound) {
+		t.Fatalf("update missing folder err=%v want ErrNotFound", err)
+	}
 	child, err := store.CreateFolder(ctx, &root.ID, "子")
 	if err != nil {
 		t.Fatal(err)

@@ -1514,7 +1514,9 @@ func TestLibraryEndpoints(t *testing.T) {
 	book := model.Book{ID: bookID, Title: "Book", Author: "A", SourceKind: "pdf", PageCount: 2, Tags: []string{"t1"}}
 	e.store.bookByID[bookID] = book
 	e.store.books = []model.Book{book}
-	e.store.folders = []model.Folder{{ID: "f1", Name: "Root"}, {ID: "f2", ParentID: strptr("f1"), Name: "Child"}}
+	folder1 := uuid.NewString()
+	folder2 := uuid.NewString()
+	e.store.folders = []model.Folder{{ID: folder1, Name: "Root"}, {ID: folder2, ParentID: strptr(folder1), Name: "Child"}}
 	e.store.tags = []map[string]any{{"id": "t1", "name": "tag1", "count": 1}}
 	page := model.Page{BookID: bookID, Idx: 0, WidthPt: 200, HeightPt: 300, Text: "hello", TextSource: "pdf", TextRevision: 1,
 		BgRef: json.RawMessage(`{"kind":"image","object_key":"assets/abc"}`), Words: []model.Word{{Off: 0, Len: 5, X: 1, Y: 2, W: 3, H: 4}}}
@@ -1522,11 +1524,11 @@ func TestLibraryEndpoints(t *testing.T) {
 	e.store.elements[bookID] = map[int][]json.RawMessage{0: {json.RawMessage(`{"id":"e1","type":"stroke"}`)}}
 	e.store.outlines[bookID] = []model.OutlineNode{{ID: "n1", Title: "Chapter", PageIdx: 0, Children: []model.OutlineNode{{ID: "n2", Title: "Section", PageIdx: 1}}}}
 
-	rr := e.request(t, "GET", "/api/v1/books?folder=f1&tag=tag1&q=hello&limit=5", nil, cookie)
+	rr := e.request(t, "GET", "/api/v1/books?folder="+folder1+"&tag=tag1&q=hello&limit=5", nil, cookie)
 	if rr.Code != 200 {
 		t.Fatalf("books status=%d body=%s", rr.Code, rr.Body.String())
 	}
-	if e.store.lastList["folder"] != "f1" || e.store.lastList["tag"] != "tag1" || e.store.lastList["q"] != "hello" || e.store.lastList["limit"] != "5" {
+	if e.store.lastList["folder"] != folder1 || e.store.lastList["tag"] != "tag1" || e.store.lastList["q"] != "hello" || e.store.lastList["limit"] != "5" {
 		t.Fatalf("list args=%v", e.store.lastList)
 	}
 	rr = e.request(t, "GET", "/api/v1/books/"+bookID, nil, cookie)
@@ -1645,7 +1647,7 @@ func TestLibraryEndpoints(t *testing.T) {
 	}
 	// Search.
 	e.searcher.hits = []model.Hit{{BookID: bookID, BookTitle: "Book", Page: 1, Text: "hello", Snippet: "hello", MatchOffset: 0, MatchLen: 5, ViewerURL: model.ViewerURL(bookID, 1)}}
-	rr = e.request(t, "GET", "/api/v1/search?q=hello&folder=f1&tag=tag1&doc_id="+bookID+"&limit=7", nil, cookie)
+	rr = e.request(t, "GET", "/api/v1/search?q=hello&folder="+folder1+"&tag=tag1&doc_id="+bookID+"&limit=7", nil, cookie)
 	searchBody := decodeBody(t, rr)
 	if rr.Code != 200 || len(searchBody["hits"].([]any)) != 1 {
 		t.Fatalf("search status=%d body=%s", rr.Code, rr.Body.String())
@@ -1654,7 +1656,7 @@ func TestLibraryEndpoints(t *testing.T) {
 	if hit["page"].(float64) != 1 || hit["viewer_url"] != "#/doc/"+bookID+"/1" {
 		t.Fatalf("search hit page/viewer_url=%v", hit)
 	}
-	if e.searcher.got.Query != "hello" || e.searcher.got.Folder != "f1" || e.searcher.got.Tag != "tag1" || e.searcher.got.BookID != bookID || e.searcher.got.Limit != 7 {
+	if e.searcher.got.Query != "hello" || e.searcher.got.Folder != folder1 || e.searcher.got.Tag != "tag1" || e.searcher.got.BookID != bookID || e.searcher.got.Limit != 7 {
 		t.Fatalf("search query=%+v", e.searcher.got)
 	}
 	// Delete book.

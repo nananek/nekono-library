@@ -224,9 +224,8 @@ func parseOp(raw json.RawMessage) (model.OpInput, error) {
 }
 
 func (s *Server) handlePostOps(w http.ResponseWriter, r *http.Request, _ model.Session) {
-	bookID := r.PathValue("id")
-	if _, err := uuid.Parse(bookID); err != nil {
-		writeError(w, http.StatusNotFound, "not_found", "book not found")
+	bookID, ok := requirePathUUID(w, r, "book not found")
+	if !ok {
 		return
 	}
 	if _, ok := s.requireActiveBook(w, r); !ok {
@@ -267,9 +266,8 @@ func (s *Server) handlePostOps(w http.ResponseWriter, r *http.Request, _ model.S
 }
 
 func (s *Server) handleGetChanges(w http.ResponseWriter, r *http.Request, _ model.Session) {
-	bookID := r.PathValue("id")
-	if _, err := uuid.Parse(bookID); err != nil {
-		writeError(w, http.StatusNotFound, "not_found", "book not found")
+	bookID, ok := requirePathUUID(w, r, "book not found")
+	if !ok {
 		return
 	}
 	if _, ok := s.requireActiveBook(w, r); !ok {

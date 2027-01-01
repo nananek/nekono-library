@@ -161,7 +161,7 @@ Web/PWA はファイル選択・ドラッグ＆ドロップからメタデータ
 
 ## 8. API と MCP の概要
 
-REST は `/api/v1` 配下、MCP は `/mcp`（Streamable HTTP）です。エラーは `{"error": {"code", "message"}}` に統一します。URL・API パス・公開 JSON・検索結果・MCP ツールのページ番号は1始まりです。内部の DB `pages.idx` と Go/JS の配列 index は0始まりで、変換は Go の `internal/model` にある `PageIndex` / `PageNumber` と `PageNumberFromIndex` / `PageIndexFromNumber`、JS の `pageNumberFromIndex` / `pageIndexFromNumber` / `viewerDocHash` に集約します。
+REST は `/api/v1` 配下、MCP は `/mcp`（Streamable HTTP）です。エラーは `{"error": {"code", "message"}}` に統一します。パス・クエリ・本文の ID は入口で UUID として検証し、不正なパス ID は `404 not_found`、不正なクエリ・本文 ID は `400 invalid_request` を返して DB の uuid キャストへ到達させません。存在しないフォルダへの `PATCH /folders/{id}` や存在しない親・参照先フォルダは `404 not_found`、同じ親に同名のフォルダを作成・改名する操作は `409 folder_exists` にします。URL・API パス・公開 JSON・検索結果・MCP ツールのページ番号は1始まりです。内部の DB `pages.idx` と Go/JS の配列 index は0始まりで、変換は Go の `internal/model` にある `PageIndex` / `PageNumber` と `PageNumberFromIndex` / `PageIndexFromNumber`、JS の `pageNumberFromIndex` / `pageIndexFromNumber` / `viewerDocHash` に集約します。
 
 | 領域 | 主な API |
 |---|---|
