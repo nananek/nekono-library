@@ -29,7 +29,7 @@
 
 `.goodnotes` 取り込みで保存した `elements` は、そのまま注釈付き PDF 書き出しの入力になります。ストロークは `pen` / `marker` の種別・色（`color[3]` が 1 未満なら marker）・幅・点列、テキストボックスは field 8 の RTF または field 21/32 由来の `text`・`frame`・`font`（sans/serif/rounded）・`font_size`（PDF pt）・`color`・`align`、画像は `attachment` の sha256 と `frame` を使います。書き出しはページ順と要素順を保ち、背景のページ画像の上にベクターで重ねます。
 
-`.goodnotes` への書き戻しは行いません。リポジトリには小さな固定 fixture（`server/internal/importer/testdata/` の `goodnotes-*.goodnotes` と書き出し PDF）を同梱し、通常のテストで構造と寸法を検証します。外部公開できない実サンプルの `.goodnotes` と、GoodNotes から注釈付きで書き出した PDF の比較はリポジトリにファイルを置かず、`KEISO_GOODNOTES` と `KEISO_PDF` を指定した `go test ./internal/jobs -run TestRealSampleAnnotatedExportCompare -v` で行います。同一 DPI でラスタライズし、ページ数・ページ寸法・注釈領域の位置/色/太さ/文字を許容閾値で比較します。詳細は `README.md` のテスト節と `docs/design.md` の「PDF 書き出し」を参照してください。
+`.goodnotes` への書き戻しは行いません。リポジトリには小さな固定 fixture（`server/internal/importer/testdata/` の `goodnotes-*.goodnotes` と書き出し PDF）を同梱し、通常のテストで構造と寸法を検証します。
 
 ## 2. スキャン本 ZIP
 

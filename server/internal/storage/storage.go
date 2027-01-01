@@ -49,6 +49,24 @@ func ValidateKey(key string) error {
 	return nil
 }
 
-func AssetKey(sha string) string       { return "assets/" + sha }
-func ExportKey(jobID string) string    { return "exports/" + jobID + ".pdf" }
-func UploadKey(uploadID string) string { return "uploads/" + uploadID }
+func AssetKey(sha string) string                   { return "assets/" + sha }
+func ExportKey(jobID string) string                { return "exports/" + jobID + ".pdf" }
+func UploadKey(uploadID string) string             { return "uploads/" + uploadID }
+func UploadVersionKey(uploadID, ver string) string { return "uploads/" + uploadID + ".v-" + ver }
+func UploadFinalKey(uploadID string) string        { return "uploads/" + uploadID + ".v-final" }
+
+// IsMissingMultipartUpload reports whether an abort error means the
+// multipart upload no longer exists, which is equivalent to a successful
+// idempotent abort.
+func IsMissingMultipartUpload(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrNotFound) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "nosuchupload") || strings.Contains(msg, "no such upload") ||
+		strings.Contains(msg, "notfound") || strings.Contains(msg, "not found") ||
+		strings.Contains(msg, "nosuchkey") || strings.Contains(msg, "404")
+}

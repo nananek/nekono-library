@@ -23,6 +23,7 @@ var ErrNotFound = errors.New("not found")
 
 type Store struct {
 	pool *pgxpool.Pool
+	dsn  string
 }
 
 func Open(ctx context.Context, dsn string) (*Store, error) {
@@ -38,7 +39,7 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 		pool.Close()
 		return nil, err
 	}
-	return &Store{pool: pool}, nil
+	return &Store{pool: pool, dsn: dsn}, nil
 }
 
 func (s *Store) Close()              { s.pool.Close() }
