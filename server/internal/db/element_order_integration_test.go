@@ -31,6 +31,15 @@ func TestIntegrationElementRenderOrder(t *testing.T) {
 	if err := store.Migrate(ctx); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
+	lockConn, err := store.Pool().Acquire(ctx)
+	if err != nil {
+		t.Fatalf("acquire lock conn: %v", err)
+	}
+	defer lockConn.Release()
+	if _, err := lockConn.Exec(ctx, `SELECT pg_advisory_lock(4242424242)`); err != nil {
+		t.Fatalf("advisory lock: %v", err)
+	}
+	defer lockConn.Exec(context.Background(), `SELECT pg_advisory_unlock(4242424242)`)
 
 	const (
 		markerID = "dfaf6424-8c83-5c6b-9d27-361562adb955"

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -24,6 +25,9 @@ var ErrNotFound = errors.New("not found")
 type Store struct {
 	pool *pgxpool.Pool
 	dsn  string
+
+	jobLocksMu sync.Mutex
+	jobLocks   map[string]*pgx.Conn
 }
 
 func Open(ctx context.Context, dsn string) (*Store, error) {
@@ -42,7 +46,21 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 	return &Store{pool: pool, dsn: dsn}, nil
 }
 
-func (s *Store) Close()              { s.pool.Close() }
+func (s *Store) Close() {
+	s.jobLocksMu.Lock()
+	locks := s.jobLocks
+	s.jobLocks = nil
+	s.jobLocksMu.Unlock()
+	if len(locks) > 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		for id, conn := range locks {
+			_, _ = conn.Exec(ctx, `SELECT pg_advisory_unlock(hashtextextended($1, 0))`, "job:"+id)
+			_ = conn.Close(context.Background())
+		}
+		cancel()
+	}
+	s.pool.Close()
+}
 func (s *Store) Pool() *pgxpool.Pool { return s.pool }
 
 const migrationAdvisoryLock int64 = 4242424243

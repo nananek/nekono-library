@@ -40,6 +40,14 @@ func NewWorker(store *db.Store, blobs storage.BlobStore, cacheDir string, hub *e
 
 const uploadImportGrace = 24 * time.Hour
 
+func expiredUploadState(state string) bool {
+	switch state {
+	case "open", "expired", "finalizing", "completing":
+		return true
+	}
+	return false
+}
+
 func (w *Worker) Start(ctx context.Context) {
 	if err := os.MkdirAll(filepath.Join(w.CacheDir, "tmp"), 0o755); err != nil {
 		log.Printf("worker: mkdir cache: %q", err)
@@ -91,6 +99,7 @@ func (w *Worker) RunOnce(ctx context.Context) (bool, error) {
 	if job == nil {
 		return false, nil
 	}
+	defer w.Store.ReleaseJobLock(job.ID)
 	w.publish(job.ID, "running", 0, nil, "")
 	state := "done"
 	errMsg := ""
@@ -518,7 +527,7 @@ func (w *Worker) CleanupOnce(ctx context.Context) {
 				continue
 			}
 			up, getErr := w.Store.GetUpload(ctx, listed.ID)
-			if getErr == nil && up.State != "completed" && up.State != "aborted" && time.Now().After(up.ExpiresAt) {
+			if getErr == nil && expiredUploadState(up.State) && time.Now().After(up.ExpiresAt) {
 				if _, removeErr := w.Store.RemoveUpload(ctx, up.ID); removeErr != nil && !errors.Is(removeErr, db.ErrNotFound) {
 					log.Printf("worker: remove expired upload %s: %q", up.ID, removeErr)
 				}

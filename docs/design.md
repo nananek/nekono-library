@@ -48,7 +48,7 @@ nekono-library は、PDF・GoodNotes 6（`.goodnotes`）・スキャン本 ZIP �
 
 - コンテナは `app`、`db`、`storage`、`tailscale`、`redirect-https` です。`app`・`db`・`storage` は `network_mode: none` で、共有ボリューム上の UDS だけを使います。`redirect-https` は `tailscale` のネットワーク名前空間を共有し、HTTP 80 を HTTPS へリダイレクトします。
 - `app` は HTTP/1.1 の JSON REST、Server-Sent Events（進捗・承認状態）、バイナリ配信を提供します。gRPC と WebSocket は使いません。
-- ジョブワーカーは `app` 内の goroutine が `jobs` 表を `FOR UPDATE SKIP LOCKED` で取得して処理します。負荷が増えた場合は別コンテナへ分離できます。起動時に `running` ジョブを `pending` へ戻す `RecoverJobs` は、`WorkerCount` に関係なくプロセス開始時に1回だけ実行し、各 worker の `Start` からは呼びません。
+- ジョブワーカーは `app` 内の goroutine が `jobs` 表を `FOR UPDATE SKIP LOCKED` で取得して処理します。負荷が増えた場合は別コンテナへ分離できます。処理中のジョブは worker が専用接続の advisory lock を保持し、`RecoverJobs` は `running` ジョブごとにロックが取得できるか確認して、処理者が落ちてロックが解放されたジョブだけを `pending` へ戻します。別プロセスの生きた worker が処理中のジョブは戻しません。`RecoverJobs` の呼び出しは `WorkerCount` に関係なくプロセス開始時に1回だけで、各 worker の `Start` からは呼びません。
 - ページ画像 API は保存済み画像を要求幅の JPEG に縮小して `app-cache/pages` と `app-cache/thumbs` に置きます。返すのは背景画像だけで、注釈はクライアントが重ねます。常設の PDF キャッシュは持ちません。ページ画像のリサイズは `GOMAXPROCS` の半分（最低1）の同時実行に制限し、枠待ちの間も `r.Context().Err()` を確認して、切断済みの要求は描画せずに返します。クライアント切断時は `r.Context().Err()` を描画前・画像読込後・描画後・キャッシュ書き込み前に確認し、キャンセルされた要求ではキャッシュを書きません。高画質ページのキャッシュはページ表示が安定した取得からだけ生成します。
 - 技術選定: Go、`pgx/v5`、PGroonga、VersityGW、組み込み SQL マイグレーション。PDF 処理は `pdfcpu`（構造・目次・抽出・結合・画像からの PDF 生成）、`ledongthuc/pdf`（座標付きテキスト）、`go-fitz`/MuPDF（ページ描画）を使います。画像処理は Go 標準の `image` と `golang.org/x/image` を使います。
 - ライセンスは AGPL-3.0 です。VersityGW と PGroonga は独立コンテナの別プログラムです。

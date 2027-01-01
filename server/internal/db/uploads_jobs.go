@@ -996,11 +996,22 @@ func (s *Store) GetJob(ctx context.Context, id string) (model.Job, error) {
 }
 
 func (s *Store) ClaimJob(ctx context.Context) (*model.Job, error) {
-	tx, err := s.pool.Begin(ctx)
+	conn, err := pgx.Connect(ctx, s.dsn)
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback(ctx)
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		_ = conn.Close(context.Background())
+		return nil, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback(context.Background())
+			_ = conn.Close(context.Background())
+		}
+	}()
 	row := tx.QueryRow(ctx, `SELECT `+jobCols+` FROM jobs WHERE state='pending'
 		ORDER BY created_at ASC FOR UPDATE SKIP LOCKED LIMIT 1`)
 	j, err := scanJob(row)
@@ -1010,19 +1021,95 @@ func (s *Store) ClaimJob(ctx context.Context) (*model.Job, error) {
 	if err != nil {
 		return nil, err
 	}
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_lock(hashtextextended($1, 0))`, "job:"+j.ID); err != nil {
+		return nil, err
+	}
 	if _, err := tx.Exec(ctx, `UPDATE jobs SET state='running', started_at=now() WHERE id=$1::uuid`, j.ID); err != nil {
 		return nil, err
 	}
-	j.State = "running"
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
+	committed = true
+	s.registerJobLock(j.ID, conn)
+	j.State = "running"
 	return &j, nil
 }
 
+func (s *Store) registerJobLock(jobID string, conn *pgx.Conn) {
+	s.jobLocksMu.Lock()
+	if s.jobLocks == nil {
+		s.jobLocks = map[string]*pgx.Conn{}
+	}
+	old := s.jobLocks[jobID]
+	s.jobLocks[jobID] = conn
+	s.jobLocksMu.Unlock()
+	if old != nil && old != conn {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, _ = old.Exec(ctx, `SELECT pg_advisory_unlock(hashtextextended($1, 0))`, "job:"+jobID)
+		cancel()
+		_ = old.Close(context.Background())
+	}
+}
+
+// ReleaseJobLock releases the session advisory lock held while this process
+// processes a job. Closing a crashed worker's connection releases it as well.
+func (s *Store) ReleaseJobLock(jobID string) {
+	s.jobLocksMu.Lock()
+	conn := s.jobLocks[jobID]
+	delete(s.jobLocks, jobID)
+	s.jobLocksMu.Unlock()
+	if conn == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	_, _ = conn.Exec(ctx, `SELECT pg_advisory_unlock(hashtextextended($1, 0))`, "job:"+jobID)
+	cancel()
+	_ = conn.Close(context.Background())
+}
+
 func (s *Store) RecoverJobs(ctx context.Context) error {
-	_, err := s.pool.Exec(ctx, `UPDATE jobs SET state='pending', started_at=NULL WHERE state='running'`)
-	return err
+	rows, err := s.pool.Query(ctx, `SELECT id::text FROM jobs WHERE state='running'`)
+	if err != nil {
+		return err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, id := range ids {
+		conn, err := pgx.Connect(ctx, s.dsn)
+		if err != nil {
+			return err
+		}
+		key := "job:" + id
+		var acquired bool
+		if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock(hashtextextended($1, 0))`, key).Scan(&acquired); err != nil {
+			_ = conn.Close(context.Background())
+			return err
+		}
+		if acquired {
+			_, updateErr := conn.Exec(ctx, `UPDATE jobs SET state='pending', started_at=NULL WHERE id=$1::uuid AND state='running'`, id)
+			if updateErr != nil {
+				_ = conn.Close(context.Background())
+				return updateErr
+			}
+			unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_, _ = conn.Exec(unlockCtx, `SELECT pg_advisory_unlock(hashtextextended($1, 0))`, key)
+			cancel()
+		}
+		_ = conn.Close(context.Background())
+	}
+	return nil
 }
 
 func (s *Store) UpdateJobProgress(ctx context.Context, id string, progress int) error {
@@ -1031,6 +1118,7 @@ func (s *Store) UpdateJobProgress(ctx context.Context, id string, progress int) 
 }
 
 func (s *Store) FinishJob(ctx context.Context, id, state, errMsg string, result any) error {
+	defer s.ReleaseJobLock(id)
 	if state != "done" && state != "failed" {
 		return errors.New("invalid final job state")
 	}
