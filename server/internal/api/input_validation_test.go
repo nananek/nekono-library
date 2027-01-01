@@ -2,7 +2,10 @@ package api
 
 import (
 	"context"
+	"errors"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -30,6 +33,7 @@ func TestInvalidUUIDPathReturnsNotFound(t *testing.T) {
 		{"POST", "/api/v1/books/not-a-uuid/ops", map[string]any{"op_id": "x"}},
 		{"GET", "/api/v1/books/not-a-uuid/changes", nil},
 		{"POST", "/api/v1/books/not-a-uuid/exports", map[string]any{"annotations": true}},
+		{"POST", "/api/v1/books/not-a-uuid/exports", []byte("{bad")},
 		{"GET", "/api/v1/jobs/not-a-uuid", nil},
 		{"GET", "/api/v1/exports/not-a-uuid/file", nil},
 		{"DELETE", "/api/v1/auth/sessions/not-a-uuid", nil},
@@ -84,6 +88,9 @@ func TestInvalidUUIDQueryAndBodyReturnBadRequest(t *testing.T) {
 		body   any
 	}{
 		{"POST", "/api/v1/folders", map[string]any{"name": "child", "parent_id": "not-a-uuid"}},
+		{"POST", "/api/v1/folders", map[string]any{"name": "child", "parent_id": 123}},
+		{"POST", "/api/v1/folders", map[string]any{"name": "child", "parent_id": []any{"x"}}},
+		{"POST", "/api/v1/folders", map[string]any{"name": "child", "parent_id": map[string]any{"id": "x"}}},
 		{"PATCH", "/api/v1/folders/" + uuid.NewString(), map[string]any{"parent_id": "not-a-uuid"}},
 		{"PATCH", "/api/v1/books/" + bookID, map[string]any{"folder_id": "not-a-uuid"}},
 	}
@@ -143,5 +150,66 @@ func TestUpdateFolderErrors(t *testing.T) {
 		if errObj := decodeBody(t, rr)["error"].(map[string]any); errObj["code"] != tc.code {
 			t.Errorf("err=%v code=%v want %s", tc.err, errObj["code"], tc.code)
 		}
+	}
+}
+
+func TestDecodeUploadMetadataFolderID(t *testing.T) {
+	folderID := uuid.NewString()
+	req := httptest.NewRequest("POST", "/api/v1/uploads/x/complete", strings.NewReader(`{"folder_id":"urn:uuid:`+folderID+`"}`))
+	req.Header.Set("Content-Type", "application/json")
+	meta, err := decodeUploadMetadata(req)
+	if err != nil {
+		t.Fatalf("valid folder_id: %v", err)
+	}
+	if meta["folder_id"] != folderID {
+		t.Fatalf("folder_id=%v want %s", meta["folder_id"], folderID)
+	}
+	for _, body := range []string{
+		`{"folder_id":"not-a-uuid"}`,
+		`{"folder_id":123}`,
+		`{"folder_id":["x"]}`,
+		`{"folder_id":{"id":"x"}}`,
+	} {
+		req := httptest.NewRequest("POST", "/api/v1/uploads/x/complete", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		_, err := decodeUploadMetadata(req)
+		var ue *uploadError
+		if !errors.As(err, &ue) || ue.status != http.StatusBadRequest || ue.code != "invalid_request" {
+			t.Errorf("body=%s err=%v want 400 invalid_request", body, err)
+		}
+	}
+}
+
+func TestPasskeyVerifyChallengeIDValidation(t *testing.T) {
+	e := newTestEnv(t)
+	cookie := e.login(t)
+	for _, tc := range []struct {
+		path string
+		auth bool
+	}{
+		{"/api/v1/auth/passkeys/register/verify?challenge_id=not-a-uuid", true},
+		{"/api/v1/auth/passkeys/login/verify?challenge_id=not-a-uuid", false},
+	} {
+		c := ""
+		if tc.auth {
+			c = cookie
+		}
+		rr := e.request(t, "POST", tc.path, map[string]any{}, c)
+		if rr.Code != http.StatusBadRequest {
+			t.Errorf("%s status=%d body=%s want 400", tc.path, rr.Code, rr.Body.String())
+			continue
+		}
+		if errObj := decodeBody(t, rr)["error"].(map[string]any); errObj["code"] != "invalid_request" {
+			t.Errorf("%s error=%v want invalid_request", tc.path, errObj)
+		}
+	}
+	// Unknown but well-formed challenge IDs keep the existing auth failure codes.
+	rr := e.request(t, "POST", "/api/v1/auth/passkeys/register/verify?challenge_id="+uuid.NewString(), map[string]any{}, cookie)
+	if rr.Code != http.StatusBadRequest || decodeBody(t, rr)["error"].(map[string]any)["code"] != "registration_failed" {
+		t.Fatalf("unknown register challenge: %d %s", rr.Code, rr.Body.String())
+	}
+	rr = e.request(t, "POST", "/api/v1/auth/passkeys/login/verify?challenge_id="+uuid.NewString(), map[string]any{}, "")
+	if rr.Code != http.StatusUnauthorized || decodeBody(t, rr)["error"].(map[string]any)["code"] != "login_failed" {
+		t.Fatalf("unknown login challenge: %d %s", rr.Code, rr.Body.String())
 	}
 }

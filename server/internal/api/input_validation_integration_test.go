@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/nananek/nekono-library/server/internal/auth"
 	"github.com/nananek/nekono-library/server/internal/config"
 	"github.com/nananek/nekono-library/server/internal/db"
+	"github.com/nananek/nekono-library/server/internal/importer"
 	"github.com/nananek/nekono-library/server/internal/search"
 	"github.com/nananek/nekono-library/server/internal/storage"
 )
@@ -207,11 +209,16 @@ func TestIntegrationFolderPatchMissingAndDuplicateCreate(t *testing.T) {
 	expectFolderExists(create("alpha", nil), "duplicate root folder")
 	childID := createOK("beta", &rootID)
 	expectFolderExists(create("beta", &rootID), "duplicate child folder")
-	if otherID := createOK("beta", nil); otherID == rootID || otherID == childID {
+	otherID := createOK("beta", nil)
+	if otherID == rootID || otherID == childID {
 		t.Fatalf("same name under another parent should create a new folder: %s", otherID)
 	}
 	gammaID := createOK("gamma", &rootID)
 	expectFolderExists(e.do("PATCH", "/api/v1/folders/"+gammaID, map[string]any{"name": "beta"}), "rename folder to duplicate sibling")
+	sharedID := createOK("shared", &rootID)
+	createOK("shared", &otherID)
+	expectFolderExists(e.do("PATCH", "/api/v1/folders/"+sharedID, map[string]any{"parent_id": otherID}), "move folder to duplicate sibling")
+	expectFolderExists(e.do("PATCH", "/api/v1/folders/"+sharedID, map[string]any{"name": "shared", "parent_id": otherID}), "move+rename folder to duplicate sibling")
 
 	missing := uuid.NewString()
 	for _, body := range []map[string]any{
@@ -231,13 +238,170 @@ func TestIntegrationFolderPatchMissingAndDuplicateCreate(t *testing.T) {
 	if w := e.do("PATCH", "/api/v1/folders/"+gammaID, map[string]any{"name": "delta"}); w.Code != http.StatusOK {
 		t.Fatalf("rename existing folder status=%d body=%s want 200", w.Code, w.Body.String())
 	}
-	if w := e.do("POST", "/api/v1/folders", map[string]any{"name": "bad-parent", "parent_id": "not-a-uuid"}); w.Code != http.StatusBadRequest {
-		t.Fatalf("invalid parent_id status=%d body=%s want 400", w.Code, w.Body.String())
+	for _, parent := range []any{"not-a-uuid", 123, []any{"x"}, map[string]any{"id": "x"}} {
+		w := e.do("POST", "/api/v1/folders", map[string]any{"name": "bad-parent", "parent_id": parent})
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("invalid parent_id %v status=%d body=%s want 400", parent, w.Code, w.Body.String())
+		}
+		if errObj := decodeBody(t, w)["error"].(map[string]any); errObj["code"] != "invalid_request" {
+			t.Fatalf("invalid parent_id %v error=%v want invalid_request", parent, errObj)
+		}
 	}
 	if w := e.do("POST", "/api/v1/folders", map[string]any{"name": "missing-parent", "parent_id": uuid.NewString()}); w.Code != http.StatusNotFound {
 		t.Fatalf("missing parent_id status=%d body=%s want 404", w.Code, w.Body.String())
 	}
 	if w := e.do("PATCH", "/api/v1/folders/"+gammaID, map[string]any{"parent_id": uuid.NewString()}); w.Code != http.StatusNotFound {
 		t.Fatalf("PATCH missing parent_id status=%d body=%s want 404", w.Code, w.Body.String())
+	}
+}
+
+func TestIntegrationNonCanonicalUUIDPathForms(t *testing.T) {
+	e := newInputValidationIT(t)
+	seed := func(title, sha string) string {
+		t.Helper()
+		id, _, err := e.store.PersistImportedBook(context.Background(), db.ImportBookInput{Filename: title + ".zip"}, &importer.ParsedBook{
+			Title: title, SourceKind: "images",
+			Pages: []importer.ParsedPage{{
+				Idx: 0, WidthPt: 100, HeightPt: 100,
+				BgRef: map[string]any{"kind": "image", "object_key": "assets/missing"},
+			}},
+			Outline: []importer.OutlineInput{{Title: "Chapter", PageIdx: 0}},
+		}, sha)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	bookID := seed("Book One", "noncanonical-sha-one")
+	book2 := seed("Book Two", "noncanonical-sha-two")
+	forms := []struct{ label, path string }{
+		{"upper", strings.ToUpper(bookID)},
+		{"braced", "%7B" + bookID + "%7D"},
+		{"no-hyphen", strings.ReplaceAll(bookID, "-", "")},
+		{"urn", "urn:uuid:" + bookID},
+	}
+	for _, form := range forms {
+		if w := e.do("PATCH", "/api/v1/books/"+form.path, map[string]any{"title": "Title " + form.label}); w.Code != http.StatusOK {
+			t.Errorf("%s PATCH book status=%d body=%s", form.label, w.Code, w.Body.String())
+		}
+		if w := e.do("GET", "/api/v1/books/"+form.path+"/pages/1", nil); w.Code != http.StatusOK {
+			t.Errorf("%s GET page status=%d body=%s", form.label, w.Code, w.Body.String())
+		}
+		w := e.do("GET", "/api/v1/books/"+form.path+"/pages/1/image?w=64", nil)
+		if w.Code != http.StatusNotFound || decodeBody(t, w)["error"].(map[string]any)["code"] != "not_found" {
+			t.Errorf("%s GET page image status=%d body=%s want 404 not_found", form.label, w.Code, w.Body.String())
+		}
+		if w := e.do("GET", "/api/v1/books/"+form.path+"/outline", nil); w.Code != http.StatusOK {
+			t.Errorf("%s GET outline status=%d body=%s", form.label, w.Code, w.Body.String())
+		}
+		if w := e.do("POST", "/api/v1/books/"+form.path+"/assets", testPNGAsset); w.Code != http.StatusCreated {
+			t.Errorf("%s POST asset status=%d body=%s", form.label, w.Code, w.Body.String())
+		}
+		w = e.do("POST", "/api/v1/books/"+form.path+"/exports", map[string]any{"annotations": false})
+		if w.Code != http.StatusAccepted {
+			t.Errorf("%s POST export status=%d body=%s", form.label, w.Code, w.Body.String())
+			continue
+		}
+		jobID := decodeBody(t, w)["job_id"].(string)
+		job, err := e.store.GetJob(context.Background(), jobID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		args, _ := job.Args.(map[string]any)
+		if args["book_id"] != bookID {
+			t.Errorf("%s export job book_id=%v want %s", form.label, args["book_id"], bookID)
+		}
+	}
+	if w := e.do("DELETE", "/api/v1/books/urn:uuid:"+book2, nil); w.Code != http.StatusNoContent {
+		t.Fatalf("DELETE book with URN UUID status=%d body=%s", w.Code, w.Body.String())
+	}
+	// A valid path with malformed JSON still returns invalid_json.
+	w := e.do("POST", "/api/v1/books/"+bookID+"/exports", []byte("{bad"))
+	if w.Code != http.StatusBadRequest || decodeBody(t, w)["error"].(map[string]any)["code"] != "invalid_json" {
+		t.Fatalf("export malformed body status=%d body=%s want 400 invalid_json", w.Code, w.Body.String())
+	}
+}
+
+func TestIntegrationUploadCompleteFolderIDValidation(t *testing.T) {
+	e := newInputValidationIT(t)
+	newUpload := func(t *testing.T) string {
+		t.Helper()
+		w := e.do("POST", "/api/v1/uploads", map[string]any{"filename": "meta.pdf", "size": 1})
+		if w.Code != http.StatusCreated {
+			t.Fatalf("create upload status=%d body=%s", w.Code, w.Body.String())
+		}
+		id := decodeBody(t, w)["upload_id"].(string)
+		if w := e.do("PUT", "/api/v1/uploads/"+id+"?offset=0", []byte("x")); w.Code != http.StatusOK {
+			t.Fatalf("put upload status=%d body=%s", w.Code, w.Body.String())
+		}
+		return id
+	}
+	expectRejected := func(t *testing.T, body any, wantStatus int, wantCode string) {
+		t.Helper()
+		id := newUpload(t)
+		w := e.do("POST", "/api/v1/uploads/"+id+"/complete", body)
+		if w.Code != wantStatus {
+			t.Fatalf("complete %v status=%d body=%s want %d", body, w.Code, w.Body.String(), wantStatus)
+		}
+		if errObj := decodeBody(t, w)["error"].(map[string]any); errObj["code"] != wantCode {
+			t.Fatalf("complete %v error=%v want %s", body, errObj, wantCode)
+		}
+		u, err := e.store.GetUpload(context.Background(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if u.State != "open" {
+			t.Fatalf("complete %v advanced state to %s", body, u.State)
+		}
+	}
+	for _, body := range []map[string]any{
+		{"folder_id": "not-a-uuid"},
+		{"folder_id": 123},
+		{"folder_id": []any{"x"}},
+		{"folder_id": map[string]any{"id": "x"}},
+	} {
+		expectRejected(t, body, http.StatusBadRequest, "invalid_request")
+	}
+	expectRejected(t, map[string]any{"folder_id": uuid.NewString()}, http.StatusNotFound, "not_found")
+
+	w := e.do("POST", "/api/v1/folders", map[string]any{"name": "upload-folder"})
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create folder status=%d body=%s", w.Code, w.Body.String())
+	}
+	folderID := decodeBody(t, w)["id"].(string)
+	id := newUpload(t)
+	w = e.do("POST", "/api/v1/uploads/"+id+"/complete", map[string]any{"folder_id": "urn:uuid:" + folderID})
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("complete with URN folder_id status=%d body=%s", w.Code, w.Body.String())
+	}
+	u, err := e.store.GetUpload(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.Metadata["folder_id"] != folderID {
+		t.Fatalf("stored folder_id=%v want %s", u.Metadata["folder_id"], folderID)
+	}
+}
+
+func TestIntegrationPasskeyChallengeIDValidation(t *testing.T) {
+	e := newInputValidationIT(t)
+	for _, tc := range []struct {
+		path string
+	}{
+		{"/api/v1/auth/passkeys/register/verify?challenge_id=not-a-uuid"},
+		{"/api/v1/auth/passkeys/login/verify?challenge_id=not-a-uuid"},
+	} {
+		w := e.do("POST", tc.path, map[string]any{})
+		if w.Code != http.StatusBadRequest || decodeBody(t, w)["error"].(map[string]any)["code"] != "invalid_request" {
+			t.Errorf("%s status=%d body=%s want 400 invalid_request", tc.path, w.Code, w.Body.String())
+		}
+	}
+	w := e.do("POST", "/api/v1/auth/passkeys/register/verify?challenge_id="+uuid.NewString(), map[string]any{})
+	if w.Code != http.StatusBadRequest || decodeBody(t, w)["error"].(map[string]any)["code"] != "registration_failed" {
+		t.Fatalf("unknown register challenge status=%d body=%s want 400 registration_failed", w.Code, w.Body.String())
+	}
+	w = e.do("POST", "/api/v1/auth/passkeys/login/verify?challenge_id="+uuid.NewString(), map[string]any{})
+	if w.Code != http.StatusUnauthorized || decodeBody(t, w)["error"].(map[string]any)["code"] != "login_failed" {
+		t.Fatalf("unknown login challenge status=%d body=%s want 401 login_failed", w.Code, w.Body.String())
 	}
 }

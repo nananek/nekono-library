@@ -65,8 +65,8 @@ func validateAssetImage(data []byte) (contentType string, width, height int, err
 }
 
 func (s *Server) handleUploadBookAsset(w http.ResponseWriter, r *http.Request, _ model.Session) {
-	bookID := r.PathValue("id")
-	if _, ok := s.requireActiveBook(w, r); !ok {
+	_, bookID, ok := s.requireActiveBook(w, r)
+	if !ok {
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxAssetSize)
@@ -130,7 +130,7 @@ func (s *Server) handleUploadBookAsset(w http.ResponseWriter, r *http.Request, _
 }
 
 func (s *Server) handleGetBookAsset(w http.ResponseWriter, r *http.Request, _ model.Session) {
-	if _, ok := s.requireActiveBook(w, r); !ok {
+	if _, _, ok := s.requireActiveBook(w, r); !ok {
 		return
 	}
 	sha := strings.ToLower(r.PathValue("sha256"))

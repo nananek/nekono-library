@@ -228,7 +228,7 @@ func (s *Server) handlePostOps(w http.ResponseWriter, r *http.Request, _ model.S
 	if !ok {
 		return
 	}
-	if _, ok := s.requireActiveBook(w, r); !ok {
+	if _, _, ok := s.requireActiveBook(w, r); !ok {
 		return
 	}
 	ops, err := parseOpsRequest(r)
@@ -270,7 +270,7 @@ func (s *Server) handleGetChanges(w http.ResponseWriter, r *http.Request, _ mode
 	if !ok {
 		return
 	}
-	if _, ok := s.requireActiveBook(w, r); !ok {
+	if _, _, ok := s.requireActiveBook(w, r); !ok {
 		return
 	}
 	q := r.URL.Query()

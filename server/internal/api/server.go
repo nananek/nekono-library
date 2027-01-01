@@ -52,6 +52,7 @@ type Store interface {
 	LatestOpCursor(ctx context.Context, bookID string) (int64, error)
 	ListOutlines(ctx context.Context, bookID string) ([]model.OutlineNode, error)
 	ListFolders(ctx context.Context) ([]model.Folder, error)
+	FolderExists(ctx context.Context, id string) (bool, error)
 	CreateFolder(ctx context.Context, parentID *string, name string) (model.Folder, error)
 	UpdateFolder(ctx context.Context, id string, name *string, parentSet bool, parentID *string) error
 	DeleteFolder(ctx context.Context, id string, recursive bool) error
@@ -391,6 +392,12 @@ func (s *Server) handlePasskeyRegisterVerify(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusBadRequest, "invalid_request", "challenge_id required")
 		return
 	}
+	parsedChallengeID, ok := parseUUIDValue(challengeID)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid_request", "challenge_id must be a UUID")
+		return
+	}
+	challengeID = parsedChallengeID
 	label := r.URL.Query().Get("label")
 	pk, err := s.auth.FinishRegistration(r.Context(), challengeID, r, label)
 	if err != nil {
@@ -422,6 +429,12 @@ func (s *Server) handlePasskeyLoginVerify(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadRequest, "invalid_request", "challenge_id required")
 		return
 	}
+	parsedChallengeID, ok := parseUUIDValue(challengeID)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid_request", "challenge_id must be a UUID")
+		return
+	}
+	challengeID = parsedChallengeID
 	tok, _, err := s.auth.FinishLogin(r.Context(), challengeID, r, r.UserAgent())
 	if err != nil {
 		if errors.Is(err, auth.ErrRateLimited) {
@@ -530,25 +543,25 @@ func (s *Server) handleListBooks(w http.ResponseWriter, r *http.Request, _ model
 	writeJSON(w, http.StatusOK, map[string]any{"books": books})
 }
 
-func (s *Server) requireActiveBook(w http.ResponseWriter, r *http.Request) (model.Book, bool) {
+func (s *Server) requireActiveBook(w http.ResponseWriter, r *http.Request) (model.Book, string, bool) {
 	id, ok := requirePathUUID(w, r, "book not found")
 	if !ok {
-		return model.Book{}, false
+		return model.Book{}, "", false
 	}
 	b, err := s.store.GetBook(r.Context(), id)
 	if err != nil {
 		if errors.Is(err, db.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "not_found", "book not found")
-			return model.Book{}, false
+			return model.Book{}, "", false
 		}
 		writeInternalError(w, err)
-		return model.Book{}, false
+		return model.Book{}, "", false
 	}
-	return b, true
+	return b, id, true
 }
 
 func (s *Server) handleGetBook(w http.ResponseWriter, r *http.Request, _ model.Session) {
-	b, ok := s.requireActiveBook(w, r)
+	b, _, ok := s.requireActiveBook(w, r)
 	if !ok {
 		return
 	}
@@ -556,7 +569,8 @@ func (s *Server) handleGetBook(w http.ResponseWriter, r *http.Request, _ model.S
 }
 
 func (s *Server) handleUpdateBook(w http.ResponseWriter, r *http.Request, _ model.Session) {
-	if _, ok := s.requireActiveBook(w, r); !ok {
+	_, bookID, ok := s.requireActiveBook(w, r)
+	if !ok {
 		return
 	}
 	var raw map[string]json.RawMessage
@@ -608,7 +622,7 @@ func (s *Server) handleUpdateBook(w http.ResponseWriter, r *http.Request, _ mode
 			return
 		}
 	}
-	err := s.store.UpdateBook(r.Context(), r.PathValue("id"), title, author, folderSet, folderID, func() []string {
+	err := s.store.UpdateBook(r.Context(), bookID, title, author, folderSet, folderID, func() []string {
 		if tagsSet {
 			return tags
 		}
@@ -626,7 +640,7 @@ func (s *Server) handleUpdateBook(w http.ResponseWriter, r *http.Request, _ mode
 		writeInternalError(w, err)
 		return
 	}
-	b, err := s.store.GetBook(r.Context(), r.PathValue("id"))
+	b, err := s.store.GetBook(r.Context(), bookID)
 	if err != nil {
 		if errors.Is(err, db.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "not_found", "book not found")
@@ -639,8 +653,8 @@ func (s *Server) handleUpdateBook(w http.ResponseWriter, r *http.Request, _ mode
 }
 
 func (s *Server) handleDeleteBook(w http.ResponseWriter, r *http.Request, _ model.Session) {
-	id := r.PathValue("id")
-	if _, ok := s.requireActiveBook(w, r); !ok {
+	_, id, ok := s.requireActiveBook(w, r)
+	if !ok {
 		return
 	}
 	keyList, err := s.store.DeleteBookAndListAssets(r.Context(), id)
@@ -704,7 +718,8 @@ func (s *Server) reclaimAssetKeys(ctx context.Context, keyList []string) bool {
 }
 
 func (s *Server) handleGetPage(w http.ResponseWriter, r *http.Request, _ model.Session) {
-	if _, ok := s.requireActiveBook(w, r); !ok {
+	_, bookID, ok := s.requireActiveBook(w, r)
+	if !ok {
 		return
 	}
 	number, err := strconv.Atoi(r.PathValue("n"))
@@ -718,7 +733,7 @@ func (s *Server) handleGetPage(w http.ResponseWriter, r *http.Request, _ model.S
 		return
 	}
 	idx := int(pageIndex)
-	p, err := s.store.GetPage(r.Context(), r.PathValue("id"), idx)
+	p, err := s.store.GetPage(r.Context(), bookID, idx)
 	if err != nil {
 		if errors.Is(err, db.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "not_found", "page not found")
@@ -786,10 +801,11 @@ func outlineResponses(nodes []model.OutlineNode) []outlineNodeResponse {
 }
 
 func (s *Server) handleGetOutline(w http.ResponseWriter, r *http.Request, _ model.Session) {
-	if _, ok := s.requireActiveBook(w, r); !ok {
+	_, bookID, ok := s.requireActiveBook(w, r)
+	if !ok {
 		return
 	}
-	nodes, err := s.store.ListOutlines(r.Context(), r.PathValue("id"))
+	nodes, err := s.store.ListOutlines(r.Context(), bookID)
 	if err != nil {
 		if errors.Is(err, db.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "not_found", "book not found")
@@ -850,28 +866,39 @@ func buildFolderTree(list []model.Folder) []folderNode {
 }
 
 func (s *Server) handleCreateFolder(w http.ResponseWriter, r *http.Request, _ model.Session) {
-	var in struct {
-		ParentID *string `json:"parent_id"`
-		Name     string  `json:"name"`
-	}
-	if err := decodeJSON(r, &in); err != nil {
+	var raw map[string]json.RawMessage
+	if err := decodeJSON(r, &raw); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", "invalid JSON body")
 		return
 	}
-	if strings.TrimSpace(in.Name) == "" {
+	var name string
+	if v, ok := raw["name"]; ok {
+		if err := json.Unmarshal(v, &name); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_request", "folder name is required")
+			return
+		}
+	}
+	if strings.TrimSpace(name) == "" {
 		writeError(w, http.StatusBadRequest, "invalid_request", "folder name is required")
 		return
 	}
-	parentID := in.ParentID
-	if in.ParentID != nil {
-		parsed, ok := parseUUIDValue(*in.ParentID)
-		if !ok {
+	var parentID *string
+	if v, ok := raw["parent_id"]; ok {
+		var p *string
+		if err := json.Unmarshal(v, &p); err != nil {
 			writeError(w, http.StatusBadRequest, "invalid_request", "parent_id must be a UUID")
 			return
 		}
-		parentID = &parsed
+		if p != nil {
+			parsed, ok := parseUUIDValue(*p)
+			if !ok {
+				writeError(w, http.StatusBadRequest, "invalid_request", "parent_id must be a UUID")
+				return
+			}
+			parentID = &parsed
+		}
 	}
-	f, err := s.store.CreateFolder(r.Context(), parentID, in.Name)
+	f, err := s.store.CreateFolder(r.Context(), parentID, name)
 	if err != nil {
 		if errors.Is(err, db.ErrFolderExists) {
 			writeError(w, http.StatusConflict, "folder_exists", "folder already exists")
@@ -1496,6 +1523,17 @@ func decodeUploadMetadata(r *http.Request) (map[string]any, error) {
 			return nil, newUploadError(http.StatusBadRequest, "invalid_request", "tags must be an array of strings")
 		}
 	}
+	if v, ok := meta["folder_id"]; ok {
+		folderID, ok := v.(string)
+		if !ok {
+			return nil, newUploadError(http.StatusBadRequest, "invalid_request", "folder_id must be a UUID")
+		}
+		parsed, ok := parseUUIDValue(folderID)
+		if !ok {
+			return nil, newUploadError(http.StatusBadRequest, "invalid_request", "folder_id must be a UUID")
+		}
+		meta["folder_id"] = parsed
+	}
 	return meta, nil
 }
 
@@ -1545,6 +1583,17 @@ func (s *Server) handleCompleteUpload(w http.ResponseWriter, r *http.Request, _ 
 		if err != nil {
 			s.writeUploadError(w, err)
 			return
+		}
+		if folderID, ok := meta["folder_id"].(string); ok {
+			exists, err := s.store.FolderExists(r.Context(), folderID)
+			if err != nil {
+				writeInternalError(w, err)
+				return
+			}
+			if !exists {
+				writeError(w, http.StatusNotFound, "not_found", "folder not found")
+				return
+			}
 		}
 	} else {
 		meta = u.Metadata
@@ -1964,6 +2013,10 @@ func (s *Server) handleDeleteUpload(w http.ResponseWriter, r *http.Request, _ mo
 // ---- exports/jobs/events ----
 
 func (s *Server) handleCreateExport(w http.ResponseWriter, r *http.Request, _ model.Session) {
+	_, bookID, ok := s.requireActiveBook(w, r)
+	if !ok {
+		return
+	}
 	var in struct {
 		Annotations bool `json:"annotations"`
 	}
@@ -1972,10 +2025,6 @@ func (s *Server) handleCreateExport(w http.ResponseWriter, r *http.Request, _ mo
 			writeError(w, http.StatusBadRequest, "invalid_json", "invalid JSON body")
 			return
 		}
-	}
-	bookID := r.PathValue("id")
-	if _, ok := s.requireActiveBook(w, r); !ok {
-		return
 	}
 	jobID, err := s.store.CreateJob(r.Context(), "export_pdf", map[string]any{"book_id": bookID, "annotations": in.Annotations})
 	if err != nil {
@@ -2079,8 +2128,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request, _ model.Se
 
 func (s *Server) handlePageImage(w http.ResponseWriter, r *http.Request, _ model.Session) {
 	started := time.Now()
-	bookID := r.PathValue("id")
-	book, ok := s.requireActiveBook(w, r)
+	book, bookID, ok := s.requireActiveBook(w, r)
 	if !ok {
 		return
 	}

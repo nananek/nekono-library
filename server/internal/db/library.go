@@ -88,6 +88,12 @@ func (s *Store) ListFolders(ctx context.Context) ([]model.Folder, error) {
 	return out, rows.Err()
 }
 
+func (s *Store) FolderExists(ctx context.Context, id string) (bool, error) {
+	var exists bool
+	err := s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM folders WHERE id=$1::uuid)`, id).Scan(&exists)
+	return exists, err
+}
+
 func (s *Store) CreateFolder(ctx context.Context, parentID *string, name string) (model.Folder, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
@@ -157,6 +163,9 @@ func (s *Store) UpdateFolder(ctx context.Context, id string, name *string, paren
 	if parentSet {
 		tag, err := tx.Exec(ctx, `UPDATE folders SET parent_id=$2::uuid WHERE id=$1::uuid`, id, parentID)
 		if err != nil {
+			if isUniqueViolation(err) {
+				return ErrFolderExists
+			}
 			if isForeignKeyViolation(err) {
 				return ErrFolderNotFound
 			}

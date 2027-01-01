@@ -568,6 +568,16 @@ func (f *fakeStore) ListFolders(context.Context) ([]model.Folder, error) {
 	defer f.mu.Unlock()
 	return append([]model.Folder(nil), f.folders...), nil
 }
+func (f *fakeStore) FolderExists(_ context.Context, id string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, folder := range f.folders {
+		if folder.ID == id {
+			return true, nil
+		}
+	}
+	return false, nil
+}
 func (f *fakeStore) CreateFolder(_ context.Context, parentID *string, name string) (model.Folder, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
