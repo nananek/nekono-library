@@ -327,7 +327,7 @@ func TestExportAnnotationCoordinateOrientation(t *testing.T) {
 	}
 }
 
-func TestExportPage33KnownFrameStaysNearTop(t *testing.T) {
+func TestExportTextFrameStaysNearTop(t *testing.T) {
 	if _, _, err := defaultFontLoader().load("serif"); err != nil {
 		t.Skipf("embedded test fonts unavailable: %v", err)
 	}
@@ -335,8 +335,8 @@ func TestExportPage33KnownFrameStaysNearTop(t *testing.T) {
 	out, err := buildImagePDF([]imagePage{{
 		Data: bg, WidthPt: 595, HeightPt: 842,
 		Elements: []exportElement{{
-			Type: "text", Frame: [4]float64{203.35, 237.30, 69.82, 20.73},
-			Text: "真実発見と人権保障", Font: "serif", FontSize: 6.545,
+			Type: "text", Frame: [4]float64{60, 48, 110, 24},
+			Text: "合成見出し文字", Font: "serif", FontSize: 14,
 			Color: [4]float64{0, 0, 0, 1}, Align: "left",
 		}},
 	}})
@@ -360,14 +360,14 @@ func TestExportPage33KnownFrameStaysNearTop(t *testing.T) {
 		}
 		return n
 	}
-	topInk := countDark(202, 236, 275, 260)
-	// Mirrored around the vertical center: frame y=842-(237.30+20.73)=583.97.
-	mirroredInk := countDark(202, 583, 275, 606)
+	topInk := countDark(58, 46, 172, 74)
+	// Mirrored around the vertical center: frame y=842-(48+24)=770.
+	mirroredInk := countDark(58, 768, 172, 796)
 	if topInk < 60 {
-		t.Fatalf("known frame top ink=%d want >= 60", topInk)
+		t.Fatalf("synthetic frame top ink=%d want >= 60", topInk)
 	}
 	if mirroredInk > 2 {
-		t.Fatalf("known frame ink appears at mirrored bottom location: %d pixels", mirroredInk)
+		t.Fatalf("synthetic frame ink appears at mirrored bottom location: %d pixels", mirroredInk)
 	}
 }
 

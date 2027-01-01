@@ -929,7 +929,7 @@ func parseGNNotes(data []byte, pageIdx int, resolveAttachment func(string) (stri
 			if rtfStyle.HasFontSize && rtfStyle.FontSizeHalf > 0 {
 				fontSize = (float64(rtfStyle.FontSizeHalf) / 2.0) * gnCoordScale
 			} else if field27, ok := firstNum(sub, 27); ok && field27 > 0 {
-				// Field 10 is padding in the real samples; field 27 is the
+				// Field 10 is padding in GoodNotes data; field 27 is the
 				// half-point size when RTF has no s.
 				fontSize = (field27 / 2.0) * gnCoordScale
 			}
