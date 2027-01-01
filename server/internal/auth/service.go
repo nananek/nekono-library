@@ -28,6 +28,9 @@ var (
 const (
 	challengeTTL = 5 * time.Minute
 	sessionTTL   = 30 * 24 * time.Hour
+
+	// MaxUsernameLength bounds password-login input before it reaches the rate limiter.
+	MaxUsernameLength = 256
 )
 
 type Store interface {
@@ -58,12 +61,15 @@ type Config struct {
 }
 
 type Service struct {
-	store   Store
-	cfg     Config
-	wa      *webauthn.WebAuthn
-	userID  string
-	limiter *RateLimiter
-	now     func() time.Time
+	store                   Store
+	cfg                     Config
+	wa                      *webauthn.WebAuthn
+	userID                  string
+	passwordLimiter         *RateLimiter
+	passkeyChallengeLimiter *RateLimiter
+	passkeySourceLimiter    *RateLimiter
+	passkeyOptionsLimiter   *RateLimiter
+	now                     func() time.Time
 }
 
 func NewService(store Store, cfg Config) (*Service, error) {
@@ -80,12 +86,15 @@ func NewService(store Store, cfg Config) (*Service, error) {
 	}
 	uid := uuid.NewSHA1(uuid.NameSpaceOID, []byte("nekono-library:"+cfg.Username)).String()
 	return &Service{
-		store:   store,
-		cfg:     cfg,
-		wa:      wa,
-		userID:  uid,
-		limiter: NewRateLimiter(10, 15*time.Minute),
-		now:     time.Now,
+		store:                   store,
+		cfg:                     cfg,
+		wa:                      wa,
+		userID:                  uid,
+		passwordLimiter:         NewRateLimiter(10, 15*time.Minute),
+		passkeyChallengeLimiter: NewRateLimiter(10, 15*time.Minute),
+		passkeySourceLimiter:    NewRateLimiter(10, 15*time.Minute),
+		passkeyOptionsLimiter:   NewRateLimiter(60, 15*time.Minute),
+		now:                     time.Now,
 	}, nil
 }
 
@@ -123,10 +132,6 @@ func isExpired(now, expires time.Time) bool {
 }
 
 func (s *Service) LoginPassword(ctx context.Context, username, password, userAgent, rateKey string) (string, model.Session, error) {
-	key := "pw:" + rateKey + ":" + username
-	if !s.limiter.Allow(key) {
-		return "", model.Session{}, ErrRateLimited
-	}
 	has, err := s.HasPasskeys(ctx)
 	if err != nil {
 		return "", model.Session{}, err
@@ -134,14 +139,18 @@ func (s *Service) LoginPassword(ctx context.Context, username, password, userAge
 	if has {
 		return "", model.Session{}, ErrPasskeyRequired
 	}
-	if username != s.cfg.Username {
+	if len(username) > MaxUsernameLength || username != s.cfg.Username {
 		return "", model.Session{}, ErrInvalidCredentials
+	}
+	key := "pw:" + rateKey + ":" + username
+	if !s.passwordLimiter.Allow(key) {
+		return "", model.Session{}, ErrRateLimited
 	}
 	ok, err := VerifyPassword(password, s.cfg.PasswordHash)
 	if err != nil || !ok {
 		return "", model.Session{}, ErrInvalidCredentials
 	}
-	s.limiter.Reset(key)
+	s.passwordLimiter.Reset(key)
 	return s.createSession(ctx, userAgent)
 }
 
@@ -330,7 +339,12 @@ func (s *Service) FinishRegistration(ctx context.Context, challengeID string, r 
 	return p, nil
 }
 
-func (s *Service) BeginLogin(ctx context.Context) (*protocol.CredentialAssertion, string, error) {
+func (s *Service) BeginLogin(ctx context.Context, source ...string) (*protocol.CredentialAssertion, string, error) {
+	if len(source) > 0 && source[0] != "" {
+		if !s.passkeyOptionsLimiter.Allow("opt:" + source[0]) {
+			return nil, "", ErrRateLimited
+		}
+	}
 	u, passkeys, err := s.waUser(ctx)
 	if err != nil {
 		return nil, "", err
@@ -349,17 +363,25 @@ func (s *Service) BeginLogin(ctx context.Context) (*protocol.CredentialAssertion
 	return opts, id, nil
 }
 
-func (s *Service) FinishLogin(ctx context.Context, challengeID string, r *http.Request, userAgent string) (string, model.Session, error) {
-	rateKey := "pk:" + challengeID
-	if !s.limiter.Allow(rateKey) {
-		return "", model.Session{}, ErrRateLimited
-	}
+func (s *Service) FinishLogin(ctx context.Context, challengeID string, r *http.Request, userAgent string, source ...string) (string, model.Session, error) {
 	challenge, userID, expires, err := s.store.ConsumeChallenge(ctx, challengeID, "login")
 	if err != nil {
 		return "", model.Session{}, ErrInvalidChallenge
 	}
 	if userID != s.userID || isExpired(s.now(), expires) {
 		return "", model.Session{}, ErrInvalidChallenge
+	}
+	sourceKey := "unknown"
+	if len(source) > 0 && source[0] != "" {
+		sourceKey = source[0]
+	}
+	challengeKey := "challenge:" + challengeID
+	if !s.passkeyChallengeLimiter.Allow(challengeKey) {
+		return "", model.Session{}, ErrRateLimited
+	}
+	passkeySourceKey := "source:" + sourceKey
+	if !s.passkeySourceLimiter.Allow(passkeySourceKey) {
+		return "", model.Session{}, ErrRateLimited
 	}
 	u, passkeys, err := s.waUser(ctx)
 	if err != nil {
@@ -385,6 +407,7 @@ func (s *Service) FinishLogin(ctx context.Context, challengeID string, r *http.R
 	if pk, err := s.store.GetPasskeyByCredential(ctx, cred.ID); err == nil {
 		_ = s.store.UpdatePasskeyUsage(ctx, pk.ID, cred.Authenticator.SignCount, cred.Flags.BackupEligible, cred.Flags.BackupState, s.now())
 	}
-	s.limiter.Reset(rateKey)
+	s.passkeyChallengeLimiter.Reset(challengeKey)
+	s.passkeySourceLimiter.Reset(passkeySourceKey)
 	return s.createSession(ctx, userAgent)
 }

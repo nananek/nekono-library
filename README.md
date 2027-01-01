@@ -75,7 +75,9 @@ Docker Compose v2.30 以降を使ってください。`env_file` の `format: ra
 docker compose -f deploy/docker-compose.yml exec app /usr/local/bin/library-server auth clear-passkeys
 ```
 
-パスワードログインは送信元とユーザー名の組ごとに 15 分間で 10 回まで、パスキーの検証は `challenge_id` ごとに 15 分間で 10 回までに制限されます。パスキー検証は固定のアカウントキーを消費しないため、第三者が不正な `challenge_id` で検証を繰り返してもオーナーの正当なパスキーログインはロックアウトされません。レート制限のキーは最大 4096 件で、期限切れのキーを定期削除し、上限超過時は最も古いキーを追い出します。期限切れのチャレンジとセッションは、ジョブワーカーの起動時と 10 分ごとのクリーンアップで削除されます。
+パスワードログインはクライアント送信元 IP とユーザー名の組ごとに 15 分間で 10 回まで、パスキー検証は `challenge_id` ごとに 15 分間で 10 回まで、さらに検証失敗は送信元 IP ごとに 15 分間で 10 回までに制限されます。パスキー検証は有効なチャレンジを消費した後にだけ数え、未認証の `login/verify` を不正な `challenge_id` で送ってもパスキーやパスワードのカウンタを消費しません。`login/options` は送信元 IP ごとに 15 分間で 60 回までです。パスワード用とパスキー用は別のレート制限インスタンスで、未認証のパスキー試行でパスワードのカウンタを追い出せません。パスキー登録済みの間はパスワード試行でレート制限を消費せずパスキー必須を返します。ユーザー名は最大 256 バイトで、オーナー名以外はレート制限のキーを作りません。
+
+送信元 IP は TCP では `RemoteAddr` のホスト部（ポートを含めない）を使います。本番の `app` は UDS のみを待ち受けて tailscale serve サイドカーから転送されるため、Unix ソケット接続（`RemoteAddr` が `@` など）からのみ `X-Forwarded-For` の末尾（信頼できるプロキシが付与したクライアント IP）または `X-Real-IP` を採用し、TCP 接続の転送ヘッダは無視します。レート制限のキーは SHA-256 固定長ダイジェストで保持し、各インスタンスのキー数は最大 4096 件です。掃除はバックグラウンドタイマーではなく `Allow` 呼び出し時にウィンドウ経過分を削除し、上限到達時は期限切れを掃除してからウィンドウ内で上限に達していないキーの中の最古を追い出します。期限切れのチャレンジとセッションは、ジョブワーカーの起動時と 10 分ごとのクリーンアップで削除されます。
 
 ## 環境変数
 
@@ -179,7 +181,7 @@ CGO_ENABLED=1 go test ./...
 ```sh
 # PostgreSQL + PGroonga (UDS)。Migrate は advisory lock で直列化されるため並列実行のままで通る。
 LIBRARY_TEST_DATABASE_DSN='host=/path/to/socket user=library dbname=library sslmode=disable' \
-  go test ./internal/db ./internal/jobs ./cmd/library-server
+  go test ./internal/auth ./internal/db ./internal/jobs ./cmd/library-server
 # VersityGW (S3 over UDS)。API の再起動相当（キャッシュ消失後の continue/complete）も確認する。
 LIBRARY_TEST_DATABASE_DSN='host=/path/to/socket user=library dbname=library sslmode=disable' \
 LIBRARY_TEST_S3_SOCKET=/path/to/s3.sock LIBRARY_TEST_S3_ACCESS_KEY=... LIBRARY_TEST_S3_SECRET_KEY=... \

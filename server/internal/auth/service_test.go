@@ -356,8 +356,8 @@ func TestRateLimiterPurgesExpiredEntries(t *testing.T) {
 		t.Fatal("attempt after window should be allowed")
 	}
 	rl.mu.Lock()
-	_, stalePresent := rl.entries["stale"]
-	_, freshPresent := rl.entries["fresh"]
+	_, stalePresent := rl.entries[rateLimitKeyDigest("stale")]
+	_, freshPresent := rl.entries[rateLimitKeyDigest("fresh")]
 	rl.mu.Unlock()
 	if stalePresent || !freshPresent {
 		t.Fatalf("entries after purge: stale=%v fresh=%v", stalePresent, freshPresent)
@@ -382,15 +382,130 @@ func TestRateLimiterBoundsEntriesAndEvictsOldest(t *testing.T) {
 	}
 	rl.mu.Lock()
 	size := len(rl.entries)
-	_, firstPresent := rl.entries["first"]
-	_, secondPresent := rl.entries["second"]
-	_, thirdPresent := rl.entries["third"]
+	_, firstPresent := rl.entries[rateLimitKeyDigest("first")]
+	_, secondPresent := rl.entries[rateLimitKeyDigest("second")]
+	_, thirdPresent := rl.entries[rateLimitKeyDigest("third")]
 	rl.mu.Unlock()
 	if size > 2 {
 		t.Fatalf("entries size=%d want <=2", size)
 	}
 	if firstPresent || !secondPresent || !thirdPresent {
 		t.Fatalf("eviction result: first=%v second=%v third=%v", firstPresent, secondPresent, thirdPresent)
+	}
+}
+
+func TestRateLimiterDoesNotEvictSaturatedKey(t *testing.T) {
+	now := time.Unix(1_000_000, 0)
+	rl := NewRateLimiter(2, time.Hour)
+	rl.maxEntries = 2
+	rl.now = func() time.Time { return now }
+	if !rl.Allow("saturated") || !rl.Allow("saturated") {
+		t.Fatal("saturate key")
+	}
+	if rl.Allow("saturated") {
+		t.Fatal("saturated key must be blocked")
+	}
+	now = now.Add(time.Second)
+	if !rl.Allow("evictable") {
+		t.Fatal("evictable key allowed")
+	}
+	now = now.Add(time.Second)
+	if !rl.Allow("new") {
+		t.Fatal("new key allowed")
+	}
+	rl.mu.Lock()
+	size := len(rl.entries)
+	_, saturatedPresent := rl.entries[rateLimitKeyDigest("saturated")]
+	_, evictablePresent := rl.entries[rateLimitKeyDigest("evictable")]
+	_, newPresent := rl.entries[rateLimitKeyDigest("new")]
+	rl.mu.Unlock()
+	if size > 2 {
+		t.Fatalf("entries size=%d want <=2", size)
+	}
+	if !saturatedPresent || evictablePresent || !newPresent {
+		t.Fatalf("eviction result: saturated=%v evictable=%v new=%v", saturatedPresent, evictablePresent, newPresent)
+	}
+	if rl.Allow("saturated") {
+		t.Fatal("saturated key lost its limit after eviction attempt")
+	}
+}
+
+func TestRateLimiterStoresHashedKeys(t *testing.T) {
+	rl := NewRateLimiter(2, time.Minute)
+	huge := string(bytes.Repeat([]byte("x"), 512<<10))
+	if !rl.Allow(huge) {
+		t.Fatal("first attempt allowed")
+	}
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	if len(rl.entries) != 1 {
+		t.Fatalf("entries=%d want 1", len(rl.entries))
+	}
+	for key := range rl.entries {
+		if len(key) != sha256.Size {
+			t.Fatalf("stored key length=%d want %d", len(key), sha256.Size)
+		}
+	}
+}
+
+func TestPasswordLoginRejectsLongAndUnknownUsernamesWithoutKey(t *testing.T) {
+	st := newFakeStore()
+	svc := newTestService(t, st)
+	ctx := context.Background()
+	longName := string(bytes.Repeat([]byte("x"), 4096))
+	if _, _, err := svc.LoginPassword(ctx, longName, "wrong", "ua", "192.0.2.1"); !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("long username err=%v", err)
+	}
+	if _, _, err := svc.LoginPassword(ctx, "other", "wrong", "ua", "192.0.2.1"); !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("unknown username err=%v", err)
+	}
+	svc.passwordLimiter.mu.Lock()
+	defer svc.passwordLimiter.mu.Unlock()
+	if len(svc.passwordLimiter.entries) != 0 {
+		t.Fatalf("unexpected limiter keys for rejected usernames: %d", len(svc.passwordLimiter.entries))
+	}
+}
+
+func TestPasswordLoginPasskeyRequiredDoesNotConsumeRateLimit(t *testing.T) {
+	st := newFakeStore()
+	svc := newTestService(t, st)
+	ctx := context.Background()
+	if err := st.InsertPasskey(ctx, model.Passkey{
+		ID: uuid.NewString(), UserID: svc.UserID(), CredentialID: []byte("cred-1"),
+		PublicKey: []byte("pub"), CreatedAt: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 10; i++ {
+		if _, _, err := svc.LoginPassword(ctx, "owner", "wrong", "ua", "192.0.2.1"); !errors.Is(err, ErrPasskeyRequired) {
+			t.Fatalf("attempt %d err=%v", i, err)
+		}
+	}
+	if err := svc.ClearPasskeys(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := svc.LoginPassword(ctx, "owner", "secret-pass", "ua", "192.0.2.1"); err != nil {
+		t.Fatalf("password login after clear should not be rate limited: %v", err)
+	}
+}
+
+func TestPasskeyLoginOptionsRateLimit(t *testing.T) {
+	st := newFakeStore()
+	svc := newTestService(t, st)
+	ctx := context.Background()
+	if err := st.InsertPasskey(ctx, model.Passkey{ID: uuid.NewString(), UserID: svc.UserID(), CredentialID: []byte("cred")}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 60; i++ {
+		if _, _, err := svc.BeginLogin(ctx, "192.0.2.1"); err != nil {
+			t.Fatalf("options %d err=%v", i, err)
+		}
+	}
+	if _, _, err := svc.BeginLogin(ctx, "192.0.2.1"); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("options after limit err=%v want ErrRateLimited", err)
+	}
+	if _, _, err := svc.BeginLogin(ctx, "198.51.100.20"); err != nil {
+		t.Fatalf("other source should not be limited: %v", err)
 	}
 }
 
@@ -563,5 +678,52 @@ func TestWebAuthnRegisterAndLoginSuccess(t *testing.T) {
 	}
 	if st.passkeys[0].SignCount != 1 || st.passkeys[0].LastUsedAt == nil {
 		t.Fatalf("passkey usage not updated: %+v", st.passkeys[0])
+	}
+}
+
+func TestPasskeyVerifySourceRateLimitAcrossFreshChallenges(t *testing.T) {
+	st := newFakeStore()
+	svc := newTestService(t, st)
+	ctx := context.Background()
+	opts, challengeID, err := svc.BeginRegistration(ctx)
+	if err != nil {
+		t.Fatalf("BeginRegistration: %v", err)
+	}
+	authn := newSoftAuthenticator(t, "localhost", "https://localhost", []byte(svc.UserID()))
+	regReq := httptest.NewRequest("POST", "https://localhost/api/v1/auth/passkeys/register/verify", bytes.NewReader(authn.registrationBody(t, opts.Response.Challenge)))
+	regReq.Header.Set("Content-Type", "application/json")
+	if _, err := svc.FinishRegistration(ctx, challengeID, regReq, "Key"); err != nil {
+		t.Fatalf("FinishRegistration: %v", err)
+	}
+	for i := 0; i < 10; i++ {
+		_, loginID, err := svc.BeginLogin(ctx, "192.0.2.33")
+		if err != nil {
+			t.Fatalf("BeginLogin %d: %v", i, err)
+		}
+		req := httptest.NewRequest("POST", "https://localhost/api/v1/auth/passkeys/login/verify", bytes.NewReader([]byte(`{}`)))
+		req.Header.Set("Content-Type", "application/json")
+		if _, _, err := svc.FinishLogin(ctx, loginID, req, "ua", "192.0.2.33"); !errors.Is(err, ErrInvalidCredentials) {
+			t.Fatalf("verify %d err=%v want ErrInvalidCredentials", i, err)
+		}
+	}
+	_, loginID, err := svc.BeginLogin(ctx, "192.0.2.33")
+	if err != nil {
+		t.Fatalf("BeginLogin after failures: %v", err)
+	}
+	req := httptest.NewRequest("POST", "https://localhost/api/v1/auth/passkeys/login/verify", bytes.NewReader([]byte(`{}`)))
+	req.Header.Set("Content-Type", "application/json")
+	if _, _, err := svc.FinishLogin(ctx, loginID, req, "ua", "192.0.2.33"); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("verify after 10 failures err=%v want ErrRateLimited", err)
+	}
+
+	// A different source is not locked out and can complete a valid login.
+	loginOpts, loginID, err := svc.BeginLogin(ctx, "198.51.100.20")
+	if err != nil {
+		t.Fatalf("BeginLogin other source: %v", err)
+	}
+	loginReq := httptest.NewRequest("POST", "https://localhost/api/v1/auth/passkeys/login/verify", bytes.NewReader(authn.assertionBody(t, loginOpts.Response.Challenge)))
+	loginReq.Header.Set("Content-Type", "application/json")
+	if tok, sess, err := svc.FinishLogin(ctx, loginID, loginReq, "owner-agent", "198.51.100.20"); err != nil || tok == "" || sess.ID == "" {
+		t.Fatalf("FinishLogin other source: tok=%q sess=%+v err=%v", tok, sess, err)
 	}
 }

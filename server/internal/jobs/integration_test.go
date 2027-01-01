@@ -14,6 +14,7 @@ import (
 	"image/png"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -561,60 +562,99 @@ func TestIntegrationCleanupPurgesExpiredAuthRows(t *testing.T) {
 		t.Fatalf("truncate: %v", err)
 	}
 
-	userID := uuid.NewString()
-	if err := store.EnsureOwner(ctx, userID, "owner"); err != nil {
+	ownerID := uuid.NewString()
+	otherID := uuid.NewString()
+	if err := store.EnsureOwner(ctx, ownerID, "owner"); err != nil {
 		t.Fatal(err)
 	}
-	now := time.Now()
-	expiredChallenge, err := store.CreateChallenge(ctx, "login", []byte("expired"), userID, now.Add(-time.Hour))
-	if err != nil {
+	if err := store.EnsureOwner(ctx, otherID, "other"); err != nil {
 		t.Fatal(err)
 	}
-	activeChallenge, err := store.CreateChallenge(ctx, "login", []byte("active"), userID, now.Add(time.Hour))
-	if err != nil {
-		t.Fatal(err)
+	base := time.Now().UTC().Truncate(time.Microsecond)
+	mkChallenge := func(tag string, exp time.Time, userID string) string {
+		id, err := store.CreateChallenge(ctx, "login", []byte(tag), userID, exp)
+		if err != nil {
+			t.Fatalf("CreateChallenge %s: %v", tag, err)
+		}
+		return id
 	}
-	expiredSession := model.Session{
-		ID: uuid.NewString(), UserID: userID, CreatedAt: now.Add(-48 * time.Hour),
-		ExpiresAt: now.Add(-time.Hour), LastSeen: now.Add(-2 * time.Hour), UserAgent: "test",
+	mkSession := func(tag string, exp time.Time, userID string) string {
+		id := uuid.NewString()
+		sess := model.Session{
+			ID: id, UserID: userID, CreatedAt: exp.Add(-48 * time.Hour),
+			ExpiresAt: exp, LastSeen: exp.Add(-time.Hour), UserAgent: tag,
+		}
+		if err := store.InsertSession(ctx, sess, []byte(uuid.NewString())); err != nil {
+			t.Fatalf("InsertSession %s: %v", tag, err)
+		}
+		return id
 	}
-	activeSession := model.Session{
-		ID: uuid.NewString(), UserID: userID, CreatedAt: now.Add(-time.Hour),
-		ExpiresAt: now.Add(time.Hour), LastSeen: now, UserAgent: "test",
+	expiredCh := mkChallenge("expired", base.Add(-time.Hour), ownerID)
+	boundaryCh := mkChallenge("boundary", base, ownerID)
+	activeCh := mkChallenge("active", base.Add(time.Hour), ownerID)
+	expiredSe := mkSession("expired", base.Add(-time.Hour), ownerID)
+	boundarySe := mkSession("boundary", base, otherID)
+	activeOwnerSe := mkSession("active-owner", base.Add(time.Hour), ownerID)
+	activeOtherSe := mkSession("active-other", base.Add(time.Hour), otherID)
+
+	if err := store.PurgeExpiredAuth(ctx, base); err != nil {
+		t.Fatalf("PurgeExpiredAuth: %v", err)
 	}
-	if err := store.InsertSession(ctx, expiredSession, []byte("expired-session-hash")); err != nil {
-		t.Fatal(err)
+	countPresent := func(table, id string) int {
+		t.Helper()
+		var n int
+		if err := store.Pool().QueryRow(ctx, `SELECT count(*) FROM `+table+` WHERE id=$1::uuid`, id).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
 	}
-	if err := store.InsertSession(ctx, activeSession, []byte("active-session-hash")); err != nil {
-		t.Fatal(err)
+	for _, tc := range []struct {
+		table, id string
+		want      int
+	}{
+		{"auth_challenges", expiredCh, 0},
+		{"auth_challenges", boundaryCh, 0},
+		{"auth_challenges", activeCh, 1},
+		{"sessions", expiredSe, 0},
+		{"sessions", boundarySe, 0},
+		{"sessions", activeOwnerSe, 1},
+		{"sessions", activeOtherSe, 1},
+	} {
+		if got := countPresent(tc.table, tc.id); got != tc.want {
+			t.Fatalf("after purge %s %s count=%d want=%d", tc.table, tc.id, got, tc.want)
+		}
 	}
 
+	// Run multiple workers concurrently through the periodic cleanup path.
+	workerExpiredCh := mkChallenge("worker-expired", time.Now().Add(-time.Minute), ownerID)
+	workerExpiredSe := mkSession("worker-expired", time.Now().Add(-time.Minute), ownerID)
 	blobs, err := storage.NewLocal(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	worker := jobs.NewWorker(store, blobs, t.TempDir(), nil)
-	worker.CleanupOnce(ctx)
-
-	var expiredChallenges, activeChallenges, expiredSessions, activeSessions int
-	if err := store.Pool().QueryRow(ctx, `SELECT
-		count(*) FILTER (WHERE id=$1::uuid),
-		count(*) FILTER (WHERE id=$2::uuid)
-		FROM auth_challenges`, expiredChallenge, activeChallenge).
-		Scan(&expiredChallenges, &activeChallenges); err != nil {
-		t.Fatal(err)
+	w1 := jobs.NewWorker(store, blobs, t.TempDir(), nil)
+	w2 := jobs.NewWorker(store, blobs, t.TempDir(), nil)
+	var wg sync.WaitGroup
+	for _, w := range []*jobs.Worker{w1, w2} {
+		wg.Add(1)
+		go func(w *jobs.Worker) {
+			defer wg.Done()
+			w.CleanupOnce(ctx)
+		}(w)
 	}
-	if err := store.Pool().QueryRow(ctx, `SELECT
-		count(*) FILTER (WHERE id=$1::uuid),
-		count(*) FILTER (WHERE id=$2::uuid)
-		FROM sessions`, expiredSession.ID, activeSession.ID).
-		Scan(&expiredSessions, &activeSessions); err != nil {
-		t.Fatal(err)
-	}
-	if expiredChallenges != 0 || activeChallenges != 1 {
-		t.Fatalf("challenges expired=%d active=%d want 0/1", expiredChallenges, activeChallenges)
-	}
-	if expiredSessions != 0 || activeSessions != 1 {
-		t.Fatalf("sessions expired=%d active=%d want 0/1", expiredSessions, activeSessions)
+	wg.Wait()
+	for _, tc := range []struct {
+		table, id string
+		want      int
+	}{
+		{"auth_challenges", workerExpiredCh, 0},
+		{"auth_challenges", activeCh, 1},
+		{"sessions", workerExpiredSe, 0},
+		{"sessions", activeOwnerSe, 1},
+		{"sessions", activeOtherSe, 1},
+	} {
+		if got := countPresent(tc.table, tc.id); got != tc.want {
+			t.Fatalf("after concurrent cleanup %s %s count=%d want=%d", tc.table, tc.id, got, tc.want)
+		}
 	}
 }

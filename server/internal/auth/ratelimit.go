@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"crypto/sha256"
 	"sync"
 	"time"
 )
@@ -27,6 +28,11 @@ func NewRateLimiter(limit int, window time.Duration) *RateLimiter {
 	}
 }
 
+func rateLimitKeyDigest(key string) string {
+	sum := sha256.Sum256([]byte(key))
+	return string(sum[:])
+}
+
 func (r *RateLimiter) Allow(key string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -36,7 +42,8 @@ func (r *RateLimiter) Allow(key string) bool {
 		r.purgeExpiredLocked(cutoff)
 		r.lastCleanup = now
 	}
-	ts := r.entries[key]
+	digest := rateLimitKeyDigest(key)
+	ts := r.entries[digest]
 	keep := ts[:0]
 	for _, t := range ts {
 		if t.After(cutoff) {
@@ -44,23 +51,23 @@ func (r *RateLimiter) Allow(key string) bool {
 		}
 	}
 	if len(keep) >= r.limit {
-		r.entries[key] = keep
+		r.entries[digest] = keep
 		return false
 	}
-	if _, exists := r.entries[key]; !exists && len(r.entries) >= r.maxEntries {
+	if _, exists := r.entries[digest]; !exists && len(r.entries) >= r.maxEntries {
 		r.purgeExpiredLocked(cutoff)
-		if len(r.entries) >= r.maxEntries {
-			r.evictOldestLocked()
+		if len(r.entries) >= r.maxEntries && !r.evictOldestLocked(cutoff) {
+			return true
 		}
 	}
-	r.entries[key] = append(keep, now)
+	r.entries[digest] = append(keep, now)
 	return true
 }
 
 func (r *RateLimiter) Reset(key string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	delete(r.entries, key)
+	delete(r.entries, rateLimitKeyDigest(key))
 }
 
 func (r *RateLimiter) purgeExpiredLocked(cutoff time.Time) {
@@ -79,23 +86,35 @@ func (r *RateLimiter) purgeExpiredLocked(cutoff time.Time) {
 	}
 }
 
-func (r *RateLimiter) evictOldestLocked() {
+func (r *RateLimiter) evictOldestLocked(cutoff time.Time) bool {
 	var oldestKey string
 	var oldest time.Time
 	found := false
 	for key, ts := range r.entries {
-		if len(ts) == 0 {
-			delete(r.entries, key)
-			return
+		keep := ts[:0]
+		for _, t := range ts {
+			if t.After(cutoff) {
+				keep = append(keep, t)
+			}
 		}
-		last := ts[len(ts)-1]
+		if len(keep) == 0 {
+			delete(r.entries, key)
+			continue
+		}
+		if len(keep) >= r.limit {
+			// Never evict a key that is currently enforcing its limit.
+			continue
+		}
+		last := keep[len(keep)-1]
 		if !found || last.Before(oldest) {
 			oldestKey = key
 			oldest = last
 			found = true
 		}
 	}
-	if found {
-		delete(r.entries, oldestKey)
+	if !found {
+		return false
 	}
+	delete(r.entries, oldestKey)
+	return true
 }
