@@ -75,6 +75,8 @@ Docker Compose v2.30 以降を使ってください。`env_file` の `format: ra
 docker compose -f deploy/docker-compose.yml exec app /usr/local/bin/library-server auth clear-passkeys
 ```
 
+パスワードログインは送信元とユーザー名の組ごとに 15 分間で 10 回まで、パスキーの検証は `challenge_id` ごとに 15 分間で 10 回までに制限されます。パスキー検証は固定のアカウントキーを消費しないため、第三者が不正な `challenge_id` で検証を繰り返してもオーナーの正当なパスキーログインはロックアウトされません。レート制限のキーは最大 4096 件で、期限切れのキーを定期削除し、上限超過時は最も古いキーを追い出します。期限切れのチャレンジとセッションは、ジョブワーカーの起動時と 10 分ごとのクリーンアップで削除されます。
+
 ## 環境変数
 
 | 変数 | 内容 |

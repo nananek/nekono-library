@@ -133,7 +133,7 @@ func (f *fakeStore) ConsumeChallenge(_ context.Context, id, kind string) ([]byte
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	c, ok := f.challenges[id]
-	if !ok || c.used || c.kind != kind || time.Now().After(c.expires) {
+	if !ok || c.used || c.kind != kind || !time.Now().Before(c.expires) {
 		return nil, "", time.Time{}, ErrInvalidChallenge
 	}
 	c.used = true
@@ -341,6 +341,73 @@ func TestRateLimiter(t *testing.T) {
 	rl.Reset("k")
 	if !rl.Allow("k") {
 		t.Fatal("reset failed")
+	}
+}
+
+func TestRateLimiterPurgesExpiredEntries(t *testing.T) {
+	now := time.Unix(1_000_000, 0)
+	rl := NewRateLimiter(2, time.Minute)
+	rl.now = func() time.Time { return now }
+	if !rl.Allow("stale") {
+		t.Fatal("initial attempt should be allowed")
+	}
+	now = now.Add(2 * time.Minute)
+	if !rl.Allow("fresh") {
+		t.Fatal("attempt after window should be allowed")
+	}
+	rl.mu.Lock()
+	_, stalePresent := rl.entries["stale"]
+	_, freshPresent := rl.entries["fresh"]
+	rl.mu.Unlock()
+	if stalePresent || !freshPresent {
+		t.Fatalf("entries after purge: stale=%v fresh=%v", stalePresent, freshPresent)
+	}
+}
+
+func TestRateLimiterBoundsEntriesAndEvictsOldest(t *testing.T) {
+	now := time.Unix(1_000_000, 0)
+	rl := NewRateLimiter(2, time.Hour)
+	rl.maxEntries = 2
+	rl.now = func() time.Time { return now }
+	if !rl.Allow("first") {
+		t.Fatal("first allowed")
+	}
+	now = now.Add(time.Second)
+	if !rl.Allow("second") {
+		t.Fatal("second allowed")
+	}
+	now = now.Add(time.Second)
+	if !rl.Allow("third") {
+		t.Fatal("third allowed")
+	}
+	rl.mu.Lock()
+	size := len(rl.entries)
+	_, firstPresent := rl.entries["first"]
+	_, secondPresent := rl.entries["second"]
+	_, thirdPresent := rl.entries["third"]
+	rl.mu.Unlock()
+	if size > 2 {
+		t.Fatalf("entries size=%d want <=2", size)
+	}
+	if firstPresent || !secondPresent || !thirdPresent {
+		t.Fatalf("eviction result: first=%v second=%v third=%v", firstPresent, secondPresent, thirdPresent)
+	}
+}
+
+func TestPasswordLoginRateLimit(t *testing.T) {
+	st := newFakeStore()
+	svc := newTestService(t, st)
+	ctx := context.Background()
+	for i := 0; i < 10; i++ {
+		if _, _, err := svc.LoginPassword(ctx, "owner", "wrong", "ua", "192.0.2.1"); !errors.Is(err, ErrInvalidCredentials) {
+			t.Fatalf("attempt %d err=%v", i, err)
+		}
+	}
+	if _, _, err := svc.LoginPassword(ctx, "owner", "secret-pass", "ua", "192.0.2.1"); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("expected rate limit, got %v", err)
+	}
+	if _, _, err := svc.LoginPassword(ctx, "owner", "secret-pass", "ua", "192.0.2.2"); err != nil {
+		t.Fatalf("different source should not be blocked: %v", err)
 	}
 }
 

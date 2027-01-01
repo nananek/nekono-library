@@ -530,3 +530,91 @@ func min(a, b int) int {
 	}
 	return b
 }
+
+func TestIntegrationCleanupPurgesExpiredAuthRows(t *testing.T) {
+	dsn := os.Getenv("LIBRARY_TEST_DATABASE_DSN")
+	if dsn == "" {
+		t.Skip("LIBRARY_TEST_DATABASE_DSN is not set")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	store, err := db.Open(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	lockConn, err := store.Pool().Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lockConn.Release()
+	if _, err := lockConn.Exec(ctx, `SELECT pg_advisory_lock(4242424242)`); err != nil {
+		t.Fatal(err)
+	}
+	defer lockConn.Exec(context.Background(), `SELECT pg_advisory_unlock(4242424242)`)
+	if _, err := store.Pool().Exec(ctx, `TRUNCATE books, folders, tags, book_tags, pages, page_text_revisions,
+		ops, elements, outlines, jobs, uploads, users, passkeys, auth_challenges, sessions,
+		agent_tokens, approvals, audit_log, devices, assets, book_assets, asset_reservations, asset_reclaim_queue RESTART IDENTITY CASCADE`); err != nil {
+		t.Fatalf("truncate: %v", err)
+	}
+
+	userID := uuid.NewString()
+	if err := store.EnsureOwner(ctx, userID, "owner"); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	expiredChallenge, err := store.CreateChallenge(ctx, "login", []byte("expired"), userID, now.Add(-time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	activeChallenge, err := store.CreateChallenge(ctx, "login", []byte("active"), userID, now.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	expiredSession := model.Session{
+		ID: uuid.NewString(), UserID: userID, CreatedAt: now.Add(-48 * time.Hour),
+		ExpiresAt: now.Add(-time.Hour), LastSeen: now.Add(-2 * time.Hour), UserAgent: "test",
+	}
+	activeSession := model.Session{
+		ID: uuid.NewString(), UserID: userID, CreatedAt: now.Add(-time.Hour),
+		ExpiresAt: now.Add(time.Hour), LastSeen: now, UserAgent: "test",
+	}
+	if err := store.InsertSession(ctx, expiredSession, []byte("expired-session-hash")); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.InsertSession(ctx, activeSession, []byte("active-session-hash")); err != nil {
+		t.Fatal(err)
+	}
+
+	blobs, err := storage.NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker := jobs.NewWorker(store, blobs, t.TempDir(), nil)
+	worker.CleanupOnce(ctx)
+
+	var expiredChallenges, activeChallenges, expiredSessions, activeSessions int
+	if err := store.Pool().QueryRow(ctx, `SELECT
+		count(*) FILTER (WHERE id=$1::uuid),
+		count(*) FILTER (WHERE id=$2::uuid)
+		FROM auth_challenges`, expiredChallenge, activeChallenge).
+		Scan(&expiredChallenges, &activeChallenges); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Pool().QueryRow(ctx, `SELECT
+		count(*) FILTER (WHERE id=$1::uuid),
+		count(*) FILTER (WHERE id=$2::uuid)
+		FROM sessions`, expiredSession.ID, activeSession.ID).
+		Scan(&expiredSessions, &activeSessions); err != nil {
+		t.Fatal(err)
+	}
+	if expiredChallenges != 0 || activeChallenges != 1 {
+		t.Fatalf("challenges expired=%d active=%d want 0/1", expiredChallenges, activeChallenges)
+	}
+	if expiredSessions != 0 || activeSessions != 1 {
+		t.Fatalf("sessions expired=%d active=%d want 0/1", expiredSessions, activeSessions)
+	}
+}

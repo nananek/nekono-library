@@ -118,6 +118,10 @@ func newToken() (string, error) {
 	return base64.RawURLEncoding.EncodeToString(b[:]), nil
 }
 
+func isExpired(now, expires time.Time) bool {
+	return !now.Before(expires)
+}
+
 func (s *Service) LoginPassword(ctx context.Context, username, password, userAgent, rateKey string) (string, model.Session, error) {
 	key := "pw:" + rateKey + ":" + username
 	if !s.limiter.Allow(key) {
@@ -170,7 +174,7 @@ func (s *Service) Authenticate(ctx context.Context, token string) (model.Session
 		return model.Session{}, err
 	}
 	now := s.now()
-	if sess.RevokedAt != nil || now.After(sess.ExpiresAt) {
+	if sess.RevokedAt != nil || isExpired(now, sess.ExpiresAt) {
 		return model.Session{}, ErrInvalidCredentials
 	}
 	if err := s.store.TouchSession(ctx, sess.ID, now); err == nil {
@@ -286,7 +290,7 @@ func (s *Service) FinishRegistration(ctx context.Context, challengeID string, r 
 	if err != nil {
 		return model.Passkey{}, ErrInvalidChallenge
 	}
-	if userID != s.userID || s.now().After(expires) {
+	if userID != s.userID || isExpired(s.now(), expires) {
 		return model.Passkey{}, ErrInvalidChallenge
 	}
 	u, _, err := s.waUser(ctx)
@@ -346,7 +350,7 @@ func (s *Service) BeginLogin(ctx context.Context) (*protocol.CredentialAssertion
 }
 
 func (s *Service) FinishLogin(ctx context.Context, challengeID string, r *http.Request, userAgent string) (string, model.Session, error) {
-	rateKey := "pk:" + s.userID
+	rateKey := "pk:" + challengeID
 	if !s.limiter.Allow(rateKey) {
 		return "", model.Session{}, ErrRateLimited
 	}
@@ -354,7 +358,7 @@ func (s *Service) FinishLogin(ctx context.Context, challengeID string, r *http.R
 	if err != nil {
 		return "", model.Session{}, ErrInvalidChallenge
 	}
-	if userID != s.userID || s.now().After(expires) {
+	if userID != s.userID || isExpired(s.now(), expires) {
 		return "", model.Session{}, ErrInvalidChallenge
 	}
 	u, passkeys, err := s.waUser(ctx)
