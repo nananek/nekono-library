@@ -174,6 +174,22 @@ type fakeStore struct {
 	nextCursor         int64
 	bookAssets         map[string]map[string]bool
 	assets             map[string]string
+	uploadQueue        map[string]fakeUploadObject
+	uploadAborts       map[string]fakeUploadAbort
+	uploadLocks        map[string]*sync.Mutex
+	uploadLockMu       sync.Mutex
+}
+
+type fakeUploadAbort struct {
+	uploadID    string
+	objectKey   string
+	multipartID string
+}
+
+type fakeUploadObject struct {
+	uploadID    string
+	state       string
+	multipartID string
 }
 
 type fakeAnnotationElement struct {
@@ -205,6 +221,9 @@ func newFakeStore() *fakeStore {
 		opByID:             map[string]int{},
 		bookAssets:         map[string]map[string]bool{},
 		assets:             map[string]string{},
+		uploadQueue:        map[string]fakeUploadObject{},
+		uploadAborts:       map[string]fakeUploadAbort{},
+		uploadLocks:        map[string]*sync.Mutex{},
 	}
 }
 
@@ -578,6 +597,375 @@ func (f *fakeStore) GetUpload(_ context.Context, id string) (model.Upload, error
 	}
 	return u, nil
 }
+func (f *fakeStore) LockUpload(_ context.Context, id string) (func(), error) {
+	f.uploadLockMu.Lock()
+	m := f.uploadLocks[id]
+	if m == nil {
+		m = &sync.Mutex{}
+		f.uploadLocks[id] = m
+	}
+	f.uploadLockMu.Unlock()
+	m.Lock()
+	return m.Unlock, nil
+}
+
+func (f *fakeStore) RegisterUploadObject(_ context.Context, uploadID, key string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.uploadQueue[key]; !ok {
+		f.uploadQueue[key] = fakeUploadObject{uploadID: uploadID, state: "pending"}
+	}
+	return nil
+}
+
+func (f *fakeStore) MarkUploadObjectReclaim(_ context.Context, uploadID, key string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.uploadQueue[key] = fakeUploadObject{uploadID: uploadID, state: "reclaim"}
+	return nil
+}
+
+func (f *fakeStore) CommitUploadPart(_ context.Context, id, partKey string, info model.UploadPartInfo, setMultipartID string, now time.Time) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	u, ok := f.uploads[id]
+	if !ok {
+		return 0, db.ErrNotFound
+	}
+	if u.State != "open" {
+		return 0, db.ErrUploadNotOpen
+	}
+	if now.After(u.ExpiresAt) {
+		return 0, db.ErrUploadExpired
+	}
+	if u.Parts == nil {
+		u.Parts = map[string]model.UploadPartInfo{}
+	}
+	if old, ok := u.Parts[partKey]; ok && old.Key != "" && old.Key != info.Key {
+		if q, ok := f.uploadQueue[old.Key]; ok {
+			q.state = "reclaim"
+			f.uploadQueue[old.Key] = q
+		}
+	}
+	u.Version++
+	if info.Seq == 0 {
+		info.Seq = u.Version
+	}
+	u.Parts[partKey] = info
+	var total int64
+	for _, p := range u.Parts {
+		total += p.Size
+	}
+	u.Received = total
+	if setMultipartID != "" {
+		u.MultipartID = setMultipartID
+	}
+	if info.Key != "" {
+		f.uploadQueue[info.Key] = fakeUploadObject{uploadID: id, state: "active"}
+	}
+	f.uploads[id] = u
+	return total, nil
+}
+
+func (f *fakeStore) BeginUploadFinalizing(_ context.Context, id string, now time.Time) (model.Upload, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	u, ok := f.uploads[id]
+	if !ok {
+		return u, db.ErrNotFound
+	}
+	if u.State == "finalizing" {
+		return u, nil
+	}
+	if u.State != "open" {
+		return u, db.ErrUploadNotOpen
+	}
+	if now.After(u.ExpiresAt) {
+		return u, db.ErrUploadExpired
+	}
+	u.State = "finalizing"
+	u.Version++
+	f.uploads[id] = u
+	return u, nil
+}
+
+func (f *fakeStore) FinishUploadFinalization(_ context.Context, id string, baseSize int64, abortMultipartID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	u, ok := f.uploads[id]
+	if !ok {
+		return db.ErrNotFound
+	}
+	if u.State != "finalizing" {
+		if u.State == "open" && u.Mode == "chunked" && u.MultipartID == uploadStagedMode && u.BaseSize == baseSize {
+			return nil
+		}
+		return db.ErrUploadNotOpen
+	}
+	if abortMultipartID != "" {
+		key := u.ObjectKey + "\x00" + abortMultipartID
+		f.uploadAborts[key] = fakeUploadAbort{uploadID: id, objectKey: u.ObjectKey, multipartID: abortMultipartID}
+	}
+	u.State = "open"
+	u.Mode = "chunked"
+	u.MultipartID = uploadStagedMode
+	u.BaseSize = baseSize
+	u.Version++
+	if baseSize > 0 {
+		f.uploadQueue[u.ObjectKey] = fakeUploadObject{uploadID: id, state: "active"}
+	}
+	f.uploads[id] = u
+	return nil
+}
+
+func (f *fakeStore) BeginUploadCompleting(_ context.Context, id string, metadata map[string]any, now time.Time) (model.Upload, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	u, ok := f.uploads[id]
+	if !ok {
+		return u, db.ErrNotFound
+	}
+	if u.State == "completing" {
+		if db.UploadUsesLegacyMultipart(u) {
+			if err := db.ValidateLegacyMultipartUpload(u); err != nil {
+				return u, err
+			}
+		} else if err := db.ValidateChunkedUpload(u); err != nil {
+			return u, err
+		}
+		return u, nil
+	}
+	if u.State != "open" {
+		return u, db.ErrUploadNotOpen
+	}
+	if now.After(u.ExpiresAt) {
+		return u, db.ErrUploadExpired
+	}
+	if db.UploadUsesLegacyMultipart(u) {
+		if err := db.ValidateLegacyMultipartUpload(u); err != nil {
+			return u, err
+		}
+	} else if err := db.ValidateChunkedUpload(u); err != nil {
+		return u, err
+	}
+	u.State = "completing"
+	u.Metadata = metadata
+	u.FinalSHA256 = ""
+	u.Version++
+	if q, ok := f.uploadQueue[u.ObjectKey]; !ok || q.state != "active" {
+		f.uploadQueue[u.ObjectKey] = fakeUploadObject{uploadID: id, state: "pending"}
+	}
+	f.uploadQueue[storage.UploadFinalKey(id)] = fakeUploadObject{uploadID: id, state: "pending"}
+	f.uploads[id] = u
+	return u, nil
+}
+
+func (f *fakeStore) RecordUploadFinal(_ context.Context, id, finalKey, finalSHA string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	u, ok := f.uploads[id]
+	if !ok {
+		return db.ErrNotFound
+	}
+	if u.State != "completing" {
+		return db.ErrUploadNotOpen
+	}
+	u.FinalSHA256 = finalSHA
+	u.Version++
+	f.uploads[id] = u
+	f.uploadQueue[finalKey] = fakeUploadObject{uploadID: id, state: "active"}
+	return nil
+}
+
+func (f *fakeStore) FinalizeCompletedUpload(_ context.Context, id string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	u, ok := f.uploads[id]
+	if !ok {
+		return "", db.ErrNotFound
+	}
+	if u.State != "completing" {
+		return "", db.ErrUploadNotOpen
+	}
+	f.nextJobID++
+	jobID := uuid.NewString()
+	f.jobs[jobID] = model.Job{ID: jobID, Kind: "import_upload", Args: map[string]any{"upload_id": id}, State: "pending", CreatedAt: time.Now()}
+	u.State = "completed"
+	u.JobID = &jobID
+	u.Version++
+	f.uploads[id] = u
+	f.uploadQueue[u.ObjectKey] = fakeUploadObject{uploadID: id, state: "active"}
+	for key, q := range f.uploadQueue {
+		if q.uploadID == id && key != u.ObjectKey && (q.state == "active" || q.state == "pending") {
+			q.state = "reclaim"
+			f.uploadQueue[key] = q
+		}
+	}
+	for _, p := range u.Parts {
+		if p.Key != "" && p.Key != u.ObjectKey {
+			f.uploadQueue[p.Key] = fakeUploadObject{uploadID: id, state: "reclaim"}
+		}
+	}
+	f.uploadQueue[storage.UploadFinalKey(id)] = fakeUploadObject{uploadID: id, state: "reclaim"}
+	return jobID, nil
+}
+
+func (f *fakeStore) RevertUploadCompletingToOpen(_ context.Context, id string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	u, ok := f.uploads[id]
+	if !ok {
+		return db.ErrNotFound
+	}
+	if u.State != "completing" {
+		return db.ErrUploadNotOpen
+	}
+	u.State = "open"
+	u.FinalSHA256 = ""
+	u.Version++
+	f.uploads[id] = u
+	if q, ok := f.uploadQueue[u.ObjectKey]; ok && q.state == "pending" {
+		delete(f.uploadQueue, u.ObjectKey)
+	}
+	if q, ok := f.uploadQueue[storage.UploadFinalKey(id)]; ok && q.state == "pending" {
+		delete(f.uploadQueue, storage.UploadFinalKey(id))
+	}
+	return nil
+}
+
+func (f *fakeStore) RevertCompletingToStagedBase(_ context.Context, id string, baseSize int64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	u, ok := f.uploads[id]
+	if !ok {
+		return db.ErrNotFound
+	}
+	if u.State != "completing" {
+		return db.ErrUploadNotOpen
+	}
+	u.State = "open"
+	u.Mode = "chunked"
+	u.MultipartID = uploadStagedMode
+	u.BaseSize = baseSize
+	u.FinalSHA256 = ""
+	u.Version++
+	f.uploads[id] = u
+	f.uploadQueue[u.ObjectKey] = fakeUploadObject{uploadID: id, state: "active"}
+	if q, ok := f.uploadQueue[storage.UploadFinalKey(id)]; ok && q.state == "pending" {
+		delete(f.uploadQueue, storage.UploadFinalKey(id))
+	}
+	return nil
+}
+
+func (f *fakeStore) RemoveUpload(_ context.Context, id string) (model.Upload, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	u, ok := f.uploads[id]
+	if !ok {
+		return u, db.ErrNotFound
+	}
+	for key, q := range f.uploadQueue {
+		if q.uploadID == id && (q.state == "active" || q.state == "pending") {
+			q.state = "reclaim"
+			f.uploadQueue[key] = q
+		}
+	}
+	keys := map[string]string{u.ObjectKey: "", storage.UploadFinalKey(id): ""}
+	if db.UploadUsesLegacyMultipart(u) && u.MultipartID != "" {
+		keys[u.ObjectKey] = u.MultipartID
+	}
+	for _, p := range u.Parts {
+		if p.Key != "" {
+			keys[p.Key] = ""
+		}
+	}
+	for key, multipartID := range keys {
+		f.uploadQueue[key] = fakeUploadObject{uploadID: id, state: "reclaim", multipartID: multipartID}
+	}
+	delete(f.uploads, id)
+	return u, nil
+}
+
+func (f *fakeStore) ReclaimUploadObjects(ctx context.Context, uploadID string, limit int, deleteBlob func(context.Context, string) error, abortMultipart func(context.Context, string, string) error) (int, error) {
+	f.mu.Lock()
+	type item struct{ key, multipartID string }
+	var items []item
+	for key, q := range f.uploadQueue {
+		if q.uploadID == uploadID && q.state == "reclaim" {
+			items = append(items, item{key: key, multipartID: q.multipartID})
+		}
+	}
+	f.mu.Unlock()
+	if limit > 0 && len(items) > limit {
+		items = items[:limit]
+	}
+	count := 0
+	var firstErr error
+	for _, it := range items {
+		ok := true
+		if it.multipartID != "" {
+			if abortMultipart == nil {
+				ok = false
+			} else if err := abortMultipart(ctx, it.key, it.multipartID); err != nil {
+				ok = false
+				if firstErr == nil {
+					firstErr = err
+				}
+			}
+		}
+		if deleteBlob != nil {
+			if err := deleteBlob(ctx, it.key); err != nil {
+				ok = false
+				if firstErr == nil {
+					firstErr = err
+				}
+			}
+		}
+		if !ok {
+			continue
+		}
+		f.mu.Lock()
+		if q, exists := f.uploadQueue[it.key]; exists && q.state == "reclaim" {
+			delete(f.uploadQueue, it.key)
+		}
+		f.mu.Unlock()
+		count++
+	}
+	return count, firstErr
+}
+
+func (f *fakeStore) ReclaimUploadMultipartAborts(ctx context.Context, uploadID string, limit int, abortMultipart func(context.Context, string, string) error) (int, error) {
+	f.mu.Lock()
+	var keys []string
+	var items []fakeUploadAbort
+	for key, it := range f.uploadAborts {
+		if uploadID == "" || it.uploadID == uploadID {
+			keys = append(keys, key)
+			items = append(items, it)
+		}
+	}
+	f.mu.Unlock()
+	if limit > 0 && len(items) > limit {
+		keys = keys[:limit]
+		items = items[:limit]
+	}
+	count := 0
+	var firstErr error
+	for i, it := range items {
+		if err := abortMultipart(ctx, it.objectKey, it.multipartID); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		f.mu.Lock()
+		delete(f.uploadAborts, keys[i])
+		f.mu.Unlock()
+		count++
+	}
+	return count, firstErr
+}
+
 func (f *fakeStore) SetUploadPart(_ context.Context, id string, part int, info model.UploadPartInfo) (int64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

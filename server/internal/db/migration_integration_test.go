@@ -190,3 +190,88 @@ func TestIntegrationMigrationUpgradePaths(t *testing.T) {
 		})
 	}
 }
+
+func TestIntegrationMigration005MarksLegacyStagedUploads(t *testing.T) {
+	dsn := os.Getenv("LIBRARY_TEST_DATABASE_DSN")
+	if dsn == "" {
+		t.Skip("LIBRARY_TEST_DATABASE_DSN is not set")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	cfg, err := pgx.ParseConfig(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminCfg := cfg.Copy()
+	adminCfg.Database = "postgres"
+	admin, err := pgx.ConnectConfig(ctx, adminCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close(ctx)
+	dbName := "mig005_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:10]
+	if _, err := admin.Exec(ctx, `DROP DATABASE IF EXISTS `+dbName+` WITH (FORCE)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admin.Exec(ctx, `CREATE DATABASE `+dbName); err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Exec(context.Background(), `DROP DATABASE IF EXISTS `+dbName+` WITH (FORCE)`)
+	caseCfg := cfg.Copy()
+	caseCfg.Database = dbName
+	conn, err := pgx.ConnectConfig(ctx, caseCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{
+		"migrations/001_init.sql",
+		"migrations/002_annotation_sync.sql",
+		"migrations/003_book_assets.sql",
+		"migrations/004_asset_lifecycle.sql",
+	} {
+		sqlBytes, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.Exec(ctx, string(sqlBytes)); err != nil {
+			t.Fatalf("apply %s: %v", name, err)
+		}
+	}
+	if _, err := conn.Exec(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
+		name text PRIMARY KEY,
+		applied_at timestamptz NOT NULL DEFAULT now()
+	)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(ctx, `INSERT INTO schema_migrations(name) VALUES
+		('migrations/001_init.sql'), ('migrations/002_annotation_sync.sql'),
+		('migrations/003_book_assets.sql'), ('migrations/004_asset_lifecycle.sql')
+		ON CONFLICT DO NOTHING`); err != nil {
+		t.Fatal(err)
+	}
+	id := uuid.NewString()
+	if _, err := conn.Exec(ctx, `INSERT INTO uploads(id, state, filename, size, object_key, expires_at, chunk_size, multipart_id, parts)
+		VALUES($1::uuid, 'open', 'legacy.bin', 10, 'uploads/' || $1::text, now() + interval '1 hour', 1024, 'staged',
+		'{"-1":{"etag":"staged","size":5,"offset":0},"-6":{"etag":"staged","size":5,"offset":5}}'::jsonb)`, id); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	store, err := db.Open(ctx, replaceDBName(dsn, dbName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	var mode string
+	var baseSize int64
+	if err := store.Pool().QueryRow(ctx, `SELECT mode, base_size FROM uploads WHERE id=$1::uuid`, id).Scan(&mode, &baseSize); err != nil {
+		t.Fatal(err)
+	}
+	if mode != "legacy_staged" || baseSize != 0 {
+		t.Fatalf("legacy staged upload mode=%q base_size=%d want legacy_staged/0", mode, baseSize)
+	}
+}
