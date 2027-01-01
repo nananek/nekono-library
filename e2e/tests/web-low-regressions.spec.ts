@@ -39,10 +39,17 @@ test('upload retry after failure restarts the new session from offset zero', asy
   const chunkSize = 16 * 1024 * 1024;
   const bigPdf = padPdfToSize(sample, chunkSize + 1024 * 1024);
   const putOffsets: string[] = [];
+  const deletedUploads: string[] = [];
+  let failedUploadId = '';
   let failedOnce = false;
   await page.route('**/api/v1/uploads/**', async (route) => {
     const req = route.request();
+    const uploadId = decodeURIComponent(new URL(req.url()).pathname.split('/').pop() || '');
+    if (req.method() === 'DELETE') {
+      deletedUploads.push(uploadId);
+    }
     if (req.method() === 'PUT') {
+      if (!failedUploadId) failedUploadId = uploadId;
       const offset = new URL(req.url()).searchParams.get('offset') || '';
       putOffsets.push(offset);
       if (offset !== '0' && !failedOnce) {
@@ -69,9 +76,11 @@ test('upload retry after failure restarts the new session from offset zero', asy
     await expect(page.locator('#up-error')).toContainText('injected upload failure', { timeout: 60_000 });
     await expect(page.locator('#up-start')).toBeEnabled();
     expect(putOffsets).toEqual(['0', String(chunkSize)]);
+    expect(failedUploadId).not.toBe('');
     const retryStart = putOffsets.length;
     await page.click('#up-start');
     await expect(page.locator('#up-status')).toContainText('取り込み完了', { timeout: 90_000 });
+    expect(deletedUploads).toContain(failedUploadId);
     expect(putOffsets.slice(retryStart)).toEqual(['0', String(chunkSize)]);
     await expect(page.locator('#up-complete')).toBeVisible();
   } finally {
