@@ -82,7 +82,7 @@ ID は UUID、時刻は `timestamptz`、構造化データは `jsonb` です。
 | `users` / `passkeys` / `sessions` / `auth_challenges` / `agent_tokens` | 認証情報。パスワード平文は持たない |
 | `approvals` / `audit_log` | 承認依頼と実行・監査履歴 |
 
-描画順は `elements.render_order` の昇順（同値なら `updated_at`、`elem_id` 順）です。取り込みは parsed.Elements の配列順をそのまま採番し、注釈追加の新規要素・再追加要素は同じページの最大値 + 1 で最前面に置き、既存要素の更新では順序を変えません。注釈は PDF pt 座標（原点左上、y 下向き）で表します。GoodNotes 内部座標は 11/6 倍なので、ストローク点と frame は `pt = gn * 6 / 11` で変換し、y 反転は行いません。frame は field 2 の左上座標を優先し、field 2 が無い場合だけ field 3 の中心座標を `x - w/2, y - h/2` で左上へ補正します。型は `stroke`（ペン・マーカー）、`text`、`image` で、`image` は添付画像の blob を参照します。点は `[x, y, pressure?, tiltX?, tiltY?]` を持てます。`text` は `text`・`frame`・`font`（`sans`・`serif`・`rounded`。未指定・空は `sans`）・`font_size`（PDF pt）・`color`（RGBA 0〜1）・`align`（`left`・`center`・`right`）を持ちます。
+描画順は `elements.render_order` の昇順（同値なら `updated_at`、`elem_id` 順）です。取り込みは parsed.Elements の配列順をそのまま採番し、注釈追加の新規要素・再追加要素は同じページの最大値 + 1 で最前面に置き、既存要素の更新では順序を変えません。migration 006 は既存行を `book_id, page_idx` ごとに `updated_at ASC, elem_id ASC` の 1 始まりの `render_order` へ backfill します。注釈は PDF pt 座標（原点左上、y 下向き）で表します。GoodNotes 内部座標は 11/6 倍なので、ストローク点と frame は `pt = gn * 6 / 11` で変換し、y 反転は行いません。frame は field 2 の左上座標を優先し、field 2 が無い場合だけ field 3 の中心座標を `x - w/2, y - h/2` で左上へ補正します。型は `stroke`（ペン・マーカー）、`text`、`image` で、`image` は添付画像の blob を参照します。点は `[x, y, pressure?, tiltX?, tiltY?]` を持てます。`text` は `text`・`frame`・`font`（`sans`・`serif`・`rounded`。未指定・空は `sans`）・`font_size`（PDF pt）・`color`（RGBA 0〜1）・`align`（`left`・`center`・`right`）を持ちます。
 
 - 編集は `POST /books/{id}/ops` へ `{op_id, page_idx, elem_id, kind: upsert|delete, element?, lww: {counter, hash}, device_id}` を送ります。`page_idx` は1始まりのページ番号です。
 - 競合は要素単位の LWW で、`(counter, hash, device_id)` の順に勝者を決めます。同じ `op_id` の再送は重複として扱い、内容が違えば409です。

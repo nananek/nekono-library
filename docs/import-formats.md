@@ -27,7 +27,7 @@
 
 ### 1.1 注釈付き PDF 書き出しとの対応
 
-`.goodnotes` 取り込みで保存した `elements` は、そのまま注釈付き PDF 書き出しの入力になります。ストロークは `pen` / `marker` の種別・色（`color[3]` が 1 未満なら marker）・幅・点列、テキストボックスは field 8 の RTF または field 21/32 由来の `text`・`frame`・`font`（sans/serif/rounded）・`font_size`（PDF pt）・`color`・`align`、画像は `attachment` の sha256 と `frame` を使います。書き出しはページ順と要素順を保ち、背景のページ画像の上にベクターで重ねます。field 32 の field 5 マーカーは text 要素の直前の marker stroke として保存されるため、テキストがマーカーの上に描画されます。DB では `elements.render_order` に取り込み配列順を保存し、ページ要素の取得と書き出しは `render_order ASC, updated_at ASC, elem_id ASC` で並べます。注釈追加の新規要素と削除済み要素の再追加は同じページの最大 `render_order` + 1 で最前面に置き、既存要素の更新は順序を維持します。
+`.goodnotes` 取り込みで保存した `elements` は、そのまま注釈付き PDF 書き出しの入力になります。ストロークは `pen` / `marker` の種別・色（`color[3]` が 1 未満なら marker）・幅・点列、テキストボックスは field 8 の RTF または field 21/32 由来の `text`・`frame`・`font`（sans/serif/rounded）・`font_size`（PDF pt）・`color`・`align`、画像は `attachment` の sha256 と `frame` を使います。書き出しはページ順と要素順を保ち、背景のページ画像の上にベクターで重ねます。field 32 の field 5 マーカーは text 要素の直前の marker stroke として保存されるため、テキストがマーカーの上に描画されます。DB では `elements.render_order` に取り込み配列順を保存し、ページ要素の取得と書き出しは `render_order ASC, updated_at ASC, elem_id ASC` で並べます。migration 006 は既存行の `render_order` を `book_id, page_idx` ごとに `updated_at ASC, elem_id ASC` の 1 始まりの行番号で backfill するため、移行前から存在する要素も更新で順序が変わりません。注釈追加の新規要素と削除済み要素の再追加は同じページの最大 `render_order` + 1 で最前面に置き、既存要素の更新は順序を維持します。
 
 `.goodnotes` への書き戻しは行いません。リポジトリには小さな固定 fixture（`server/internal/importer/testdata/` の `goodnotes-textbox`・`goodnotes-highlights`・`goodnotes-test2` の `.goodnotes` と書き出し PDF）を同梱し、通常のテストで構造と寸法を検証します。`goodnotes-test2` は 1 ページ A4 で、空白 PDF 添付を画像化した背景、JPEG 添付の field 1 画像要素、field 32 テキスト 3 件（フレーム全体を覆うオレンジのマーカーが分離された「サルの自撮りはパブリックドメインらしい」、f3 の赤文字でマーカーなしの「まじか！」、既定黒の LOREM）、既存の field 7 ストロークとテキスト由来マーカーを含みます。
 
