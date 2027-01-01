@@ -157,10 +157,32 @@ test('service worker serves shell network-first online and falls back to shell c
 
   await page.evaluate(async () => {
     const shell = await caches.open('nekono-shell-v10');
+    await shell.put('/', new Response('<!doctype html><title>stale-shell</title><div id="stale-shell">stale</div>', {
+      headers: { 'Content-Type': 'text/html' },
+    }));
     await shell.put('/app.js', new Response('window.__STALE_SHELL__ = true;', {
       headers: { 'Content-Type': 'text/javascript' },
     }));
   });
+  const versionedNavigation = await page.evaluate(async () => {
+    const versionedUrl = new URL('/?_v=e2e-shell', location.origin).toString();
+    const res = await fetch(versionedUrl);
+    const text = await res.text();
+    const shell = await caches.open('nekono-shell-v10');
+    const versioned = await shell.match(versionedUrl);
+    const unversioned = await shell.match('/');
+    return {
+      ok: res.ok,
+      current: text.includes('<title>nekono-library</title>'),
+      versionedCached: !!versioned,
+      unversionedText: unversioned ? await unversioned.text() : '',
+    };
+  });
+  expect(versionedNavigation.ok).toBe(true);
+  expect(versionedNavigation.current).toBe(true);
+  expect(versionedNavigation.versionedCached).toBe(true);
+  expect(versionedNavigation.unversionedText).not.toContain('stale-shell');
+  expect(versionedNavigation.unversionedText).toContain('<title>nekono-library</title>');
   const onlineApp = await page.evaluate(async () => {
     const res = await fetch('/app.js');
     const text = await res.text();
@@ -179,6 +201,9 @@ test('service worker serves shell network-first online and falls back to shell c
   await context.setOffline(true);
   try {
     await page.reload({ waitUntil: 'domcontentloaded' });
+    await expect(page.locator('#login-form')).toBeVisible({ timeout: 10_000 });
+    await expect(page).toHaveTitle('nekono-library');
+    await page.goto('/?_v=offline-stamp', { waitUntil: 'domcontentloaded' });
     await expect(page.locator('#login-form')).toBeVisible({ timeout: 10_000 });
     await expect(page).toHaveTitle('nekono-library');
     const offlineApp = await page.evaluate(async () => {

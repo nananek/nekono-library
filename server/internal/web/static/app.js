@@ -467,14 +467,17 @@ function viewerDocHash(bookId, pageIndex, query = '') {
   return `#/doc/${encodeURIComponent(bookId)}/${pageNumberFromIndex(pageIndex)}${suffix}`;
 }
 
+function decodeHashSegment(segment, fallback = segment) {
+  try { return decodeURIComponent(segment); } catch { return fallback; }
+}
+
 function parseHash() {
   const h = location.hash || '#/';
   const settingsMatch = h.match(/^#\/settings(?:\/|\?|$)/);
   if (settingsMatch) return { name: 'settings' };
   const viewerMatch = h.match(/^#\/doc\/([^/?#]+)(?:\/([^/?#]*))?(\?.*)?$/);
   if (viewerMatch) {
-    let bookId = viewerMatch[1];
-    try { bookId = decodeURIComponent(bookId); } catch { /* use raw segment */ }
+    const bookId = decodeHashSegment(viewerMatch[1]);
     const rawPage = viewerMatch[2] ?? '';
     const pageNum = /^\d+$/.test(rawPage) ? Number(rawPage) : 1;
     return {
@@ -485,7 +488,7 @@ function parseHash() {
     };
   }
   const libMatch = h.match(/^#\/lib\/([^?#]+)(?:\?.*)?$/);
-  if (libMatch) return { name: 'library', folder: decodeURIComponent(libMatch[1]) };
+  if (libMatch) return { name: 'library', folder: decodeHashSegment(libMatch[1], null) };
   return { name: 'library', folder: null };
 }
 
@@ -1896,6 +1899,12 @@ function openUploadModal(file) {
     const pct = total ? Math.min(100, Math.round(done / total * 100)) : 0;
     $('up-progress').style.width = pct + '%';
   };
+  const discardUpload = async () => {
+    const id = uploadId;
+    uploadId = null;
+    if (!id || completedBookId) return;
+    try { await api(`/api/v1/uploads/${encodeURIComponent(id)}`, { method: 'DELETE' }); } catch {}
+  };
   const closeModal = async ({ deleteUpload = true } = {}) => {
     if (closed) return;
     closed = true;
@@ -1904,9 +1913,7 @@ function openUploadModal(file) {
     resumeWaiters.forEach((r) => r());
     document.removeEventListener('keydown', onKey, true);
     backdrop.remove();
-    if (deleteUpload && uploadId && !completedBookId) {
-      try { await api(`/api/v1/uploads/${encodeURIComponent(uploadId)}`, { method: 'DELETE' }); } catch {}
-    }
+    if (deleteUpload) await discardUpload();
   };
   const onKey = (ev) => {
     if (ev.key === 'Escape') {
@@ -1930,6 +1937,9 @@ function openUploadModal(file) {
   $('up-start').addEventListener('click', async () => {
     $('up-start').disabled = true;
     $('up-error').textContent = '';
+    await discardUpload();
+    offset = 0;
+    setProgress(0, file.size);
     try {
       const meta = {
         title: $('up-title').value.trim(),
