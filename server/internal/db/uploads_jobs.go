@@ -37,10 +37,12 @@ func (s *Store) InsertUpload(ctx context.Context, u model.Upload) error {
 		}
 	}
 	_, err := s.pool.Exec(ctx, `INSERT INTO uploads(id, state, filename, size, sha256, received, object_key, metadata,
-		job_id, expires_at, created_at, chunk_size, multipart_id, parts, mode, version, base_size, final_sha256)
-		VALUES($1::uuid, $2, $3, $4, $5, $6, $7, $8, $9::uuid, $10, $11, $12, $13, $14, $15, $16, $17, $18)`,
+		job_id, expires_at, created_at, chunk_size, multipart_id, parts, mode, version, base_size, final_sha256,
+		completed_at, importing_at)
+		VALUES($1::uuid, $2, $3, $4, $5, $6, $7, $8, $9::uuid, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)`,
 		u.ID, u.State, u.Filename, u.Size, u.SHA256, u.Received, u.ObjectKey, meta, u.JobID,
-		u.ExpiresAt, u.CreatedAt, u.ChunkSize, u.MultipartID, parts, mode, u.Version, u.BaseSize, u.FinalSHA256)
+		u.ExpiresAt, u.CreatedAt, u.ChunkSize, u.MultipartID, parts, mode, u.Version, u.BaseSize, u.FinalSHA256,
+		u.CompletedAt, u.ImportingAt)
 	return err
 }
 
@@ -49,7 +51,8 @@ func scanUpload(row interface{ Scan(...any) error }) (model.Upload, error) {
 	var meta, parts []byte
 	var size, received, chunk, version, baseSize int64
 	err := row.Scan(&u.ID, &u.State, &u.Filename, &size, &u.SHA256, &received, &u.ObjectKey, &meta,
-		&u.JobID, &u.ExpiresAt, &u.CreatedAt, &chunk, &u.MultipartID, &parts, &u.Mode, &version, &baseSize, &u.FinalSHA256)
+		&u.JobID, &u.ExpiresAt, &u.CreatedAt, &chunk, &u.MultipartID, &parts, &u.Mode, &version, &baseSize, &u.FinalSHA256,
+		&u.CompletedAt, &u.ImportingAt)
 	if err != nil {
 		return u, err
 	}
@@ -70,7 +73,7 @@ func scanUpload(row interface{ Scan(...any) error }) (model.Upload, error) {
 	return u, nil
 }
 
-const uploadCols = `id::text, state, filename, size, sha256, received, object_key, metadata, job_id::text, expires_at, created_at, chunk_size, multipart_id, parts, mode, version, base_size, final_sha256`
+const uploadCols = `id::text, state, filename, size, sha256, received, object_key, metadata, job_id::text, expires_at, created_at, chunk_size, multipart_id, parts, mode, version, base_size, final_sha256, completed_at, importing_at`
 
 func (s *Store) GetUpload(ctx context.Context, id string) (model.Upload, error) {
 	u, err := scanUpload(s.pool.QueryRow(ctx, `SELECT `+uploadCols+` FROM uploads WHERE id=$1::uuid`, id))
@@ -533,7 +536,7 @@ func (s *Store) FinalizeCompletedUpload(ctx context.Context, id string) (string,
 	if _, err := tx.Exec(ctx, `INSERT INTO jobs(id, kind, args, state) VALUES($1::uuid, 'import_upload', $2, 'pending')`, jobID, args); err != nil {
 		return "", err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE uploads SET state='completed', job_id=$2::uuid, version=version+1 WHERE id=$1::uuid`, id, jobID); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE uploads SET state='completed', job_id=$2::uuid, completed_at=now(), importing_at=NULL, version=version+1 WHERE id=$1::uuid`, id, jobID); err != nil {
 		return "", err
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO upload_reclaim_queue(object_key, upload_id, state, enqueued_at, updated_at)
@@ -633,7 +636,8 @@ func (s *Store) CompleteUpload(ctx context.Context, id string, metadata map[stri
 	if len(meta) == 0 || string(meta) == "null" {
 		meta = []byte("{}")
 	}
-	tag, err := s.pool.Exec(ctx, `UPDATE uploads SET state='completed', metadata=$2, job_id=$3::uuid WHERE id=$1::uuid AND state='open'`,
+	tag, err := s.pool.Exec(ctx, `UPDATE uploads SET state='completed', metadata=$2, job_id=$3::uuid,
+		completed_at=now(), importing_at=NULL WHERE id=$1::uuid AND state='open'`,
 		id, meta, jobID)
 	if err != nil {
 		return err
@@ -642,6 +646,48 @@ func (s *Store) CompleteUpload(ctx context.Context, id string, metadata map[stri
 		return ErrNotFound
 	}
 	return nil
+}
+
+// BeginUploadImporting leases a finalized upload to the import worker. The
+// completed timestamp is preserved, while importing_at is refreshed so a
+// live import is never mistaken for a crashed one by stale-upload cleanup.
+func (s *Store) BeginUploadImporting(ctx context.Context, id string) (model.Upload, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return model.Upload{}, err
+	}
+	defer tx.Rollback(ctx)
+	u, err := scanUpload(tx.QueryRow(ctx, `SELECT `+uploadCols+` FROM uploads WHERE id=$1::uuid FOR UPDATE`, id))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return u, ErrNotFound
+	}
+	if err != nil {
+		return u, err
+	}
+	now := time.Now()
+	switch u.State {
+	case "completed":
+		if u.CompletedAt == nil {
+			u.CompletedAt = &now
+		}
+		u.State = "importing"
+		u.ImportingAt = &now
+		if _, err := tx.Exec(ctx, `UPDATE uploads SET state='importing', completed_at=COALESCE(completed_at, $2), importing_at=$2, version=version+1
+			WHERE id=$1::uuid`, id, now); err != nil {
+			return u, err
+		}
+	case "importing":
+		u.ImportingAt = &now
+		if _, err := tx.Exec(ctx, `UPDATE uploads SET importing_at=$2, version=version+1 WHERE id=$1::uuid`, id, now); err != nil {
+			return u, err
+		}
+	default:
+		return u, ErrUploadNotOpen
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return u, err
+	}
+	return u, nil
 }
 
 func (s *Store) DeleteUpload(ctx context.Context, id string) error {
@@ -871,6 +917,27 @@ func (s *Store) ReclaimUploadMultipartAborts(ctx context.Context, uploadID strin
 func (s *Store) ListExpiredUploads(ctx context.Context, before time.Time) ([]model.Upload, error) {
 	rows, err := s.pool.Query(ctx, `SELECT `+uploadCols+` FROM uploads
 		WHERE state IN ('open','expired','finalizing','completing') AND expires_at < $1`, before)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.Upload
+	for rows.Next() {
+		u, err := scanUpload(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, u)
+	}
+	return out, rows.Err()
+}
+
+// ListStaleCompletedUploads returns completed uploads that never started
+// importing and importing uploads whose worker stopped without cleanup.
+func (s *Store) ListStaleCompletedUploads(ctx context.Context, before time.Time) ([]model.Upload, error) {
+	rows, err := s.pool.Query(ctx, `SELECT `+uploadCols+` FROM uploads
+		WHERE state IN ('completed','importing')
+		AND COALESCE(importing_at, completed_at, created_at) < $1`, before)
 	if err != nil {
 		return nil, err
 	}

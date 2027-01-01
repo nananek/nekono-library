@@ -258,6 +258,9 @@ func runServer() error {
 	}
 	hub := events.NewHub()
 	if cfg.WorkerEnabled {
+		if err := store.RecoverJobs(ctx); err != nil {
+			log.Printf("worker: recover jobs: %q", err)
+		}
 		for i := 0; i < cfg.WorkerCount; i++ {
 			worker := jobs.NewWorker(store, blobs, cfg.CacheDir, hub)
 			worker.Start(ctx)

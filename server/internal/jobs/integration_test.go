@@ -12,8 +12,10 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -655,6 +657,293 @@ func TestIntegrationCleanupPurgesExpiredAuthRows(t *testing.T) {
 	} {
 		if got := countPresent(tc.table, tc.id); got != tc.want {
 			t.Fatalf("after concurrent cleanup %s %s count=%d want=%d", tc.table, tc.id, got, tc.want)
+		}
+	}
+}
+
+type zeroReader struct{}
+
+func (zeroReader) Read(p []byte) (int, error) {
+	clear(p)
+	return len(p), nil
+}
+
+func TestIntegrationImportNonPDFDoesNotLoadWholeUpload(t *testing.T) {
+	dsn := os.Getenv("LIBRARY_TEST_DATABASE_DSN")
+	if dsn == "" {
+		t.Skip("LIBRARY_TEST_DATABASE_DSN is not set")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	store, err := db.Open(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	lockConn, err := store.Pool().Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lockConn.Release()
+	if _, err := lockConn.Exec(ctx, `SELECT pg_advisory_lock(4242424242)`); err != nil {
+		t.Fatal(err)
+	}
+	defer lockConn.Exec(context.Background(), `SELECT pg_advisory_unlock(4242424242)`)
+	if _, err := store.Pool().Exec(ctx, `TRUNCATE books, folders, tags, book_tags, pages, page_text_revisions,
+		ops, elements, outlines, jobs, uploads, users, passkeys, auth_challenges, sessions,
+		agent_tokens, approvals, audit_log, devices, assets, book_assets, asset_reservations,
+		asset_reclaim_queue, upload_reclaim_queue, upload_multipart_aborts RESTART IDENTITY CASCADE`); err != nil {
+		t.Fatalf("truncate: %v", err)
+	}
+	blobs, err := storage.NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const paddingSize = 48 << 20
+	zipPath := filepath.Join(t.TempDir(), "large.goodnotes")
+	zf, err := os.Create(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(zf)
+	if w, err := zw.Create("index.events.pb"); err != nil {
+		t.Fatal(err)
+	} else if _, err := w.Write(nil); err != nil {
+		t.Fatal(err)
+	}
+	pw, err := zw.CreateHeader(&zip.FileHeader{Name: "padding.bin", Method: zip.Store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.CopyN(pw, zeroReader{}, paddingSize); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := zf.Close(); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	uploadID := uuid.NewString()
+	key := storage.UploadKey(uploadID)
+	rf, err := os.Open(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := blobs.Put(ctx, key, rf, info.Size(), "application/octet-stream"); err != nil {
+		rf.Close()
+		t.Fatal(err)
+	}
+	rf.Close()
+	if err := store.InsertUpload(ctx, model.Upload{
+		ID: uploadID, State: "open", Filename: "large.goodnotes", Size: info.Size(),
+		ObjectKey: key, ExpiresAt: time.Now().Add(time.Hour), CreatedAt: time.Now(), ChunkSize: 16 << 20,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	jobID, err := store.CreateJob(ctx, "import_upload", map[string]any{"upload_id": uploadID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CompleteUpload(ctx, uploadID, map[string]any{}, jobID); err != nil {
+		t.Fatal(err)
+	}
+	worker := jobs.NewWorker(store, blobs, t.TempDir(), nil)
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	processed, err := worker.RunOnce(ctx)
+	runtime.ReadMemStats(&after)
+	if err != nil || !processed {
+		t.Fatalf("RunOnce: processed=%v err=%v", processed, err)
+	}
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 16<<20 {
+		t.Fatalf("import of non-PDF allocated %d bytes (>=16MiB); whole upload was likely read into memory", allocated)
+	}
+	if _, err := store.GetUpload(ctx, uploadID); err == nil {
+		t.Fatal("imported upload row should be removed after processing")
+	}
+	if _, err := blobs.Stat(ctx, key); err == nil {
+		t.Fatal("imported upload object should be removed after processing")
+	}
+}
+
+func TestIntegrationWorkerStartDoesNotRecoverRunningJob(t *testing.T) {
+	dsn := os.Getenv("LIBRARY_TEST_DATABASE_DSN")
+	if dsn == "" {
+		t.Skip("LIBRARY_TEST_DATABASE_DSN is not set")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	store, err := db.Open(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	lockConn, err := store.Pool().Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lockConn.Release()
+	if _, err := lockConn.Exec(ctx, `SELECT pg_advisory_lock(4242424242)`); err != nil {
+		t.Fatal(err)
+	}
+	defer lockConn.Exec(context.Background(), `SELECT pg_advisory_unlock(4242424242)`)
+	if _, err := store.Pool().Exec(ctx, `TRUNCATE books, folders, tags, book_tags, pages, page_text_revisions,
+		ops, elements, outlines, jobs, uploads, users, passkeys, auth_challenges, sessions,
+		agent_tokens, approvals, audit_log, devices, assets, book_assets, asset_reservations,
+		asset_reclaim_queue, upload_reclaim_queue, upload_multipart_aborts RESTART IDENTITY CASCADE`); err != nil {
+		t.Fatalf("truncate: %v", err)
+	}
+	blobs, err := storage.NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobID, err := store.CreateJob(ctx, "export_pdf", map[string]any{"book_id": uuid.NewString()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := store.ClaimJob(ctx)
+	if err != nil || claimed == nil || claimed.ID != jobID || claimed.State != "running" {
+		t.Fatalf("claim running job: claimed=%+v err=%v", claimed, err)
+	}
+	runCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		w := jobs.NewWorker(store, blobs, t.TempDir(), nil)
+		w.Poll = 10 * time.Millisecond
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			w.Start(runCtx)
+		}()
+	}
+	// Give workers time to poll and (on the buggy implementation) reprocess
+	// the job that was already claimed by another worker.
+	time.Sleep(300 * time.Millisecond)
+	stop()
+	wg.Wait()
+	job, err := store.GetJob(ctx, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.State != "running" {
+		t.Fatalf("worker Start requeued a claimed running job: state=%q want running", job.State)
+	}
+}
+
+func TestIntegrationCleanupStaleCompletedUploads(t *testing.T) {
+	dsn := os.Getenv("LIBRARY_TEST_DATABASE_DSN")
+	if dsn == "" {
+		t.Skip("LIBRARY_TEST_DATABASE_DSN is not set")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	store, err := db.Open(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	lockConn, err := store.Pool().Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lockConn.Release()
+	if _, err := lockConn.Exec(ctx, `SELECT pg_advisory_lock(4242424242)`); err != nil {
+		t.Fatal(err)
+	}
+	defer lockConn.Exec(context.Background(), `SELECT pg_advisory_unlock(4242424242)`)
+	if _, err := store.Pool().Exec(ctx, `TRUNCATE books, folders, tags, book_tags, pages, page_text_revisions,
+		ops, elements, outlines, jobs, uploads, users, passkeys, auth_challenges, sessions,
+		agent_tokens, approvals, audit_log, devices, assets, book_assets, asset_reservations,
+		asset_reclaim_queue, upload_reclaim_queue, upload_multipart_aborts RESTART IDENTITY CASCADE`); err != nil {
+		t.Fatalf("truncate: %v", err)
+	}
+	blobs, err := storage.NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	old := now.Add(-48 * time.Hour)
+	insert := func(state string, completedAt, importingAt *time.Time) (string, string) {
+		id := uuid.NewString()
+		key := storage.UploadKey(id)
+		if err := blobs.Put(ctx, key, bytes.NewReader([]byte("x")), 1, "application/octet-stream"); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.InsertUpload(ctx, model.Upload{
+			ID: id, State: state, Filename: state + ".bin", Size: 1, ObjectKey: key,
+			ExpiresAt: now.Add(time.Hour), CreatedAt: old, ChunkSize: 16 << 20,
+			CompletedAt: completedAt, ImportingAt: importingAt,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return id, key
+	}
+	staleCompleted, staleCompletedKey := insert("completed", &old, nil)
+	staleImporting, staleImportingKey := insert("importing", &old, &old)
+	freshCompleted, freshCompletedKey := insert("completed", &now, nil)
+	activeImporting, activeImportingKey := insert("completed", &old, nil)
+	latest, err := store.BeginUploadImporting(ctx, activeImporting)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if latest.State != "importing" || latest.ImportingAt == nil {
+		t.Fatalf("active upload after BeginUploadImporting=%+v", latest)
+	}
+
+	worker := jobs.NewWorker(store, blobs, t.TempDir(), nil)
+	worker.CleanupOnce(ctx)
+
+	for _, tc := range []struct {
+		name  string
+		id    string
+		key   string
+		alive bool
+	}{
+		{"stale completed", staleCompleted, staleCompletedKey, false},
+		{"stale importing", staleImporting, staleImportingKey, false},
+		{"fresh completed", freshCompleted, freshCompletedKey, true},
+		{"active importing", activeImporting, activeImportingKey, true},
+	} {
+		_, getErr := store.GetUpload(ctx, tc.id)
+		if tc.alive && getErr != nil {
+			t.Fatalf("%s row was removed: %v", tc.name, getErr)
+		}
+		if !tc.alive && getErr == nil {
+			t.Fatalf("%s row was not removed", tc.name)
+		}
+		_, statErr := blobs.Stat(ctx, tc.key)
+		if tc.alive && statErr != nil {
+			t.Fatalf("%s object was removed: %v", tc.name, statErr)
+		}
+		if !tc.alive && statErr == nil {
+			t.Fatalf("%s object was not removed", tc.name)
+		}
+	}
+	for _, id := range []string{staleCompleted, staleImporting} {
+		var queued int
+		if err := store.Pool().QueryRow(ctx, `SELECT count(*) FROM upload_reclaim_queue WHERE upload_id=$1::uuid`, id).Scan(&queued); err != nil {
+			t.Fatal(err)
+		}
+		if queued != 0 {
+			t.Fatalf("stale upload %s left %d reclaim rows", id, queued)
 		}
 	}
 }
