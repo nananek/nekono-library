@@ -185,3 +185,161 @@ func TestGoodNotesFixtureTextboxField32(t *testing.T) {
 		t.Fatalf("page text missing field32 text: %q", book.Pages[0].Text)
 	}
 }
+
+func TestGoodNotesFixtureTest2(t *testing.T) {
+	sink := newMemSink()
+	book, err := ParseGoodNotes(context.Background(), filepath.Join("testdata", "goodnotes-test2.goodnotes"), sink)
+	if err != nil {
+		t.Fatalf("ParseGoodNotes(goodnotes-test2.goodnotes): %v", err)
+	}
+	pdf := loadFixturePDF(t, "goodnotes-test2.pdf")
+	assertFixturePagesMatchPDF(t, book, pdf, 595.276, 841.89)
+
+	// Background is a blank PDF attachment rendered to an image page.
+	bg, ok := book.Pages[0].BgRef.(map[string]any)
+	if !ok || bg["kind"] != "image" || bg["source"] == "pdf" {
+		t.Fatalf("bg_ref=%+v", book.Pages[0].BgRef)
+	}
+	bgKey, _ := bg["object_key"].(string)
+	if bgKey == "" || bgKey != book.CoverKey || len(sink.files[bgKey]) == 0 {
+		t.Fatalf("background image missing: key=%q cover=%q", bgKey, book.CoverKey)
+	}
+	if !strings.Contains(book.Pages[0].Text, "サルの自撮りはパブリックドメインらしい") ||
+		!strings.Contains(book.Pages[0].Text, "まじか！") ||
+		!strings.Contains(book.Pages[0].Text, "LOREM IPSUM DOLOR SIT AMET") {
+		t.Fatalf("page text missing Test2 elements: %q", book.Pages[0].Text)
+	}
+
+	counts := map[string]int{}
+	var textByID = map[string]ParsedElement{}
+	var imageEl *ParsedElement
+	var orangeMarkerIdx, sallyTextIdx = -1, -1
+	var markerTotal int
+	for i, el := range book.Elements {
+		counts[el.Kind]++
+		if el.Kind == "text" {
+			textByID[el.ElemID] = el
+		}
+		if el.Kind == "image" {
+			copyEl := el
+			imageEl = &copyEl
+		}
+		if el.Kind == "stroke" {
+			data := el.Data.(map[string]any)
+			if data["tool"] == "marker" {
+				markerTotal++
+				col := data["color"].([]float64)
+				if math.Abs(col[0]-1) < 0.01 && math.Abs(col[1]-0.6470588) < 0.01 &&
+					math.Abs(col[2]-0.0666667) < 0.01 && math.Abs(col[3]-1) < 0.01 {
+					if orangeMarkerIdx >= 0 {
+						t.Fatalf("multiple orange markers generated")
+					}
+					orangeMarkerIdx = i
+				}
+			}
+		}
+		if el.ElemID == "1EF87D1E-FA17-4C3A-BAF7-5106C15E6525" {
+			sallyTextIdx = i
+		}
+	}
+	if len(book.Elements) != 28 || counts["text"] != 3 || counts["image"] != 1 || counts["stroke"] != 24 {
+		t.Fatalf("elements=%d counts=%v want total=28 text=3 image=1 stroke=24", len(book.Elements), counts)
+	}
+	if markerTotal != 3 {
+		t.Fatalf("marker strokes=%d want 3 (2 ink strokes + 1 text marker)", markerTotal)
+	}
+	if orangeMarkerIdx < 0 || sallyTextIdx < 0 || orangeMarkerIdx >= sallyTextIdx {
+		t.Fatalf("orange marker idx=%d must precede text idx=%d", orangeMarkerIdx, sallyTextIdx)
+	}
+
+	// Image element references the JPEG attachment stored as an asset.
+	if imageEl == nil || imageEl.ElemID != "A6EB6EC9-1890-4930-8DDD-61780FBF4487" {
+		t.Fatalf("image element=%+v", imageEl)
+	}
+	imgData := imageEl.Data.(map[string]any)
+	if imgData["type"] != "image" || imgData["attachment"] != "e7b107bd16a6c14cb1125a8f263b5eb3e9d19fc5294594e4ad03024f11a7f20e" {
+		t.Fatalf("image data=%+v", imgData)
+	}
+	imgFrame := imgData["frame"].([]float64)
+	wantImgFrame := []float64{88.97029807350852, 216.24186567826703, 148.85392622514203, 206.0138272372159}
+	for i := range wantImgFrame {
+		assertApprox(t, "image frame", imgFrame[i], wantImgFrame[i], 0.01)
+	}
+	if asset, _ := imgData["attachment"].(string); len(sink.files["assets/"+asset]) != 132627 {
+		t.Fatalf("attached JPEG asset size=%d want 132627", len(sink.files["assets/"+asset]))
+	}
+
+	// Orange marker is split out of the "サル…" text and covers the full frame.
+	orangeData := book.Elements[orangeMarkerIdx].Data.(map[string]any)
+	if orangeData["type"] != "stroke" || orangeData["tool"] != "marker" {
+		t.Fatalf("orange marker data=%+v", orangeData)
+	}
+	orangePts := orangeData["points"].([][]float64)
+	if len(orangePts) != 2 {
+		t.Fatalf("orange marker points=%v", orangePts)
+	}
+	sally := textByID["1EF87D1E-FA17-4C3A-BAF7-5106C15E6525"]
+	sallyData := sally.Data.(map[string]any)
+	sallyFrame := sallyData["frame"].([]float64)
+	wantSallyFrame := []float64{304.0016867897727, 258.14462002840907, 226.36363636363635, 33.27272727272727}
+	for i := range wantSallyFrame {
+		assertApprox(t, "sally frame", sallyFrame[i], wantSallyFrame[i], 0.01)
+	}
+	assertApprox(t, "orange marker start x", orangePts[0][0], sallyFrame[0], 0.01)
+	assertApprox(t, "orange marker end x", orangePts[1][0], sallyFrame[0]+sallyFrame[2], 0.01)
+	assertApprox(t, "orange marker y", orangePts[0][1], sallyFrame[1]+sallyFrame[3]/2, 0.01)
+	assertApprox(t, "orange marker second y", orangePts[1][1], orangePts[0][1], 1e-9)
+	assertApprox(t, "orange marker width", orangeData["width"].(float64), sallyData["font_size"].(float64), 1e-6)
+	if sallyData["text"] != "サルの自撮りはパブリックドメインらしい" ||
+		sallyData["font"] != "serif" || sallyData["align"] != "left" {
+		t.Fatalf("sally text data=%+v", sallyData)
+	}
+	assertApprox(t, "sally font_size", sallyData["font_size"].(float64), 12.0*6.0/11.0, 1e-6)
+	sallyColor := sallyData["color"].([]float64)
+	for i := range sallyColor {
+		assertApprox(t, "sally color", sallyColor[i], [4]float64{0, 0, 0, 1}[i], 1e-6)
+	}
+	if _, hasMarkerField := sallyData["marker"]; hasMarkerField {
+		t.Fatalf("text element still carries marker formatting: %+v", sallyData)
+	}
+
+	// "まじか！" uses f3 red text color with no marker highlight.
+	majika := textByID["CE537BBA-CC23-4B36-BD5D-76C2AAFEC863"]
+	majikaData := majika.Data.(map[string]any)
+	if majikaData["text"] != "まじか！" || majikaData["font"] != "serif" || majikaData["align"] != "left" {
+		t.Fatalf("majika text data=%+v", majikaData)
+	}
+	majikaFrame := majikaData["frame"].([]float64)
+	wantMajikaFrame := []float64{350.8665660511363, 332.725341796875, 37.090909090909086, 20.727272727272727}
+	for i := range wantMajikaFrame {
+		assertApprox(t, "majika frame", majikaFrame[i], wantMajikaFrame[i], 0.01)
+	}
+	majikaColor := majikaData["color"].([]float64)
+	wantRed := [4]float64{0.8235294222831726, 0, 0, 1}
+	for i := range wantRed {
+		assertApprox(t, "majika color", majikaColor[i], wantRed[i], 1e-6)
+	}
+	for _, el := range book.Elements {
+		if el.Kind != "stroke" {
+			continue
+		}
+		d := el.Data.(map[string]any)
+		if d["tool"] == "marker" {
+			col := d["color"].([]float64)
+			if math.Abs(col[0]-wantRed[0]) < 0.01 && col[1] < 0.01 && col[2] < 0.01 {
+				t.Fatalf("unexpected marker generated for red text: %+v", d)
+			}
+		}
+	}
+
+	// LOREM text has no marker formatting and keeps default black text.
+	lorem := textByID["6A09E06F-FDE9-442F-ABE4-0BAC67EF647A"]
+	loremData := lorem.Data.(map[string]any)
+	loremColor := loremData["color"].([]float64)
+	for i := range loremColor {
+		assertApprox(t, "lorem color", loremColor[i], [4]float64{0, 0, 0, 1}[i], 1e-6)
+	}
+	if !strings.HasPrefix(loremData["text"].(string), "LOREM IPSUM DOLOR SIT AMET") {
+		t.Fatalf("lorem text=%q", loremData["text"])
+	}
+}

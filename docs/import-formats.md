@@ -18,18 +18,18 @@
 - テキストボックスのスタイルは RTF から読み取ります。`font_size` は `\fsN` の半ポイント値を 2 で割って GoodNotes 寸法に戻し、6/11 を掛けた PDF pt です。field 10 は余白なので使いません。`\fs` が無い場合だけ field 27 を半ポイント値として使い、それも無ければ GoodNotes の既定 12pt を使います。
 - テキスト色は `\colortbl` と `\cfN` から RGB を 0〜1・alpha 1 で取り、未指定は黒です。field 4 はテキスト色に使いません。配置は `\ql`・`\qc`・`\qr` を left/center/right に対応させ、`\qj` は left にします。
 - フォント名は `\fonttbl` の現在 `\fN` から読み、HiraMaru・Hiragino Maru・ヒラギノ丸・丸ゴ・Rounded などを `rounded`、Mincho・HiraMin・Serif・Times・明朝などの明朝系を `serif`、それ以外を `sans` にします。複数 run がある場合は空白を除いた表示文字数が最も多い run のスタイルを採用し、同数なら先頭の run を使います。
-- GoodNotes 6 の新しいテキスト要素は field 21 のラッパーに入り、本体は field 32 です。位置は field 20.1、外側幅は field 21.2.1、内側サイズは field 32.2、余白は field 32.10 から取ります。field 32.10 は `[left, top, right, bottom]` とみなし、高さは内側高さに top と bottom だけを足して計算します（同梱 fixture は四辺同値のため、順序は実データで未確定の前提です）。
-- field 32 の本文は field 32.1.2 の `bv41` ブロックです。先頭 `bv41`、展開後サイズと圧縮後サイズの uint32 LE、LZ4 ブロック、末尾 `bv4$` の構成で、展開後は repeated field 1 のラン列です。各ランの field 1 が UTF-8 テキスト、field 2 の field 30 がフォント名、field 40 がサイズ（GoodNotes 内部単位、6/11 を掛けて PDF pt）です。フォントは field 8 と同じ名前判定、複数ランは表示文字数が最大のランのスタイルを採用し、同数なら先頭を採ります。
+- GoodNotes 6 の新しいテキスト要素は field 21 のラッパーに入り、本体は field 32 です。位置は field 20.1、外側幅は field 21.2.1（無い場合は内側幅 + 左右余白）、内側サイズは field 32.2、余白は field 32.10 から取ります。field 32.10 は `[left, top, right, bottom]` とみなし、高さは内側高さに top と bottom だけを足して計算します（同梱 fixture は四辺同値のため、順序は実データで未確定の前提です）。
+- field 32 の本文は field 32.1.2 の `bv41` ブロックです。先頭 `bv41`、展開後サイズと圧縮後サイズの uint32 LE、LZ4 ブロック、末尾 `bv4$` の構成で、展開後は repeated field 1 のラン列です。各ランの field 1 が UTF-8 テキスト、field 2 の field 3 が文字色 RGBA（未指定は黒）、field 5 がテキストに付いたマーカー色 RGBA、field 30 がフォント名、field 40 がサイズ（GoodNotes 内部単位、6/11 を掛けて PDF pt）です。フィールド 3/5 は `{1: R, 2: G, 3: B, 4: A}` で、alpha 未指定は 1、色チャネル未指定は 0 です。フォントは field 8 と同じ名前判定、複数ランは表示文字数が最大のランのスタイルを採用し、同数なら先頭を採ります。
 - field 32 の LZ4 展開は 1 要素 1 MiB、アーカイブ全体で 8 MiB、要素数 4096 までに制限します。展開は試行前に宣言サイズを予算へ計上し、失敗しても戻しません。不正なヘッダや空圧縮は割り当て前に拒否し、展開出力は宣言サイズを先に確保せず伸長します。アーカイブ上限超過時はその要素をスキップして警告を残します。入れ子メッセージは各 64 フィールドまで、ラン数は 1024、1 ランのテキストは 256 KiB、フォント名は 256 バイトまでです。frame と font_size は非有限値や範囲外（寸法 100000 pt 超など）を拒否します。
-- field 32 にはテキスト色と配置（align）のフィールドがないため、色は黒・align は常に `left` として扱います。
+- field 32 には配置（align）の実フィールドがないため、align は常に `left` として扱います。文字色はランの field 3 を text 要素の `color` に反映し、未指定は黒です。field 5 があるランを含むテキスト要素は、マーカー要素を別途生成してテキスト要素と分けます。マーカーは既存の stroke 契約（`tool: "marker"`、色 = field 5、横線2点）で、テキスト要素の直前に置きます。範囲は text の `frame` とランの文字範囲から算出し、全ランがマーカー付きなら frame 幅いっぱい、一部のランだけなら文字数比で近似します。線の太さは text の `font_size` 相当、y は frame の縦中央です。テキスト要素側にマーカー書式は持たせません。
 - `bv41` の生ストロークは `vA(f)` 以降で座標域 10〜1300 の float32 `(x, y)` を探し、直前の点からマンハッタン距離 50 以内の次の点を 80 バイト窓で再同期しながら連結します。パック形式は始点と終点が読める場合だけ直線近似し、点が 2 点未満の退化ブロブや座標が取れないストロークは要素を生成しません。
 - 形式解析で例外が出たページは警告を残してスキップし、取り込み全体は継続します。共有される添付ファイルは展開バジェットを共有し、1回だけ読み込みます。
 
 ### 1.1 注釈付き PDF 書き出しとの対応
 
-`.goodnotes` 取り込みで保存した `elements` は、そのまま注釈付き PDF 書き出しの入力になります。ストロークは `pen` / `marker` の種別・色（`color[3]` が 1 未満なら marker）・幅・点列、テキストボックスは field 8 の RTF または field 21/32 由来の `text`・`frame`・`font`（sans/serif/rounded）・`font_size`（PDF pt）・`color`・`align`、画像は `attachment` の sha256 と `frame` を使います。書き出しはページ順と要素順を保ち、背景のページ画像の上にベクターで重ねます。
+`.goodnotes` 取り込みで保存した `elements` は、そのまま注釈付き PDF 書き出しの入力になります。ストロークは `pen` / `marker` の種別・色（`color[3]` が 1 未満なら marker）・幅・点列、テキストボックスは field 8 の RTF または field 21/32 由来の `text`・`frame`・`font`（sans/serif/rounded）・`font_size`（PDF pt）・`color`・`align`、画像は `attachment` の sha256 と `frame` を使います。書き出しはページ順と要素順を保ち、背景のページ画像の上にベクターで重ねます。field 32 の field 5 マーカーは text 要素の直前の marker stroke として保存されるため、テキストがマーカーの上に描画されます。
 
-`.goodnotes` への書き戻しは行いません。リポジトリには小さな固定 fixture（`server/internal/importer/testdata/` の `goodnotes-*.goodnotes` と書き出し PDF）を同梱し、通常のテストで構造と寸法を検証します。
+`.goodnotes` への書き戻しは行いません。リポジトリには小さな固定 fixture（`server/internal/importer/testdata/` の `goodnotes-textbox`・`goodnotes-highlights`・`goodnotes-test2` の `.goodnotes` と書き出し PDF）を同梱し、通常のテストで構造と寸法を検証します。`goodnotes-test2` は 1 ページ A4 で、空白 PDF 添付を画像化した背景、JPEG 添付の field 1 画像要素、field 32 テキスト 3 件（フレーム全体を覆うオレンジのマーカーが分離された「サルの自撮りはパブリックドメインらしい」、f3 の赤文字でマーカーなしの「まじか！」、既定黒の LOREM）、既存の field 7 ストロークとテキスト由来マーカーを含みます。
 
 ## 2. スキャン本 ZIP
 

@@ -226,3 +226,53 @@ func TestDecodeGNTextBlobFailedAttemptChargesBudget(t *testing.T) {
 		t.Fatalf("exhausted budget status=%v want limit", status)
 	}
 }
+
+func f32TestColorField(num int, rgba [4]float32) []byte {
+	body := append(pbFieldFixed32(1, rgba[0]), pbFieldFixed32(2, rgba[1])...)
+	body = append(body, pbFieldFixed32(3, rgba[2])...)
+	body = append(body, pbFieldFixed32(4, rgba[3])...)
+	return pbFieldBytes(num, body)
+}
+
+func f32TestStyledRunRecord(text string, fontSize float32, font string, textColor, markerColor [4]float32, hasText, hasMarker bool) []byte {
+	var style []byte
+	if hasText {
+		style = append(style, f32TestColorField(3, textColor)...)
+	}
+	if hasMarker {
+		style = append(style, f32TestColorField(5, markerColor)...)
+	}
+	style = append(style, pbFieldBytes(30, []byte(font))...)
+	style = append(style, pbFieldFixed32(40, fontSize)...)
+	run := append(pbFieldBytes(1, []byte(text)), pbFieldBytes(2, style)...)
+	return pbFieldBytes(1, run)
+}
+
+func TestGoodNotesField32TextColorAndPartialMarker(t *testing.T) {
+	red := [4]float32{0.8, 0, 0, 1}
+	orange := [4]float32{1.0, 0.5, 0, 1}
+	raw := append(
+		f32TestStyledRunRecord("AB", 12, "Hiragino Mincho ProN", red, orange, true, true),
+		f32TestStyledRunRecord("CD", 12, "Hiragino Mincho ProN", red, orange, true, false)...,
+	)
+	text, style, spans, totalRunes, ok := parseGNTextFieldRuns(raw)
+	if !ok || text != "ABCD" || totalRunes != 4 {
+		t.Fatalf("runs ok=%v text=%q total=%d", ok, text, totalRunes)
+	}
+	if !style.hasTextColor {
+		t.Fatalf("text color present=%v", style.hasTextColor)
+	}
+	assertApprox(t, "text color red", style.textColor[0], 0.8, 1e-6)
+	assertApprox(t, "text color alpha", style.textColor[3], 1, 1e-6)
+	if len(spans) != 1 || spans[0].startRune != 0 || spans[0].endRune != 2 {
+		t.Fatalf("spans=%+v", spans)
+	}
+	markers := buildGNTextMarkers("6A09E06F-FDE9-442F-ABE4-0BAC67EF647A", []float64{10, 20, 100, 20}, 10, spans, totalRunes)
+	if len(markers) != 1 {
+		t.Fatalf("markers=%+v", markers)
+	}
+	pts := markers[0]["points"].([][]float64)
+	assertApprox(t, "partial marker start", pts[0][0], 10, 1e-9)
+	assertApprox(t, "partial marker end", pts[1][0], 60, 1e-9)
+	assertApprox(t, "partial marker y", pts[0][1], 30, 1e-9)
+}
