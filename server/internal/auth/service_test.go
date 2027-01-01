@@ -456,6 +456,92 @@ func TestRateLimiterDoesNotEvictSaturatedKey(t *testing.T) {
 	}
 }
 
+func TestRateLimiterOverflowPerKeyResetAndTransition(t *testing.T) {
+	saturate := func(t *testing.T, now *time.Time) *RateLimiter {
+		t.Helper()
+		rl := NewRateLimiter(2, time.Hour)
+		rl.maxEntries = 2
+		rl.now = func() time.Time { return *now }
+		for _, key := range []string{"sat-a", "sat-b"} {
+			if !rl.Allow(key) || !rl.Allow(key) {
+				t.Fatalf("saturate %s", key)
+			}
+			if rl.Allow(key) {
+				t.Fatalf("%s should be blocked", key)
+			}
+		}
+		return rl
+	}
+
+	t.Run("reset clears overflow attempts", func(t *testing.T) {
+		now := time.Unix(1_000_000, 0)
+		rl := saturate(t, &now)
+		if !rl.Allow("c") || !rl.Allow("c") {
+			t.Fatal("c should use its limit in overflow")
+		}
+		if rl.Allow("c") {
+			t.Fatal("c should be blocked on third attempt")
+		}
+		rl.Reset("c")
+		if !rl.Allow("c") {
+			t.Fatal("Reset(c) did not clear overflow attempts")
+		}
+	})
+
+	t.Run("different overflow keys have independent quotas", func(t *testing.T) {
+		now := time.Unix(1_000_000, 0)
+		rl := saturate(t, &now)
+		if !rl.Allow("c") || !rl.Allow("c") || rl.Allow("c") {
+			t.Fatal("c should be limited to 2")
+		}
+		if !rl.Allow("d") {
+			t.Fatal("d with zero attempts was rejected by c's overflow quota")
+		}
+	})
+
+	t.Run("move to free entry keeps same-window overflow counter", func(t *testing.T) {
+		now := time.Unix(1_000_000, 0)
+		rl := NewRateLimiter(2, time.Hour)
+		rl.maxEntries = 2
+		rl.now = func() time.Time { return now }
+		if !rl.Allow("sat-a") || !rl.Allow("sat-a") {
+			t.Fatal("setup sat-a")
+		}
+		now = now.Add(30 * time.Minute)
+		if !rl.Allow("sat-b") || !rl.Allow("sat-b") {
+			t.Fatal("setup sat-b")
+		}
+		if !rl.Allow("c") || !rl.Allow("c") || rl.Allow("c") {
+			t.Fatal("setup c overflow limit")
+		}
+		now = now.Add(31 * time.Minute)
+		if rl.Allow("c") {
+			t.Fatal("c regained attempts in the same window after an entry slot freed")
+		}
+	})
+
+	t.Run("overflow key count is bounded", func(t *testing.T) {
+		now := time.Unix(1_000_000, 0)
+		rl := NewRateLimiter(2, time.Hour)
+		rl.maxEntries = 2
+		rl.now = func() time.Time { return now }
+		if !rl.Allow("sat-a") || !rl.Allow("sat-a") || !rl.Allow("sat-b") || !rl.Allow("sat-b") {
+			t.Fatal("setup saturated entries")
+		}
+		if !rl.Allow("ov-1") || !rl.Allow("ov-2") {
+			t.Fatal("first two overflow keys should be tracked")
+		}
+		if rl.Allow("ov-3") {
+			t.Fatal("overflow key beyond the separate bound must be rejected")
+		}
+		rl.mu.Lock()
+		if len(rl.overflow) > 2 {
+			t.Fatalf("overflow entries=%d want <=2", len(rl.overflow))
+		}
+		rl.mu.Unlock()
+	})
+}
+
 func TestRateLimiterStoresHashedKeys(t *testing.T) {
 	rl := NewRateLimiter(2, time.Minute)
 	huge := string(bytes.Repeat([]byte("x"), 512<<10))
