@@ -14,6 +14,7 @@ type RateLimiter struct {
 	window      time.Duration
 	maxEntries  int
 	entries     map[string][]time.Time
+	overflow    []time.Time
 	lastCleanup time.Time
 	now         func() time.Time
 }
@@ -57,7 +58,7 @@ func (r *RateLimiter) Allow(key string) bool {
 	if _, exists := r.entries[digest]; !exists && len(r.entries) >= r.maxEntries {
 		r.purgeExpiredLocked(cutoff)
 		if len(r.entries) >= r.maxEntries && !r.evictOldestLocked(cutoff) {
-			return true
+			return r.allowOverflowLocked(now, cutoff)
 		}
 	}
 	r.entries[digest] = append(keep, now)
@@ -84,6 +85,27 @@ func (r *RateLimiter) purgeExpiredLocked(cutoff time.Time) {
 			r.entries[key] = keep
 		}
 	}
+	r.overflow = filterActive(r.overflow, cutoff)
+}
+
+func (r *RateLimiter) allowOverflowLocked(now, cutoff time.Time) bool {
+	keep := filterActive(r.overflow, cutoff)
+	if len(keep) >= r.limit {
+		r.overflow = keep
+		return false
+	}
+	r.overflow = append(keep, now)
+	return true
+}
+
+func filterActive(ts []time.Time, cutoff time.Time) []time.Time {
+	keep := ts[:0]
+	for _, t := range ts {
+		if t.After(cutoff) {
+			keep = append(keep, t)
+		}
+	}
+	return keep
 }
 
 func (r *RateLimiter) evictOldestLocked(cutoff time.Time) bool {

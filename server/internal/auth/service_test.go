@@ -428,6 +428,32 @@ func TestRateLimiterDoesNotEvictSaturatedKey(t *testing.T) {
 	if rl.Allow("saturated") {
 		t.Fatal("saturated key lost its limit after eviction attempt")
 	}
+
+	// When every stored key is saturated there is no eviction candidate. New
+	// keys must still be bounded by the configured limit via the overflow bucket.
+	full := NewRateLimiter(2, time.Hour)
+	full.maxEntries = 2
+	full.now = func() time.Time { return now }
+	for _, key := range []string{"sat-a", "sat-b"} {
+		if !full.Allow(key) || !full.Allow(key) {
+			t.Fatalf("saturate %s", key)
+		}
+		if full.Allow(key) {
+			t.Fatalf("%s should be blocked", key)
+		}
+	}
+	allowed := 0
+	for i := 0; i < 20; i++ {
+		if full.Allow("new-key") {
+			allowed++
+		}
+	}
+	if allowed != 2 {
+		t.Fatalf("all-saturated new-key allowed=%d want 2", allowed)
+	}
+	if full.Allow("sat-a") || full.Allow("sat-b") {
+		t.Fatal("all-saturated existing keys lost their limits")
+	}
 }
 
 func TestRateLimiterStoresHashedKeys(t *testing.T) {
