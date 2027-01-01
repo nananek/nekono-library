@@ -38,12 +38,19 @@ func NewWorker(store *db.Store, blobs storage.BlobStore, cacheDir string, hub *e
 	}
 }
 
+const uploadImportGrace = 24 * time.Hour
+
+func expiredUploadState(state string) bool {
+	switch state {
+	case "open", "expired", "finalizing", "completing":
+		return true
+	}
+	return false
+}
+
 func (w *Worker) Start(ctx context.Context) {
 	if err := os.MkdirAll(filepath.Join(w.CacheDir, "tmp"), 0o755); err != nil {
 		log.Printf("worker: mkdir cache: %q", err)
-	}
-	if err := w.Store.RecoverJobs(ctx); err != nil {
-		log.Printf("worker: recover jobs: %q", err)
 	}
 	go func() {
 		t := time.NewTicker(w.Cleanup)
@@ -92,6 +99,7 @@ func (w *Worker) RunOnce(ctx context.Context) (bool, error) {
 	if job == nil {
 		return false, nil
 	}
+	defer w.Store.ReleaseJobLock(job.ID)
 	w.publish(job.ID, "running", 0, nil, "")
 	state := "done"
 	errMsg := ""
@@ -268,9 +276,14 @@ func (w *Worker) handleImport(ctx context.Context, jobID string, args any) (any,
 			log.Printf("import release reservations %s: %q", uploadID, err)
 		}
 	}()
-	up, err := w.Store.GetUpload(ctx, uploadID)
+	unlock, err := w.Store.LockUpload(ctx, uploadID)
 	if err != nil {
-		return nil, fmt.Errorf("get upload: %w", err)
+		return nil, fmt.Errorf("lock upload: %w", err)
+	}
+	up, err := w.Store.BeginUploadImporting(ctx, uploadID)
+	unlock()
+	if err != nil {
+		return nil, fmt.Errorf("begin upload import: %w", err)
 	}
 	w.progress(ctx, jobID, 5)
 	tmpDir := filepath.Join(w.CacheDir, "tmp")
@@ -323,11 +336,6 @@ func (w *Worker) handleImport(ctx context.Context, jobID string, args any) (any,
 		return nil, err
 	}
 	w.progress(ctx, jobID, 35)
-	data, err := os.ReadFile(tmpPath)
-	if err != nil {
-		cleanupUpload()
-		return nil, err
-	}
 	sink := newBlobSink(ctx, w.Blobs, func(ctx context.Context, key string, ensureBlob func(context.Context) error) error {
 		return w.Store.ReserveAsset(ctx, uploadID, key, ensureBlob)
 	})
@@ -344,6 +352,11 @@ func (w *Worker) handleImport(ctx context.Context, jobID string, args any) (any,
 	var parsed *importer.ParsedBook
 	switch kind {
 	case "pdf":
+		data, readErr := os.ReadFile(tmpPath)
+		if readErr != nil {
+			cleanupUpload()
+			return nil, readErr
+		}
 		parsed, err = importer.ParsePDFBook(ctx, data, sha, sink)
 	case "goodnotes":
 		parsed, err = importer.ParseGoodNotes(ctx, tmpPath, sink)
@@ -514,12 +527,44 @@ func (w *Worker) CleanupOnce(ctx context.Context) {
 				continue
 			}
 			up, getErr := w.Store.GetUpload(ctx, listed.ID)
-			if getErr == nil && up.State != "completed" && up.State != "aborted" && time.Now().After(up.ExpiresAt) {
+			if getErr == nil && expiredUploadState(up.State) && time.Now().After(up.ExpiresAt) {
 				if _, removeErr := w.Store.RemoveUpload(ctx, up.ID); removeErr != nil && !errors.Is(removeErr, db.ErrNotFound) {
 					log.Printf("worker: remove expired upload %s: %q", up.ID, removeErr)
 				}
 				if _, reclaimErr := w.Store.ReclaimUploadObjects(ctx, up.ID, 1000, w.deleteUploadBlob, w.abortUploadMultipart); reclaimErr != nil {
 					log.Printf("worker: reclaim expired upload %s: %q", up.ID, reclaimErr)
+				}
+			}
+			unlock()
+		}
+	}
+	staleBefore := now.Add(-uploadImportGrace)
+	if stale, err := w.Store.ListStaleCompletedUploads(ctx, staleBefore); err == nil {
+		for _, listed := range stale {
+			unlock, lockErr := w.Store.LockUpload(ctx, listed.ID)
+			if lockErr != nil {
+				log.Printf("worker: lock stale upload %s: %q", listed.ID, lockErr)
+				continue
+			}
+			up, getErr := w.Store.GetUpload(ctx, listed.ID)
+			if getErr == nil && (up.State == "completed" || up.State == "importing") {
+				staleAt := up.CreatedAt
+				if up.CompletedAt != nil {
+					staleAt = *up.CompletedAt
+				}
+				if up.ImportingAt != nil {
+					staleAt = *up.ImportingAt
+				}
+				if staleAt.Before(staleBefore) {
+					if _, removeErr := w.Store.RemoveUpload(ctx, up.ID); removeErr != nil && !errors.Is(removeErr, db.ErrNotFound) {
+						log.Printf("worker: remove stale upload %s: %q", up.ID, removeErr)
+					}
+					if _, reclaimErr := w.Store.ReclaimUploadObjects(ctx, up.ID, 1000, w.deleteUploadBlob, w.abortUploadMultipart); reclaimErr != nil {
+						log.Printf("worker: reclaim stale upload %s: %q", up.ID, reclaimErr)
+					}
+					if _, abortErr := w.Store.ReclaimUploadMultipartAborts(ctx, up.ID, 1000, w.abortUploadMultipart); abortErr != nil {
+						log.Printf("worker: reclaim stale upload aborts %s: %q", up.ID, abortErr)
+					}
 				}
 			}
 			unlock()

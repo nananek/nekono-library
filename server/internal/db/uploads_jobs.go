@@ -37,10 +37,12 @@ func (s *Store) InsertUpload(ctx context.Context, u model.Upload) error {
 		}
 	}
 	_, err := s.pool.Exec(ctx, `INSERT INTO uploads(id, state, filename, size, sha256, received, object_key, metadata,
-		job_id, expires_at, created_at, chunk_size, multipart_id, parts, mode, version, base_size, final_sha256)
-		VALUES($1::uuid, $2, $3, $4, $5, $6, $7, $8, $9::uuid, $10, $11, $12, $13, $14, $15, $16, $17, $18)`,
+		job_id, expires_at, created_at, chunk_size, multipart_id, parts, mode, version, base_size, final_sha256,
+		completed_at, importing_at)
+		VALUES($1::uuid, $2, $3, $4, $5, $6, $7, $8, $9::uuid, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)`,
 		u.ID, u.State, u.Filename, u.Size, u.SHA256, u.Received, u.ObjectKey, meta, u.JobID,
-		u.ExpiresAt, u.CreatedAt, u.ChunkSize, u.MultipartID, parts, mode, u.Version, u.BaseSize, u.FinalSHA256)
+		u.ExpiresAt, u.CreatedAt, u.ChunkSize, u.MultipartID, parts, mode, u.Version, u.BaseSize, u.FinalSHA256,
+		u.CompletedAt, u.ImportingAt)
 	return err
 }
 
@@ -49,7 +51,8 @@ func scanUpload(row interface{ Scan(...any) error }) (model.Upload, error) {
 	var meta, parts []byte
 	var size, received, chunk, version, baseSize int64
 	err := row.Scan(&u.ID, &u.State, &u.Filename, &size, &u.SHA256, &received, &u.ObjectKey, &meta,
-		&u.JobID, &u.ExpiresAt, &u.CreatedAt, &chunk, &u.MultipartID, &parts, &u.Mode, &version, &baseSize, &u.FinalSHA256)
+		&u.JobID, &u.ExpiresAt, &u.CreatedAt, &chunk, &u.MultipartID, &parts, &u.Mode, &version, &baseSize, &u.FinalSHA256,
+		&u.CompletedAt, &u.ImportingAt)
 	if err != nil {
 		return u, err
 	}
@@ -70,7 +73,7 @@ func scanUpload(row interface{ Scan(...any) error }) (model.Upload, error) {
 	return u, nil
 }
 
-const uploadCols = `id::text, state, filename, size, sha256, received, object_key, metadata, job_id::text, expires_at, created_at, chunk_size, multipart_id, parts, mode, version, base_size, final_sha256`
+const uploadCols = `id::text, state, filename, size, sha256, received, object_key, metadata, job_id::text, expires_at, created_at, chunk_size, multipart_id, parts, mode, version, base_size, final_sha256, completed_at, importing_at`
 
 func (s *Store) GetUpload(ctx context.Context, id string) (model.Upload, error) {
 	u, err := scanUpload(s.pool.QueryRow(ctx, `SELECT `+uploadCols+` FROM uploads WHERE id=$1::uuid`, id))
@@ -533,7 +536,7 @@ func (s *Store) FinalizeCompletedUpload(ctx context.Context, id string) (string,
 	if _, err := tx.Exec(ctx, `INSERT INTO jobs(id, kind, args, state) VALUES($1::uuid, 'import_upload', $2, 'pending')`, jobID, args); err != nil {
 		return "", err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE uploads SET state='completed', job_id=$2::uuid, version=version+1 WHERE id=$1::uuid`, id, jobID); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE uploads SET state='completed', job_id=$2::uuid, completed_at=now(), importing_at=NULL, version=version+1 WHERE id=$1::uuid`, id, jobID); err != nil {
 		return "", err
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO upload_reclaim_queue(object_key, upload_id, state, enqueued_at, updated_at)
@@ -633,7 +636,8 @@ func (s *Store) CompleteUpload(ctx context.Context, id string, metadata map[stri
 	if len(meta) == 0 || string(meta) == "null" {
 		meta = []byte("{}")
 	}
-	tag, err := s.pool.Exec(ctx, `UPDATE uploads SET state='completed', metadata=$2, job_id=$3::uuid WHERE id=$1::uuid AND state='open'`,
+	tag, err := s.pool.Exec(ctx, `UPDATE uploads SET state='completed', metadata=$2, job_id=$3::uuid,
+		completed_at=now(), importing_at=NULL WHERE id=$1::uuid AND state='open'`,
 		id, meta, jobID)
 	if err != nil {
 		return err
@@ -642,6 +646,48 @@ func (s *Store) CompleteUpload(ctx context.Context, id string, metadata map[stri
 		return ErrNotFound
 	}
 	return nil
+}
+
+// BeginUploadImporting leases a finalized upload to the import worker. The
+// completed timestamp is preserved, while importing_at is refreshed so a
+// live import is never mistaken for a crashed one by stale-upload cleanup.
+func (s *Store) BeginUploadImporting(ctx context.Context, id string) (model.Upload, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return model.Upload{}, err
+	}
+	defer tx.Rollback(ctx)
+	u, err := scanUpload(tx.QueryRow(ctx, `SELECT `+uploadCols+` FROM uploads WHERE id=$1::uuid FOR UPDATE`, id))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return u, ErrNotFound
+	}
+	if err != nil {
+		return u, err
+	}
+	now := time.Now()
+	switch u.State {
+	case "completed":
+		if u.CompletedAt == nil {
+			u.CompletedAt = &now
+		}
+		u.State = "importing"
+		u.ImportingAt = &now
+		if _, err := tx.Exec(ctx, `UPDATE uploads SET state='importing', completed_at=COALESCE(completed_at, $2), importing_at=$2, version=version+1
+			WHERE id=$1::uuid`, id, now); err != nil {
+			return u, err
+		}
+	case "importing":
+		u.ImportingAt = &now
+		if _, err := tx.Exec(ctx, `UPDATE uploads SET importing_at=$2, version=version+1 WHERE id=$1::uuid`, id, now); err != nil {
+			return u, err
+		}
+	default:
+		return u, ErrUploadNotOpen
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return u, err
+	}
+	return u, nil
 }
 
 func (s *Store) DeleteUpload(ctx context.Context, id string) error {
@@ -886,6 +932,27 @@ func (s *Store) ListExpiredUploads(ctx context.Context, before time.Time) ([]mod
 	return out, rows.Err()
 }
 
+// ListStaleCompletedUploads returns completed uploads that never started
+// importing and importing uploads whose worker stopped without cleanup.
+func (s *Store) ListStaleCompletedUploads(ctx context.Context, before time.Time) ([]model.Upload, error) {
+	rows, err := s.pool.Query(ctx, `SELECT `+uploadCols+` FROM uploads
+		WHERE state IN ('completed','importing')
+		AND COALESCE(importing_at, completed_at, created_at) < $1`, before)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.Upload
+	for rows.Next() {
+		u, err := scanUpload(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, u)
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) CreateJob(ctx context.Context, kind string, args any) (string, error) {
 	id := uuid.NewString()
 	b, _ := json.Marshal(args)
@@ -929,11 +996,22 @@ func (s *Store) GetJob(ctx context.Context, id string) (model.Job, error) {
 }
 
 func (s *Store) ClaimJob(ctx context.Context) (*model.Job, error) {
-	tx, err := s.pool.Begin(ctx)
+	conn, err := pgx.Connect(ctx, s.dsn)
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback(ctx)
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		_ = conn.Close(context.Background())
+		return nil, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback(context.Background())
+			_ = conn.Close(context.Background())
+		}
+	}()
 	row := tx.QueryRow(ctx, `SELECT `+jobCols+` FROM jobs WHERE state='pending'
 		ORDER BY created_at ASC FOR UPDATE SKIP LOCKED LIMIT 1`)
 	j, err := scanJob(row)
@@ -943,19 +1021,95 @@ func (s *Store) ClaimJob(ctx context.Context) (*model.Job, error) {
 	if err != nil {
 		return nil, err
 	}
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_lock(hashtextextended($1, 0))`, "job:"+j.ID); err != nil {
+		return nil, err
+	}
 	if _, err := tx.Exec(ctx, `UPDATE jobs SET state='running', started_at=now() WHERE id=$1::uuid`, j.ID); err != nil {
 		return nil, err
 	}
-	j.State = "running"
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
+	committed = true
+	s.registerJobLock(j.ID, conn)
+	j.State = "running"
 	return &j, nil
 }
 
+func (s *Store) registerJobLock(jobID string, conn *pgx.Conn) {
+	s.jobLocksMu.Lock()
+	if s.jobLocks == nil {
+		s.jobLocks = map[string]*pgx.Conn{}
+	}
+	old := s.jobLocks[jobID]
+	s.jobLocks[jobID] = conn
+	s.jobLocksMu.Unlock()
+	if old != nil && old != conn {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, _ = old.Exec(ctx, `SELECT pg_advisory_unlock(hashtextextended($1, 0))`, "job:"+jobID)
+		cancel()
+		_ = old.Close(context.Background())
+	}
+}
+
+// ReleaseJobLock releases the session advisory lock held while this process
+// processes a job. Closing a crashed worker's connection releases it as well.
+func (s *Store) ReleaseJobLock(jobID string) {
+	s.jobLocksMu.Lock()
+	conn := s.jobLocks[jobID]
+	delete(s.jobLocks, jobID)
+	s.jobLocksMu.Unlock()
+	if conn == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	_, _ = conn.Exec(ctx, `SELECT pg_advisory_unlock(hashtextextended($1, 0))`, "job:"+jobID)
+	cancel()
+	_ = conn.Close(context.Background())
+}
+
 func (s *Store) RecoverJobs(ctx context.Context) error {
-	_, err := s.pool.Exec(ctx, `UPDATE jobs SET state='pending', started_at=NULL WHERE state='running'`)
-	return err
+	rows, err := s.pool.Query(ctx, `SELECT id::text FROM jobs WHERE state='running'`)
+	if err != nil {
+		return err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, id := range ids {
+		conn, err := pgx.Connect(ctx, s.dsn)
+		if err != nil {
+			return err
+		}
+		key := "job:" + id
+		var acquired bool
+		if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock(hashtextextended($1, 0))`, key).Scan(&acquired); err != nil {
+			_ = conn.Close(context.Background())
+			return err
+		}
+		if acquired {
+			_, updateErr := conn.Exec(ctx, `UPDATE jobs SET state='pending', started_at=NULL WHERE id=$1::uuid AND state='running'`, id)
+			if updateErr != nil {
+				_ = conn.Close(context.Background())
+				return updateErr
+			}
+			unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_, _ = conn.Exec(unlockCtx, `SELECT pg_advisory_unlock(hashtextextended($1, 0))`, key)
+			cancel()
+		}
+		_ = conn.Close(context.Background())
+	}
+	return nil
 }
 
 func (s *Store) UpdateJobProgress(ctx context.Context, id string, progress int) error {
@@ -964,6 +1118,7 @@ func (s *Store) UpdateJobProgress(ctx context.Context, id string, progress int) 
 }
 
 func (s *Store) FinishJob(ctx context.Context, id, state, errMsg string, result any) error {
+	defer s.ReleaseJobLock(id)
 	if state != "done" && state != "failed" {
 		return errors.New("invalid final job state")
 	}

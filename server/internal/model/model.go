@@ -108,6 +108,8 @@ type Upload struct {
 	Version     int64                     `json:"-"`
 	BaseSize    int64                     `json:"-"`
 	FinalSHA256 string                    `json:"-"`
+	CompletedAt *time.Time                `json:"completed_at,omitempty"`
+	ImportingAt *time.Time                `json:"importing_at,omitempty"`
 }
 
 type UploadPartInfo struct {

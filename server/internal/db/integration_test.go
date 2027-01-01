@@ -652,3 +652,91 @@ func TestIntegrationAssetReferencesIncludeAnnotationsAndDeletedBooksAreHidden(t 
 		t.Fatalf("shared owners after deleting B=%d err=%v want 0", owners, err)
 	}
 }
+
+func TestIntegrationRecoverJobsSkipsLiveWorker(t *testing.T) {
+	dsn := os.Getenv("LIBRARY_TEST_DATABASE_DSN")
+	if dsn == "" {
+		t.Skip("LIBRARY_TEST_DATABASE_DSN is not set")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	store1, err := db.Open(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed1 := false
+	t.Cleanup(func() {
+		if !closed1 {
+			store1.Close()
+		}
+	})
+	store2, err := db.Open(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store2.Close()
+	if err := store2.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	lockConn, err := store2.Pool().Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lockConn.Release()
+	if _, err := lockConn.Exec(ctx, `SELECT pg_advisory_lock(4242424242)`); err != nil {
+		t.Fatal(err)
+	}
+	defer lockConn.Exec(context.Background(), `SELECT pg_advisory_unlock(4242424242)`)
+	if _, err := store2.Pool().Exec(ctx, `TRUNCATE jobs CASCADE`); err != nil {
+		t.Fatalf("truncate jobs: %v", err)
+	}
+	jobID, err := store1.CreateJob(ctx, "export_pdf", map[string]any{"book_id": uuid.NewString()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := store1.ClaimJob(ctx)
+	if err != nil || claimed == nil || claimed.ID != jobID || claimed.State != "running" {
+		t.Fatalf("claim job: claimed=%+v err=%v", claimed, err)
+	}
+	// Another live worker process running startup recovery must not steal the job.
+	if err := store2.RecoverJobs(ctx); err != nil {
+		t.Fatal(err)
+	}
+	job, err := store2.GetJob(ctx, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.State != "running" {
+		t.Fatalf("RecoverJobs requeued live worker job: state=%q want running", job.State)
+	}
+	// Explicit release simulates a worker stopping cleanly.
+	store1.ReleaseJobLock(jobID)
+	if err := store2.RecoverJobs(ctx); err != nil {
+		t.Fatal(err)
+	}
+	job, err = store2.GetJob(ctx, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.State != "pending" {
+		t.Fatalf("RecoverJobs did not recover stopped worker job: state=%q want pending", job.State)
+	}
+	// Closing the claiming store simulates a crashed process; the session lock
+	// disappears and the next startup recovery reclaims the job.
+	claimed, err = store1.ClaimJob(ctx)
+	if err != nil || claimed == nil || claimed.ID != jobID {
+		t.Fatalf("re-claim job: claimed=%+v err=%v", claimed, err)
+	}
+	store1.Close()
+	closed1 = true
+	if err := store2.RecoverJobs(ctx); err != nil {
+		t.Fatal(err)
+	}
+	job, err = store2.GetJob(ctx, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.State != "pending" {
+		t.Fatalf("RecoverJobs did not recover crashed worker job: state=%q want pending", job.State)
+	}
+}

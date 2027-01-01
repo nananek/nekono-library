@@ -11,9 +11,13 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"image/jpeg"
 	"image/png"
+	"io"
+	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -656,5 +660,520 @@ func TestIntegrationCleanupPurgesExpiredAuthRows(t *testing.T) {
 		if got := countPresent(tc.table, tc.id); got != tc.want {
 			t.Fatalf("after concurrent cleanup %s %s count=%d want=%d", tc.table, tc.id, got, tc.want)
 		}
+	}
+}
+
+type itPB struct{}
+
+func (itPB) Read(p []byte) (int, error) {
+	clear(p)
+	return len(p), nil
+}
+
+func itPBVarint(v uint64) []byte {
+	var out []byte
+	for v >= 0x80 {
+		out = append(out, byte(v)|0x80)
+		v >>= 7
+	}
+	return append(out, byte(v))
+}
+
+func itPBFieldBytes(num int, b []byte) []byte {
+	out := append(itPBVarint(uint64(num<<3|2)), itPBVarint(uint64(len(b)))...)
+	return append(out, b...)
+}
+
+func itPBFieldVarint(num int, v uint64) []byte {
+	out := itPBVarint(uint64(num << 3))
+	return append(out, itPBVarint(v)...)
+}
+
+func itPBFieldFixed32(num int, v float32) []byte {
+	out := itPBVarint(uint64(num<<3 | 5))
+	bits := math.Float32bits(v)
+	return append(out, byte(bits), byte(bits>>8), byte(bits>>16), byte(bits>>24))
+}
+
+func itPBDelimited(records ...[]byte) []byte {
+	var out []byte
+	for _, r := range records {
+		out = append(out, itPBVarint(uint64(len(r)))...)
+		out = append(out, r...)
+	}
+	return out
+}
+
+func itLWWString(s string, counter uint64) []byte {
+	ver := append(itPBFieldVarint(1, counter), itPBFieldVarint(2, 12345)...)
+	return append(itPBFieldBytes(1, []byte(s)), itPBFieldBytes(2, ver)...)
+}
+
+func itGNEvent(evType int, objUUID string, payload []byte) []byte {
+	b := itPBFieldBytes(1, []byte(objUUID))
+	return append(b, itPBFieldBytes(evType, payload)...)
+}
+
+func itTinyJPEG(t *testing.T) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, 16, 16))
+	img.Set(0, 0, color.RGBA{R: 255, A: 255})
+	var jpg bytes.Buffer
+	if err := jpeg.Encode(&jpg, img, nil); err != nil {
+		t.Fatal(err)
+	}
+	return jpg.Bytes()
+}
+
+func itGoodNotesEntries(t *testing.T) map[string][]byte {
+	t.Helper()
+	jpg := itTinyJPEG(t)
+	doc := "IT-DOC-0001"
+	page := "IT-PAGE-0001"
+	entry := "IT-ENTRY-0001"
+	attObj := "IT-ATT-OBJ-1"
+	fileUUID := "it-file-bg-1"
+	var events [][]byte
+	att := itPBFieldBytes(1, []byte(attObj))
+	att = append(att, itPBFieldBytes(2, []byte(fileUUID))...)
+	att = append(att, itPBFieldVarint(5, uint64(len(jpg)))...)
+	att = append(att, itPBFieldBytes(6, []byte(doc))...)
+	attSub := append(itPBFieldVarint(1, 1), itPBFieldVarint(2, 1)...)
+	att = append(att, itPBFieldBytes(12, attSub)...)
+	events = append(events, itGNEvent(6, attObj, att))
+	pageObj := itPBFieldBytes(1, []byte(doc))
+	pageObj = append(pageObj, itPBFieldBytes(2, []byte(page))...)
+	pageObj = append(pageObj, itPBFieldBytes(4, []byte(attObj))...)
+	pageObj = append(pageObj, itPBFieldVarint(5, 1)...)
+	dim := append(itPBFieldFixed32(1, float32(16*11.0/6.0)), itPBFieldFixed32(2, float32(16*11.0/6.0))...)
+	pageObj = append(pageObj, itPBFieldBytes(8, dim)...)
+	events = append(events, itGNEvent(2, page, pageObj))
+	ent := itPBFieldBytes(1, []byte(doc))
+	ent = append(ent, itPBFieldBytes(2, []byte(entry))...)
+	ent = append(ent, itPBFieldBytes(3, itLWWString(page, 1))...)
+	ent = append(ent, itPBFieldBytes(4, itLWWString("4uZpq001", 1))...)
+	events = append(events, itGNEvent(54, entry, ent))
+	return map[string][]byte{
+		"index.events.pb":         itPBDelimited(events...),
+		"attachments/" + fileUUID: jpg,
+	}
+}
+
+func itWritePaddedZip(t *testing.T, path string, entries map[string][]byte, padding int64) {
+	t.Helper()
+	zf, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(zf)
+	for name, data := range entries {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write(data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pw, err := zw.CreateHeader(&zip.FileHeader{Name: "padding.bin", Method: zip.Store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.CopyN(pw, itPB{}, padding); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := zf.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestIntegrationImportNonPDFDoesNotLoadWholeUpload(t *testing.T) {
+	dsn := os.Getenv("LIBRARY_TEST_DATABASE_DSN")
+	if dsn == "" {
+		t.Skip("LIBRARY_TEST_DATABASE_DSN is not set")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+	defer cancel()
+	store, err := db.Open(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	lockConn, err := store.Pool().Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lockConn.Release()
+	if _, err := lockConn.Exec(ctx, `SELECT pg_advisory_lock(4242424242)`); err != nil {
+		t.Fatal(err)
+	}
+	defer lockConn.Exec(context.Background(), `SELECT pg_advisory_unlock(4242424242)`)
+	if _, err := store.Pool().Exec(ctx, `TRUNCATE books, folders, tags, book_tags, pages, page_text_revisions,
+		ops, elements, outlines, jobs, uploads, users, passkeys, auth_challenges, sessions,
+		agent_tokens, approvals, audit_log, devices, assets, book_assets, asset_reservations,
+		asset_reclaim_queue, upload_reclaim_queue, upload_multipart_aborts RESTART IDENTITY CASCADE`); err != nil {
+		t.Fatalf("truncate: %v", err)
+	}
+	blobs, err := storage.NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker := jobs.NewWorker(store, blobs, t.TempDir(), nil)
+	dir := t.TempDir()
+	const paddingSize = 48 << 20
+	cases := []struct {
+		name    string
+		fname   string
+		entries map[string][]byte
+	}{
+		{"goodnotes", "large.goodnotes", itGoodNotesEntries(t)},
+		{"scan", "large-scan.zip", map[string][]byte{
+			"meta.json":   []byte(`{"format":"nekono-library-scan/1","title":"PaddedScan","dpi":72,"pages":[{"file":"pages/1.jpg"}]}`),
+			"pages/1.jpg": itTinyJPEG(t),
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			zipPath := filepath.Join(dir, tc.fname)
+			itWritePaddedZip(t, zipPath, tc.entries, paddingSize)
+			info, err := os.Stat(zipPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			uploadID := uuid.NewString()
+			key := storage.UploadKey(uploadID)
+			rf, err := os.Open(zipPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := blobs.Put(ctx, key, rf, info.Size(), "application/octet-stream"); err != nil {
+				rf.Close()
+				t.Fatal(err)
+			}
+			rf.Close()
+			if err := store.InsertUpload(ctx, model.Upload{
+				ID: uploadID, State: "open", Filename: tc.fname, Size: info.Size(),
+				ObjectKey: key, ExpiresAt: time.Now().Add(time.Hour), CreatedAt: time.Now(), ChunkSize: 16 << 20,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			jobID, err := store.CreateJob(ctx, "import_upload", map[string]any{"upload_id": uploadID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.CompleteUpload(ctx, uploadID, map[string]any{"title": "Padded-" + tc.name}, jobID); err != nil {
+				t.Fatal(err)
+			}
+			runtime.GC()
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			processed, runErr := worker.RunOnce(ctx)
+			runtime.ReadMemStats(&after)
+			if runErr != nil || !processed {
+				t.Fatalf("RunOnce: processed=%v err=%v", processed, runErr)
+			}
+			job, err := store.GetJob(ctx, jobID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if job.State != "done" {
+				t.Fatalf("import job state=%q error=%q want done", job.State, job.Error)
+			}
+			res, _ := job.Result.(map[string]any)
+			bookID, _ := res["book_id"].(string)
+			if bookID == "" {
+				t.Fatalf("import result=%v want book_id", job.Result)
+			}
+			book, err := store.GetBook(ctx, bookID)
+			if err != nil || book.PageCount < 1 {
+				t.Fatalf("imported book=%+v err=%v", book, err)
+			}
+			if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 16<<20 {
+				t.Fatalf("import of non-PDF allocated %d bytes (>=16MiB) for a 48MiB padded archive", allocated)
+			}
+			if _, err := store.GetUpload(ctx, uploadID); err == nil {
+				t.Fatal("upload row should be removed after successful import")
+			}
+			if _, err := blobs.Stat(ctx, key); err == nil {
+				t.Fatal("upload object should be removed after successful import")
+			}
+			if err := os.Remove(zipPath); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestIntegrationWorkerStartDoesNotRecoverRunningJob(t *testing.T) {
+	dsn := os.Getenv("LIBRARY_TEST_DATABASE_DSN")
+	if dsn == "" {
+		t.Skip("LIBRARY_TEST_DATABASE_DSN is not set")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	store, err := db.Open(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	lockConn, err := store.Pool().Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lockConn.Release()
+	if _, err := lockConn.Exec(ctx, `SELECT pg_advisory_lock(4242424242)`); err != nil {
+		t.Fatal(err)
+	}
+	defer lockConn.Exec(context.Background(), `SELECT pg_advisory_unlock(4242424242)`)
+	if _, err := store.Pool().Exec(ctx, `TRUNCATE books, folders, tags, book_tags, pages, page_text_revisions,
+		ops, elements, outlines, jobs, uploads, users, passkeys, auth_challenges, sessions,
+		agent_tokens, approvals, audit_log, devices, assets, book_assets, asset_reservations,
+		asset_reclaim_queue, upload_reclaim_queue, upload_multipart_aborts RESTART IDENTITY CASCADE`); err != nil {
+		t.Fatalf("truncate: %v", err)
+	}
+	blobs, err := storage.NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobID, err := store.CreateJob(ctx, "export_pdf", map[string]any{"book_id": uuid.NewString()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := store.ClaimJob(ctx)
+	if err != nil || claimed == nil || claimed.ID != jobID || claimed.State != "running" {
+		t.Fatalf("claim running job: claimed=%+v err=%v", claimed, err)
+	}
+	runCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		w := jobs.NewWorker(store, blobs, t.TempDir(), nil)
+		w.Poll = 10 * time.Millisecond
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			w.Start(runCtx)
+		}()
+	}
+	// Give workers time to poll and (on the buggy implementation) reprocess
+	// the job that was already claimed by another worker.
+	time.Sleep(300 * time.Millisecond)
+	stop()
+	wg.Wait()
+	job, err := store.GetJob(ctx, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.State != "running" {
+		t.Fatalf("worker Start requeued a claimed running job: state=%q want running", job.State)
+	}
+}
+
+func TestIntegrationCleanupStaleCompletedUploads(t *testing.T) {
+	dsn := os.Getenv("LIBRARY_TEST_DATABASE_DSN")
+	if dsn == "" {
+		t.Skip("LIBRARY_TEST_DATABASE_DSN is not set")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	store, err := db.Open(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	lockConn, err := store.Pool().Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lockConn.Release()
+	if _, err := lockConn.Exec(ctx, `SELECT pg_advisory_lock(4242424242)`); err != nil {
+		t.Fatal(err)
+	}
+	defer lockConn.Exec(context.Background(), `SELECT pg_advisory_unlock(4242424242)`)
+	if _, err := store.Pool().Exec(ctx, `TRUNCATE books, folders, tags, book_tags, pages, page_text_revisions,
+		ops, elements, outlines, jobs, uploads, users, passkeys, auth_challenges, sessions,
+		agent_tokens, approvals, audit_log, devices, assets, book_assets, asset_reservations,
+		asset_reclaim_queue, upload_reclaim_queue, upload_multipart_aborts RESTART IDENTITY CASCADE`); err != nil {
+		t.Fatalf("truncate: %v", err)
+	}
+	blobs, err := storage.NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	old := now.Add(-48 * time.Hour)
+	insert := func(state string, completedAt, importingAt *time.Time) (string, string) {
+		id := uuid.NewString()
+		key := storage.UploadKey(id)
+		if err := blobs.Put(ctx, key, bytes.NewReader([]byte("x")), 1, "application/octet-stream"); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.InsertUpload(ctx, model.Upload{
+			ID: id, State: state, Filename: state + ".bin", Size: 1, ObjectKey: key,
+			ExpiresAt: now.Add(time.Hour), CreatedAt: old, ChunkSize: 16 << 20,
+			CompletedAt: completedAt, ImportingAt: importingAt,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return id, key
+	}
+	staleCompleted, staleCompletedKey := insert("completed", &old, nil)
+	staleImporting, staleImportingKey := insert("importing", &old, &old)
+	freshCompleted, freshCompletedKey := insert("completed", &now, nil)
+	activeImporting, activeImportingKey := insert("completed", &old, nil)
+	latest, err := store.BeginUploadImporting(ctx, activeImporting)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if latest.State != "importing" || latest.ImportingAt == nil {
+		t.Fatalf("active upload after BeginUploadImporting=%+v", latest)
+	}
+
+	worker := jobs.NewWorker(store, blobs, t.TempDir(), nil)
+	worker.CleanupOnce(ctx)
+
+	for _, tc := range []struct {
+		name  string
+		id    string
+		key   string
+		alive bool
+	}{
+		{"stale completed", staleCompleted, staleCompletedKey, false},
+		{"stale importing", staleImporting, staleImportingKey, false},
+		{"fresh completed", freshCompleted, freshCompletedKey, true},
+		{"active importing", activeImporting, activeImportingKey, true},
+	} {
+		_, getErr := store.GetUpload(ctx, tc.id)
+		if tc.alive && getErr != nil {
+			t.Fatalf("%s row was removed: %v", tc.name, getErr)
+		}
+		if !tc.alive && getErr == nil {
+			t.Fatalf("%s row was not removed", tc.name)
+		}
+		_, statErr := blobs.Stat(ctx, tc.key)
+		if tc.alive && statErr != nil {
+			t.Fatalf("%s object was removed: %v", tc.name, statErr)
+		}
+		if !tc.alive && statErr == nil {
+			t.Fatalf("%s object was not removed", tc.name)
+		}
+	}
+	for _, id := range []string{staleCompleted, staleImporting} {
+		var queued int
+		if err := store.Pool().QueryRow(ctx, `SELECT count(*) FROM upload_reclaim_queue WHERE upload_id=$1::uuid`, id).Scan(&queued); err != nil {
+			t.Fatal(err)
+		}
+		if queued != 0 {
+			t.Fatalf("stale upload %s left %d reclaim rows", id, queued)
+		}
+	}
+}
+
+func TestIntegrationExpiredCleanupPreservesImportingUpload(t *testing.T) {
+	dsn := os.Getenv("LIBRARY_TEST_DATABASE_DSN")
+	if dsn == "" {
+		t.Skip("LIBRARY_TEST_DATABASE_DSN is not set")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	store, err := db.Open(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	lockConn, err := store.Pool().Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lockConn.Release()
+	if _, err := lockConn.Exec(ctx, `SELECT pg_advisory_lock(4242424242)`); err != nil {
+		t.Fatal(err)
+	}
+	defer lockConn.Exec(context.Background(), `SELECT pg_advisory_unlock(4242424242)`)
+	if _, err := store.Pool().Exec(ctx, `TRUNCATE books, folders, tags, book_tags, pages, page_text_revisions,
+		ops, elements, outlines, jobs, uploads, users, passkeys, auth_challenges, sessions,
+		agent_tokens, approvals, audit_log, devices, assets, book_assets, asset_reservations,
+		asset_reclaim_queue, upload_reclaim_queue, upload_multipart_aborts RESTART IDENTITY CASCADE`); err != nil {
+		t.Fatalf("truncate: %v", err)
+	}
+	blobs, err := storage.NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := uuid.NewString()
+	key := storage.UploadKey(id)
+	if err := blobs.Put(ctx, key, bytes.NewReader([]byte("x")), 1, "application/octet-stream"); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-48 * time.Hour)
+	if err := store.InsertUpload(ctx, model.Upload{
+		ID: id, State: "completing", Filename: "expired.bin", Size: 1, ObjectKey: key,
+		ExpiresAt: old, CreatedAt: old, ChunkSize: 16 << 20,
+		Metadata: map[string]any{}, Parts: map[string]model.UploadPartInfo{},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Hold the upload lock so cleanup blocks after its expired-list snapshot.
+	unlock, err := store.LockUpload(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	worker := jobs.NewWorker(store, blobs, t.TempDir(), nil)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		worker.CleanupOnce(ctx)
+	}()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		var waiting int
+		if err := store.Pool().QueryRow(ctx, `SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND NOT granted`).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		if waiting > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("cleanup did not wait on the upload advisory lock")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, err := store.FinalizeCompletedUpload(ctx, id); err != nil {
+		t.Fatalf("finalize: %v", err)
+	}
+	up, err := store.BeginUploadImporting(ctx, id)
+	if err != nil {
+		t.Fatalf("begin importing: %v", err)
+	}
+	if up.State != "importing" || up.ImportingAt == nil {
+		t.Fatalf("upload after BeginUploadImporting=%+v", up)
+	}
+	unlock()
+	<-done
+	got, err := store.GetUpload(ctx, id)
+	if err != nil {
+		t.Fatalf("active importing upload row was deleted by expired cleanup: %v", err)
+	}
+	if got.State != "importing" {
+		t.Fatalf("active importing upload state=%q want importing", got.State)
+	}
+	if _, err := blobs.Stat(ctx, key); err != nil {
+		t.Fatalf("active importing upload object was deleted: %v", err)
 	}
 }
