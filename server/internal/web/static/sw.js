@@ -16,11 +16,13 @@ function isShellRequest(request, url) {
 async function cachePut(request, response) {
   try {
     const cache = await caches.open(CACHE);
-    await cache.put(request, response);
     const url = new URL(request.url);
-    if (url.searchParams.has('_v')) {
+    const hasVersion = url.searchParams.has('_v');
+    const unversionedResponse = hasVersion ? response.clone() : null;
+    await cache.put(request, response);
+    if (hasVersion) {
       url.searchParams.delete('_v');
-      await cache.put(new Request(url.toString()), response.clone());
+      await cache.put(new Request(url.toString()), unversionedResponse);
     }
   } catch { /* ignore cache write errors */ }
 }

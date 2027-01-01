@@ -467,14 +467,17 @@ function viewerDocHash(bookId, pageIndex, query = '') {
   return `#/doc/${encodeURIComponent(bookId)}/${pageNumberFromIndex(pageIndex)}${suffix}`;
 }
 
+function decodeHashSegment(segment, fallback = segment) {
+  try { return decodeURIComponent(segment); } catch { return fallback; }
+}
+
 function parseHash() {
   const h = location.hash || '#/';
   const settingsMatch = h.match(/^#\/settings(?:\/|\?|$)/);
   if (settingsMatch) return { name: 'settings' };
   const viewerMatch = h.match(/^#\/doc\/([^/?#]+)(?:\/([^/?#]*))?(\?.*)?$/);
   if (viewerMatch) {
-    let bookId = viewerMatch[1];
-    try { bookId = decodeURIComponent(bookId); } catch { /* use raw segment */ }
+    const bookId = decodeHashSegment(viewerMatch[1]);
     const rawPage = viewerMatch[2] ?? '';
     const pageNum = /^\d+$/.test(rawPage) ? Number(rawPage) : 1;
     return {
@@ -485,7 +488,7 @@ function parseHash() {
     };
   }
   const libMatch = h.match(/^#\/lib\/([^?#]+)(?:\?.*)?$/);
-  if (libMatch) return { name: 'library', folder: decodeURIComponent(libMatch[1]) };
+  if (libMatch) return { name: 'library', folder: decodeHashSegment(libMatch[1], null) };
   return { name: 'library', folder: null };
 }
 
@@ -1892,9 +1895,23 @@ function openUploadModal(file) {
     const check = () => { if (!paused || aborted) resolve(); else resumeWaiters.push(resolve); };
     check();
   });
+  const setPaused = (next) => {
+    paused = next;
+    const pauseBtn = $('up-pause');
+    if (pauseBtn) pauseBtn.textContent = paused ? '再開' : '一時停止';
+    if (!paused) { resumeWaiters.forEach((r) => r()); resumeWaiters = []; }
+  };
   const setProgress = (done, total) => {
+    const bar = $('up-progress');
+    if (!bar) return;
     const pct = total ? Math.min(100, Math.round(done / total * 100)) : 0;
-    $('up-progress').style.width = pct + '%';
+    bar.style.width = pct + '%';
+  };
+  const discardUpload = async () => {
+    const id = uploadId;
+    uploadId = null;
+    if (!id || completedBookId) return;
+    try { await api(`/api/v1/uploads/${encodeURIComponent(id)}`, { method: 'DELETE' }); } catch {}
   };
   const closeModal = async ({ deleteUpload = true } = {}) => {
     if (closed) return;
@@ -1904,9 +1921,7 @@ function openUploadModal(file) {
     resumeWaiters.forEach((r) => r());
     document.removeEventListener('keydown', onKey, true);
     backdrop.remove();
-    if (deleteUpload && uploadId && !completedBookId) {
-      try { await api(`/api/v1/uploads/${encodeURIComponent(uploadId)}`, { method: 'DELETE' }); } catch {}
-    }
+    if (deleteUpload) await discardUpload();
   };
   const onKey = (ev) => {
     if (ev.key === 'Escape') {
@@ -1922,14 +1937,15 @@ function openUploadModal(file) {
     closeModal({ deleteUpload: false });
     if (bookId) location.hash = viewerDocHash(bookId, 0);
   });
-  $('up-pause').addEventListener('click', () => {
-    paused = !paused;
-    $('up-pause').textContent = paused ? '再開' : '一時停止';
-    if (!paused) { resumeWaiters.forEach((r) => r()); resumeWaiters = []; }
-  });
+  $('up-pause').addEventListener('click', () => setPaused(!paused));
   $('up-start').addEventListener('click', async () => {
     $('up-start').disabled = true;
     $('up-error').textContent = '';
+    await discardUpload();
+    if (aborted || closed) return;
+    setPaused(false);
+    offset = 0;
+    setProgress(0, file.size);
     try {
       const meta = {
         title: $('up-title').value.trim(),
@@ -1944,18 +1960,23 @@ function openUploadModal(file) {
         body: { filename: file.name, size: file.size },
       });
       uploadId = sess.upload_id;
+      if (aborted || closed) {
+        await discardUpload();
+        return;
+      }
       const chunkSize = sess.chunk_size;
       $('up-pause').classList.remove('hidden');
       $('up-status').textContent = 'アップロード中…';
       while (offset < file.size) {
         await waitIfPaused();
-        if (aborted) return;
+        if (aborted || closed) return;
         const end = Math.min(offset + chunkSize, file.size);
         const chunk = file.slice(offset, end);
         $('up-status').textContent = `アップロード中… ${(offset / 1024 / 1024).toFixed(2)} / ${(file.size / 1024 / 1024).toFixed(2)} MB`;
         const res = await fetch(`/api/v1/uploads/${encodeURIComponent(uploadId)}?offset=${offset}`, {
           method: 'PUT', credentials: 'same-origin', body: chunk,
         });
+        if (aborted || closed) return;
         observeVersionResponse(res);
         if (!res.ok) {
           const err = await res.json().catch(() => ({}));
@@ -1964,23 +1985,26 @@ function openUploadModal(file) {
         offset = end;
         setProgress(offset, file.size);
       }
-      if (aborted) return;
+      if (aborted || closed) return;
       $('up-status').textContent = '取り込みを開始しています…';
       const comp = await api(`/api/v1/uploads/${encodeURIComponent(uploadId)}/complete`, {
         method: 'POST', body: meta,
       });
+      if (aborted || closed) return;
       $('up-pause').classList.add('hidden');
       $('up-status').textContent = '取り込みジョブを待っています…';
       const jobId = comp.job_id;
       let job = null;
       for (;;) {
         await new Promise((r) => setTimeout(r, 1000));
-        if (aborted) return;
+        if (aborted || closed) return;
         job = await api(`/api/v1/jobs/${encodeURIComponent(jobId)}`);
+        if (aborted || closed) return;
         if (job.state === 'done') break;
         if (job.state === 'failed') throw new Error(job.error || '取り込みに失敗しました');
         $('up-status').textContent = `取り込み中… ${job.progress || 0}%`;
       }
+      if (aborted || closed) return;
       const bookId = job.result?.book_id;
       completedBookId = bookId || null;
       $('up-progress').style.width = '100%';
@@ -1993,6 +2017,7 @@ function openUploadModal(file) {
       $('up-open').focus();
       if (location.hash.startsWith('#/doc/')) route(); else renderLibrary();
     } catch (e) {
+      if (aborted || closed) return;
       $('up-error').textContent = e.message || String(e);
       $('up-status').textContent = '失敗しました';
       $('up-start').disabled = false;
