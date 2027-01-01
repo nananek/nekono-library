@@ -276,3 +276,58 @@ func TestGoodNotesField32TextColorAndPartialMarker(t *testing.T) {
 	assertApprox(t, "partial marker end", pts[1][0], 60, 1e-9)
 	assertApprox(t, "partial marker y", pts[0][1], 30, 1e-9)
 }
+
+func TestGoodNotesField32MarkerSpanTrimmedText(t *testing.T) {
+	orange := [4]float32{1, 0.5, 0, 1}
+	black := [4]float32{0, 0, 0, 1}
+	raw := append(
+		f32TestStyledRunRecord("  ", 12, "Helvetica", black, orange, false, true),
+		f32TestStyledRunRecord("AB", 12, "Helvetica", black, orange, false, false)...,
+	)
+	raw = append(raw, f32TestStyledRunRecord("CD", 12, "Helvetica", black, orange, false, true)...)
+	text, _, spans, totalRunes, ok := parseGNTextFieldRuns(raw)
+	if !ok || text != "ABCD" {
+		t.Fatalf("text=%q ok=%v", text, ok)
+	}
+	if len(spans) != 1 || spans[0].startRune != 2 || spans[0].endRune != 4 {
+		t.Fatalf("trimmed spans=%+v total=%d", spans, totalRunes)
+	}
+	markers := buildGNTextMarkers("6A09E06F-FDE9-442F-ABE4-0BAC67EF647A", []float64{10, 20, 100, 20}, 10, spans, totalRunes)
+	if len(markers) != 1 {
+		t.Fatalf("markers=%d want 1: %+v", len(markers), markers)
+	}
+	pts := markers[0]["points"].([][]float64)
+	assertApprox(t, "trimmed marker start", pts[0][0], 60, 0.01)
+	assertApprox(t, "trimmed marker end", pts[1][0], 110, 0.01)
+}
+
+func TestGoodNotesField32MarkerCountUsesElementBudget(t *testing.T) {
+	orange := [4]float32{1, 0.5, 0, 1}
+	black := [4]float32{0, 0, 0, 1}
+	var raw []byte
+	for i := 0; i < 20; i++ {
+		raw = append(raw, f32TestStyledRunRecord("A", 12, "Helvetica", black, orange, false, true)...)
+		raw = append(raw, f32TestStyledRunRecord("B", 12, "Helvetica", black, orange, false, false)...)
+	}
+	textField := f32TestTextField(raw)
+	wrapper := f32TestWrapper(textField, 120, 100, 100, [4]float32{10, 10, 10, 10})
+	notes := f32TestNotes(wrapper)
+	budget := newGNTextField32Budget()
+	budget.elements = maxGNTextField32Elements - 5
+	elems, _, warnings := parseGNNotesWithBudget(notes, 0, func(string) (string, bool) { return "", false }, budget)
+	if len(elems) != 5 {
+		t.Fatalf("budgeted elements=%d want 1 text + 4 markers", len(elems))
+	}
+	markers := 0
+	for _, el := range elems {
+		if el.Kind == "stroke" {
+			markers++
+		}
+	}
+	if markers != 4 {
+		t.Fatalf("markers=%d want 4", markers)
+	}
+	if len(warnings) == 0 || !strings.Contains(warnings[0], "field 32 markers truncated") {
+		t.Fatalf("warnings=%v", warnings)
+	}
+}

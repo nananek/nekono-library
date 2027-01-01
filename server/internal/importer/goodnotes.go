@@ -891,6 +891,10 @@ func parseGNNotesWithBudget(data []byte, pageIdx int, resolveAttachment func(str
 			if status != gnTextField32OK {
 				continue
 			}
+			if result.markerLimit && limitWarnings < 4 {
+				warnings = append(warnings, fmt.Sprintf("page %d: field 32 markers truncated: archive limit exceeded", pageIdx+1))
+				limitWarnings++
+			}
 			// Marker formatting is stored behind the text element so text is
 			// drawn on top of its highlight band.
 			for _, markerData := range result.markers {
@@ -1055,9 +1059,10 @@ type gnTextField32RunSpan struct {
 }
 
 type gnTextField32Result struct {
-	textData map[string]any
-	markers  []map[string]any
-	text     string
+	textData    map[string]any
+	markers     []map[string]any
+	text        string
+	markerLimit bool
 }
 
 type gnTextField32Status int
@@ -1482,7 +1487,7 @@ func parseGNTextField32Core(elemID string, posData, sizeData, f32Data []byte, f3
 	if style.hasTextColor {
 		textColor = style.textColor
 	}
-	markers := buildGNTextMarkers(elemID, frame, fontSize, markerSpans, totalRunes)
+	markers, markerLimit := buildGNTextMarkersWithBudget(elemID, frame, fontSize, markerSpans, totalRunes, budget)
 	// Alignment is not present in the field 32 payload, so text is always
 	// left-aligned (documented in docs/import-formats.md).
 	textData := map[string]any{
@@ -1491,7 +1496,7 @@ func parseGNTextField32Core(elemID string, posData, sizeData, f32Data []byte, f3
 		"color": []float64{textColor[0], textColor[1], textColor[2], textColor[3]},
 		"align": "left",
 	}
-	return gnTextField32Result{textData: textData, markers: markers, text: text}, gnTextField32OK
+	return gnTextField32Result{textData: textData, markers: markers, text: text, markerLimit: markerLimit}, gnTextField32OK
 }
 
 func formatGNColorKey(c [4]float64, present bool) string {
@@ -1505,8 +1510,13 @@ func formatGNColorKey(c [4]float64, present bool) string {
 }
 
 func buildGNTextMarkers(elemID string, frame []float64, fontSize float64, spans []gnTextField32RunSpan, totalRunes int) []map[string]any {
+	markers, _ := buildGNTextMarkersWithBudget(elemID, frame, fontSize, spans, totalRunes, nil)
+	return markers
+}
+
+func buildGNTextMarkersWithBudget(elemID string, frame []float64, fontSize float64, spans []gnTextField32RunSpan, totalRunes int, budget *gnTextField32Budget) ([]map[string]any, bool) {
 	if len(spans) == 0 || totalRunes <= 0 || len(frame) != 4 || frame[2] <= 0 || frame[3] <= 0 {
-		return nil
+		return nil, false
 	}
 	type markerGroup struct {
 		startRune   int
@@ -1529,7 +1539,7 @@ func buildGNTextMarkers(elemID string, frame []float64, fontSize float64, spans 
 		})
 	}
 	if len(groups) == 0 {
-		return nil
+		return nil, false
 	}
 	y := frame[1] + frame[3]/2.0
 	width := fontSize
@@ -1547,6 +1557,9 @@ func buildGNTextMarkers(elemID string, frame []float64, fontSize float64, spans 
 		if x2 <= x1 || !isFiniteFloat(x1) || !isFiniteFloat(x2) || !isFiniteFloat(y) {
 			continue
 		}
+		if budget != nil && !budget.reserveElement() {
+			return markers, true
+		}
 		markerID := uuid.NewSHA1(uuid.NameSpaceURL, []byte(elemID+"#marker#"+strconv.Itoa(i))).String()
 		c := group.markerColor
 		markers = append(markers, map[string]any{
@@ -1557,9 +1570,9 @@ func buildGNTextMarkers(elemID string, frame []float64, fontSize float64, spans 
 		})
 	}
 	if len(markers) == 0 {
-		return nil
+		return nil, false
 	}
-	return markers
+	return markers, false
 }
 
 type gnBlobStatus int
@@ -1823,7 +1836,9 @@ func parseGNTextFieldRuns(raw []byte) (string, gnTextField32RunStyle, []gnTextFi
 		if totalText > maxGNTextBlobDecodedSize {
 			return "", gnTextField32RunStyle{}, nil, 0, false
 		}
-		runRunes := utf8.RuneCount(runText)
+		runTextSanitized := textsanitize.String(string(runText))
+		runBytes := []byte(runTextSanitized)
+		runRunes := utf8.RuneCount(runBytes)
 		if hasStyle && st.hasMarkerColor && runRunes > 0 {
 			spans = append(spans, gnTextField32RunSpan{
 				startRune:   totalRunes,
@@ -1832,8 +1847,8 @@ func parseGNTextFieldRuns(raw []byte) (string, gnTextField32RunStyle, []gnTextFi
 			})
 		}
 		totalRunes += runRunes
-		b.Write(runText)
-		weight := visibleRuneCount(runText)
+		b.WriteString(runTextSanitized)
+		weight := visibleRuneCount(runBytes)
 		if weight == 0 {
 			continue
 		}
@@ -1853,9 +1868,37 @@ func parseGNTextFieldRuns(raw []byte) (string, gnTextField32RunStyle, []gnTextFi
 		}
 		accum[idx].weight += weight
 	}
-	text := textsanitize.String(strings.TrimSpace(b.String()))
+	sanitized := textsanitize.String(b.String())
+	runes := []rune(sanitized)
+	trimStart := 0
+	for trimStart < len(runes) && unicode.IsSpace(runes[trimStart]) {
+		trimStart++
+	}
+	trimEnd := len(runes)
+	for trimEnd > trimStart && unicode.IsSpace(runes[trimEnd-1]) {
+		trimEnd--
+	}
+	visibleRunes := trimEnd - trimStart
+	adjusted := make([]gnTextField32RunSpan, 0, len(spans))
+	for _, span := range spans {
+		start := span.startRune - trimStart
+		end := span.endRune - trimStart
+		if start < 0 {
+			start = 0
+		}
+		if end > visibleRunes {
+			end = visibleRunes
+		}
+		if end <= start || end <= 0 || start >= visibleRunes {
+			continue
+		}
+		span.startRune = start
+		span.endRune = end
+		adjusted = append(adjusted, span)
+	}
+	text := strings.TrimSpace(sanitized)
 	if len(accum) == 0 {
-		return text, gnTextField32RunStyle{}, spans, totalRunes, true
+		return text, gnTextField32RunStyle{}, adjusted, visibleRunes, true
 	}
 	best := accum[0]
 	for _, candidate := range accum[1:] {
@@ -1863,7 +1906,7 @@ func parseGNTextFieldRuns(raw []byte) (string, gnTextField32RunStyle, []gnTextFi
 			best = candidate
 		}
 	}
-	return text, best.style, spans, totalRunes, true
+	return text, best.style, adjusted, visibleRunes, true
 }
 
 func parseGNColorRGBA(data []byte) ([4]float64, bool) {

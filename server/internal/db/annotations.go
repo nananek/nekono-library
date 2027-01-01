@@ -244,15 +244,24 @@ func (s *Store) AppendOps(ctx context.Context, bookID string, ops []model.OpInpu
 						return nil, err
 					}
 				}
+				var renderOrder int64
+				if !hasCurrent || curDeleted {
+					if err := tx.QueryRow(ctx, `SELECT COALESCE(MAX(render_order), 0) + 1
+						FROM elements WHERE book_id=$1::uuid AND page_idx=$2`,
+						bookID, op.PageIdx).Scan(&renderOrder); err != nil {
+						return nil, err
+					}
+				}
 				_, err = tx.Exec(ctx, `INSERT INTO elements(book_id, page_idx, elem_id, kind, data,
-					lww_counter, lww_hash, lww_device_id, deleted, updated_at)
-					VALUES($1::uuid, $2, $3::uuid, $4, $5, $6, $7, $8, false, now())
+					lww_counter, lww_hash, lww_device_id, render_order, deleted, updated_at)
+					VALUES($1::uuid, $2, $3::uuid, $4, $5, $6, $7, $8, $9, false, now())
 					ON CONFLICT (book_id, page_idx, elem_id) DO UPDATE SET
 						kind=EXCLUDED.kind, data=EXCLUDED.data, lww_counter=EXCLUDED.lww_counter,
 						lww_hash=EXCLUDED.lww_hash, lww_device_id=EXCLUDED.lww_device_id,
+						render_order=CASE WHEN elements.deleted THEN EXCLUDED.render_order ELSE elements.render_order END,
 						deleted=false, updated_at=now()`,
 					bookID, op.PageIdx, op.ElemID, op.ElementKind, op.Element,
-					op.LWW.Counter, op.LWW.Hash, op.DeviceID)
+					op.LWW.Counter, op.LWW.Hash, op.DeviceID, renderOrder)
 			} else if hasCurrent {
 				_, err = tx.Exec(ctx, `UPDATE elements SET data='{}'::jsonb, deleted=true,
 					lww_counter=$4, lww_hash=$5, lww_device_id=$6, updated_at=now()
@@ -293,7 +302,7 @@ func (s *Store) LatestOpCursor(ctx context.Context, bookID string) (int64, error
 func (s *Store) ListPageAnnotationState(ctx context.Context, bookID string, pageIdx int) ([]json.RawMessage, map[string]model.OpWinner, error) {
 	rows, err := s.pool.Query(ctx, `SELECT elem_id::text, data, lww_counter, lww_hash, lww_device_id, deleted
 		FROM elements WHERE book_id=$1::uuid AND page_idx=$2
-		ORDER BY updated_at ASC, elem_id ASC`, bookID, pageIdx)
+		ORDER BY render_order ASC, updated_at ASC, elem_id ASC`, bookID, pageIdx)
 	if err != nil {
 		return nil, nil, err
 	}

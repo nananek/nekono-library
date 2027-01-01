@@ -10,7 +10,7 @@ import (
 func (s *Store) ListElements(ctx context.Context, bookID string, pageIdx int) ([]json.RawMessage, error) {
 	rows, err := s.pool.Query(ctx, `SELECT data FROM elements
 		WHERE book_id=$1::uuid AND page_idx=$2 AND NOT deleted
-		ORDER BY updated_at ASC, elem_id ASC`, bookID, pageIdx)
+		ORDER BY render_order ASC, updated_at ASC, elem_id ASC`, bookID, pageIdx)
 	if err != nil {
 		return nil, err
 	}
