@@ -1,6 +1,6 @@
 services:
   tailscale:
-    image: tailscale/tailscale:v1.106.6
+    image: tailscale/tailscale:v1.106.6@sha256:b6f00ab1c0a8423591e587847c58ac21f64c043fc644a161a7f85791dbd94f45
     hostname: library
     cap_add: [NET_ADMIN, NET_RAW]
     env_file:
@@ -16,7 +16,7 @@ services:
     restart: unless-stopped
 
   redirect-https:
-    image: caddy:2.10-alpine
+    image: caddy:2.10-alpine@sha256:4c6e91c6ed0e2fa03efd5b44747b625fec79bc9cd06ac5235a779726618e530d
     network_mode: "service:tailscale"
     depends_on: [tailscale]
     volumes:
@@ -45,7 +45,7 @@ services:
     restart: unless-stopped
 
   db:
-    image: groonga/pgroonga:4.1.1-debian-17
+    image: groonga/pgroonga:4.1.1-debian-17@sha256:a9969fe0aba14ebbbab66e2d1e8acd1a7d6a1314e28785646cf0bf3acd80aae4
     network_mode: "none"
     command:
       - postgres
@@ -67,7 +67,7 @@ services:
     restart: unless-stopped
 
   storage:
-    image: ghcr.io/versity/versitygw:v1.12.0
+    image: versity/versitygw:v1.12.0@sha256:6c597c8e9f7aa4ea25ebc1c414349949d1b385a08eac84705e1ec2a876bb8158
     network_mode: "none"
     entrypoint: ["/bin/sh", "-c", "umask 007; exec /usr/local/bin/docker-entrypoint.sh"]
     env_file:
