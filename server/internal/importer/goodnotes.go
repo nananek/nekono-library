@@ -982,7 +982,7 @@ func parseGNNotesWithBudget(data []byte, pageIdx int, resolveAttachment func(str
 				LWWCounter: counter, LWWHash: lwwHash,
 			})
 		case 8: // text box
-			frame, ok := parseGNFrame(sub)
+			frame, ok := parseGNTextFrame(sub)
 			if !ok {
 				continue
 			}
@@ -1255,9 +1255,11 @@ func parseGNTextField32Core(elemID string, posData, sizeData, f32Data []byte, f3
 		return gnTextField32Result{}, gnTextField32Invalid
 	}
 
-	// Frame: field 20 carries the absolute top-left position and field 21
-	// carries the outer width. The inner field 32.2 size plus field 32.10
-	// insets supply the height (outer width equals inner width + insets).
+	// Frame: field 20 carries the outer top-left position, field 32.10
+	// carries [left, top, right, bottom] insets, and field 32.2 carries the
+	// inner text size. GoodNotes draws text in the inner frame, so the text
+	// element frame excludes the padding. Field 21.2.1 stores the outer width
+	// (inner width + left + right) and is only used as a fallback.
 	if len(posData) == 0 || len(sizeData) == 0 {
 		return gnTextField32Result{}, gnTextField32Invalid
 	}
@@ -1363,23 +1365,22 @@ func parseGNTextField32Core(elemID string, posData, sizeData, f32Data []byte, f3
 		return gnTextField32Result{}, gnTextField32Invalid
 	}
 	// Field 32.10 is interpreted as [left, top, right, bottom]. The committed
-	// fixtures use equal values on all four sides, so the ordering assumption
-	// is recorded in docs/import-formats.md.
-	if width <= 0 && innerW > 0 {
-		width = innerW + insets[0] + insets[2]
+	// fixtures use equal values on all four sides; the ordering is documented
+	// in docs/import-formats.md.
+	innerWidth := innerW
+	if innerWidth <= 0 && width > 0 {
+		innerWidth = width - insets[0] - insets[2]
 	}
-	height := 0.0
-	if innerH > 0 {
-		height = innerH + insets[1] + insets[3]
-	}
-	if !isFiniteFloat(width) || !isFiniteFloat(height) || width <= 0 || height <= 0 {
+	innerHeight := innerH
+	if !isFiniteFloat(width) || !isFiniteFloat(innerWidth) || !isFiniteFloat(innerHeight) ||
+		innerWidth <= 0 || innerHeight <= 0 {
 		return gnTextField32Result{}, gnTextField32Invalid
 	}
 	frame := []float64{
-		x * gnCoordScale,
-		y * gnCoordScale,
-		width * gnCoordScale,
-		height * gnCoordScale,
+		(x + insets[0]) * gnCoordScale,
+		(y + insets[1]) * gnCoordScale,
+		innerWidth * gnCoordScale,
+		innerHeight * gnCoordScale,
 	}
 	if !isValidGNCoordinate(frame[0], maxGNTextField32GeometryPt) ||
 		!isValidGNCoordinate(frame[1], maxGNTextField32GeometryPt) ||
@@ -1393,6 +1394,7 @@ func parseGNTextField32Core(elemID string, posData, sizeData, f32Data []byte, f3
 	var text string
 	style := gnTextField32RunStyle{}
 	var markerSpans []gnTextField32RunSpan
+	var runeFontSizes []float64
 	totalRunes := 0
 	if hasTextData {
 		var blobBytes []byte
@@ -1414,13 +1416,14 @@ func parseGNTextField32Core(elemID string, posData, sizeData, f32Data []byte, f3
 			case gnBlobInvalid:
 				return gnTextField32Result{}, gnTextField32Invalid
 			}
-			t, st, spans, runes, ok := parseGNTextFieldRuns(raw)
+			t, st, spans, sizes, runes, ok := parseGNTextFieldRuns(raw)
 			if !ok {
 				return gnTextField32Result{}, gnTextField32Invalid
 			}
 			text = t
 			style = st
 			markerSpans = spans
+			runeFontSizes = sizes
 			totalRunes = runes
 		}
 	}
@@ -1487,7 +1490,7 @@ func parseGNTextField32Core(elemID string, posData, sizeData, f32Data []byte, f3
 	if style.hasTextColor {
 		textColor = style.textColor
 	}
-	markers, markerLimit := buildGNTextMarkersWithBudget(elemID, frame, fontSize, markerSpans, totalRunes, budget)
+	markers, markerLimit := buildGNTextMarkersWithBudget(elemID, frame, text, fontSize, markerSpans, runeFontSizes, totalRunes, budget)
 	// Alignment is not present in the field 32 payload, so text is always
 	// left-aligned (documented in docs/import-formats.md).
 	textData := map[string]any{
@@ -1509,12 +1512,12 @@ func formatGNColorKey(c [4]float64, present bool) string {
 		strconv.FormatFloat(c[3], 'g', -1, 64)
 }
 
-func buildGNTextMarkers(elemID string, frame []float64, fontSize float64, spans []gnTextField32RunSpan, totalRunes int) []map[string]any {
-	markers, _ := buildGNTextMarkersWithBudget(elemID, frame, fontSize, spans, totalRunes, nil)
+func buildGNTextMarkers(elemID string, frame []float64, text string, fontSize float64, spans []gnTextField32RunSpan, runeFontSizes []float64, totalRunes int) []map[string]any {
+	markers, _ := buildGNTextMarkersWithBudget(elemID, frame, text, fontSize, spans, runeFontSizes, totalRunes, nil)
 	return markers
 }
 
-func buildGNTextMarkersWithBudget(elemID string, frame []float64, fontSize float64, spans []gnTextField32RunSpan, totalRunes int, budget *gnTextField32Budget) ([]map[string]any, bool) {
+func buildGNTextMarkersWithBudget(elemID string, frame []float64, text string, fontSize float64, spans []gnTextField32RunSpan, runeFontSizes []float64, totalRunes int, budget *gnTextField32Budget) ([]map[string]any, bool) {
 	if len(spans) == 0 || totalRunes <= 0 || len(frame) != 4 || frame[2] <= 0 || frame[3] <= 0 {
 		return nil, false
 	}
@@ -1546,13 +1549,56 @@ func buildGNTextMarkersWithBudget(elemID string, frame []float64, fontSize float
 	if width <= 0 {
 		width = 1
 	}
+	// GoodNotes ends a highlight band at the rendered text width, not at the
+	// text frame width. Estimate advances per rune from the run font size and
+	// clamp the result to the inner frame.
+	runes := []rune(text)
+	useTextWidths := totalRunes > 0 && len(runes) == totalRunes
+	var prefix []float64
+	if useTextWidths {
+		prefix = make([]float64, totalRunes+1)
+		for i, r := range runes {
+			size := fontSize
+			if i < len(runeFontSizes) && runeFontSizes[i] > 0 {
+				size = runeFontSizes[i] * gnCoordScale
+			}
+			if size <= 0 || !isFiniteFloat(size) {
+				size = 1
+			}
+			prefix[i+1] = prefix[i] + gnTextRuneAdvance(r, size)
+		}
+	}
+	frameLeft := frame[0]
+	frameRight := frame[0] + frame[2]
 	markers := make([]map[string]any, 0, len(groups))
 	for i, group := range groups {
-		x1 := frame[0] + frame[2]*float64(group.startRune)/float64(totalRunes)
-		x2 := frame[0] + frame[2]*float64(group.endRune)/float64(totalRunes)
-		if group.startRune <= 0 && group.endRune >= totalRunes {
-			x1 = frame[0]
-			x2 = frame[0] + frame[2]
+		start := group.startRune
+		end := group.endRune
+		if start < 0 {
+			start = 0
+		}
+		if end > totalRunes {
+			end = totalRunes
+		}
+		var x1, x2 float64
+		if useTextWidths && end > start {
+			x1 = frameLeft + prefix[start]
+			x2 = frameLeft + prefix[end]
+		} else {
+			x1 = frameLeft + frame[2]*float64(start)/float64(totalRunes)
+			x2 = frameLeft + frame[2]*float64(end)/float64(totalRunes)
+		}
+		if x1 < frameLeft {
+			x1 = frameLeft
+		}
+		if x1 > frameRight {
+			x1 = frameRight
+		}
+		if x2 < frameLeft {
+			x2 = frameLeft
+		}
+		if x2 > frameRight {
+			x2 = frameRight
 		}
 		if x2 <= x1 || !isFiniteFloat(x1) || !isFiniteFloat(x2) || !isFiniteFloat(y) {
 			continue
@@ -1786,13 +1832,13 @@ func (f pbFieldView) floatValue() (float64, bool) {
 }
 
 func parseGNTextRuns(raw []byte) (string, gnTextField32RunStyle, bool) {
-	text, style, _, _, ok := parseGNTextFieldRuns(raw)
+	text, style, _, _, _, ok := parseGNTextFieldRuns(raw)
 	return text, style, ok
 }
 
-func parseGNTextFieldRuns(raw []byte) (string, gnTextField32RunStyle, []gnTextField32RunSpan, int, bool) {
+func parseGNTextFieldRuns(raw []byte) (string, gnTextField32RunStyle, []gnTextField32RunSpan, []float64, int, bool) {
 	if len(raw) == 0 || len(raw) > maxGNTextBlobDecodedSize {
-		return "", gnTextField32RunStyle{}, nil, 0, false
+		return "", gnTextField32RunStyle{}, nil, nil, 0, false
 	}
 	type styleAccum struct {
 		style  gnTextField32RunStyle
@@ -1804,6 +1850,7 @@ func parseGNTextFieldRuns(raw []byte) (string, gnTextField32RunStyle, []gnTextFi
 	byKey := map[string]int{}
 	var b strings.Builder
 	var spans []gnTextField32RunSpan
+	var runeFontSizes []float64
 	totalText := 0
 	totalRunes := 0
 	runCount := 0
@@ -1811,34 +1858,41 @@ func parseGNTextFieldRuns(raw []byte) (string, gnTextField32RunStyle, []gnTextFi
 	for pos := 0; pos < len(raw); {
 		f, next, ok := nextPBField(raw, pos)
 		if !ok {
-			return "", gnTextField32RunStyle{}, nil, 0, false
+			return "", gnTextField32RunStyle{}, nil, nil, 0, false
 		}
 		pos = next
 		fieldCount++
 		if fieldCount > maxGNTextField32TopFields {
-			return "", gnTextField32RunStyle{}, nil, 0, false
+			return "", gnTextField32RunStyle{}, nil, nil, 0, false
 		}
 		if f.num != 1 || f.wire != 2 {
 			continue
 		}
 		runCount++
 		if runCount > maxGNTextField32Runs {
-			return "", gnTextField32RunStyle{}, nil, 0, false
+			return "", gnTextField32RunStyle{}, nil, nil, 0, false
 		}
 		runText, st, hasStyle, ok := parseGNTextRun(f.bytes)
 		if !ok {
-			return "", gnTextField32RunStyle{}, nil, 0, false
+			return "", gnTextField32RunStyle{}, nil, nil, 0, false
 		}
 		if len(runText) > maxGNTextField32RunLength {
-			return "", gnTextField32RunStyle{}, nil, 0, false
+			return "", gnTextField32RunStyle{}, nil, nil, 0, false
 		}
 		totalText += len(runText)
 		if totalText > maxGNTextBlobDecodedSize {
-			return "", gnTextField32RunStyle{}, nil, 0, false
+			return "", gnTextField32RunStyle{}, nil, nil, 0, false
 		}
 		runTextSanitized := textsanitize.String(string(runText))
 		runBytes := []byte(runTextSanitized)
 		runRunes := utf8.RuneCount(runBytes)
+		runFontSize := 0.0
+		if hasStyle && st.hasFontSize && isFiniteFloat(st.fontSize) && st.fontSize > 0 {
+			runFontSize = st.fontSize
+		}
+		for range runTextSanitized {
+			runeFontSizes = append(runeFontSizes, runFontSize)
+		}
 		if hasStyle && st.hasMarkerColor && runRunes > 0 {
 			spans = append(spans, gnTextField32RunSpan{
 				startRune:   totalRunes,
@@ -1897,8 +1951,15 @@ func parseGNTextFieldRuns(raw []byte) (string, gnTextField32RunStyle, []gnTextFi
 		adjusted = append(adjusted, span)
 	}
 	text := strings.TrimSpace(sanitized)
+	if len(runeFontSizes) != len(runes) {
+		runeFontSizes = nil
+	}
+	var trimmedFontSizes []float64
+	if runeFontSizes != nil && visibleRunes > 0 {
+		trimmedFontSizes = append([]float64(nil), runeFontSizes[trimStart:trimEnd]...)
+	}
 	if len(accum) == 0 {
-		return text, gnTextField32RunStyle{}, adjusted, visibleRunes, true
+		return text, gnTextField32RunStyle{}, adjusted, trimmedFontSizes, visibleRunes, true
 	}
 	best := accum[0]
 	for _, candidate := range accum[1:] {
@@ -1906,7 +1967,38 @@ func parseGNTextFieldRuns(raw []byte) (string, gnTextField32RunStyle, []gnTextFi
 			best = candidate
 		}
 	}
-	return text, best.style, adjusted, visibleRunes, true
+	return text, best.style, adjusted, trimmedFontSizes, visibleRunes, true
+}
+
+func gnTextRuneAdvance(r rune, fontSize float64) float64 {
+	if r == '\n' || r == '\r' || r == '\t' {
+		return 0
+	}
+	if isGNTextWideRune(r) {
+		return fontSize
+	}
+	if unicode.IsSpace(r) {
+		return fontSize * 0.3
+	}
+	return fontSize * 0.5
+}
+
+func isGNTextWideRune(r rune) bool {
+	switch {
+	case r >= 0x1100 && r <= 0x115f,
+		r == 0x2329, r == 0x232a,
+		r >= 0x2e80 && r <= 0xa4cf && r != 0x303f,
+		r >= 0xac00 && r <= 0xd7a3,
+		r >= 0xf900 && r <= 0xfaff,
+		r >= 0xfe10 && r <= 0xfe19,
+		r >= 0xfe30 && r <= 0xfe6f,
+		r >= 0xff00 && r <= 0xff60,
+		r >= 0xffe0 && r <= 0xffe6,
+		r >= 0x1f300 && r <= 0x1faff,
+		r >= 0x20000 && r <= 0x3fffd:
+		return true
+	}
+	return false
 }
 
 func parseGNColorRGBA(data []byte) ([4]float64, bool) {
@@ -2060,13 +2152,30 @@ func colorFromFields(fs []pbField, num int) [4]float64 {
 
 func parseGNFrame(sub []pbField) ([]float64, bool) {
 	// Field 2 is the absolute top-left frame; field 3 is a center-based frame
-	// kept by older GoodNotes clients. Prefer field 2 when both are present.
+	// kept by older GoodNotes clients (for example field 1 images in
+	// goodnotes-test2.goodnotes). Prefer field 2 when both are present.
 	frameField := firstField(sub, 2)
 	centerBased := false
 	if frameField == nil || frameField.Wire != 2 {
 		frameField = firstField(sub, 3)
 		centerBased = true
 	}
+	return parseGNFrameField(frameField, centerBased)
+}
+
+// parseGNTextFrame reads the inner text frame of a field 8 text box. Unlike
+// other element kinds, field 8 stores the outer padded frame in field 2 and
+// the absolute top-left inner text frame in field 3 (x/y shifted by insets,
+// width/height shrunk by them); field 3 is not center-based here.
+func parseGNTextFrame(sub []pbField) ([]float64, bool) {
+	frameField := firstField(sub, 3)
+	if frameField == nil || frameField.Wire != 2 {
+		frameField = firstField(sub, 2)
+	}
+	return parseGNFrameField(frameField, false)
+}
+
+func parseGNFrameField(frameField *pbField, centerBased bool) ([]float64, bool) {
 	if frameField == nil || frameField.Wire != 2 {
 		return nil, false
 	}

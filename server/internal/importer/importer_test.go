@@ -1053,7 +1053,9 @@ func TestGoodNotesTextStyleFromSyntheticRTF(t *testing.T) {
 	data := parseGNTextElementData(t, "33333333-3333-4333-8333-333333333333", rtf, 10, 24)
 	assertGNTextStyle(t, data, syntheticNoteText, "serif", "left", wantSize, black)
 	frame := data["frame"].([]float64)
-	wantFrame := []float64{120.5 * 6.0 / 11.0, 180.25 * 6.0 / 11.0, 96.0 * 6.0 / 11.0, 32.0 * 6.0 / 11.0}
+	// Field 8 field 3 is already the inner text frame's top-left frame (not
+	// center-based), so use it directly instead of outer field 2.
+	wantFrame := []float64{132.0 * 6.0 / 11.0, 190.0 * 6.0 / 11.0, 72.0 * 6.0 / 11.0, 16.0 * 6.0 / 11.0}
 	for i := range wantFrame {
 		if math.Abs(frame[i]-wantFrame[i]) > 1e-6 {
 			t.Fatalf("text frame=%v want %v", frame, wantFrame)
@@ -1288,6 +1290,46 @@ func TestParseGNFrameFieldPriorityAndCenterFallback(t *testing.T) {
 	for i := range want {
 		if math.Abs(frame[i]-want[i]) > 1e-6 {
 			t.Fatalf("field3 frame[%d]=%v want %v (all=%v)", i, frame[i], want[i], frame)
+		}
+	}
+}
+
+func TestParseGNTextFrameUsesInnerField3WithoutCenterAdjust(t *testing.T) {
+	// Field 2 is the outer padded frame and field 3 is the absolute top-left
+	// inner text frame (as measured in GoodNotes field 8: f3 = f2 + inset,
+	// size minus 2*inset). It must not be center-adjusted.
+	sub := append(
+		pbFieldBytes(2, gnFrameFloat64(120.5, 180.25, 96.0, 32.0)),
+		pbFieldBytes(3, gnFrameFloat64(132.0, 190.0, 72.0, 16.0))...,
+	)
+	subFields, err := parsePBFields(sub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame, ok := parseGNTextFrame(subFields)
+	if !ok || len(frame) != 4 {
+		t.Fatalf("parseGNTextFrame=%v ok=%v", frame, ok)
+	}
+	want := []float64{132.0 * 6.0 / 11.0, 190.0 * 6.0 / 11.0, 72.0 * 6.0 / 11.0, 16.0 * 6.0 / 11.0}
+	for i := range want {
+		if math.Abs(frame[i]-want[i]) > 1e-6 {
+			t.Fatalf("field3 text frame[%d]=%v want %v (all=%v)", i, frame[i], want[i], frame)
+		}
+	}
+
+	onlyOuter := pbFieldBytes(2, gnFrameFloat64(120.5, 180.25, 96.0, 32.0))
+	outerFields, err := parsePBFields(onlyOuter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame, ok = parseGNTextFrame(outerFields)
+	if !ok || len(frame) != 4 {
+		t.Fatalf("outer fallback frame=%v ok=%v", frame, ok)
+	}
+	wantOuter := []float64{120.5 * 6.0 / 11.0, 180.25 * 6.0 / 11.0, 96.0 * 6.0 / 11.0, 32.0 * 6.0 / 11.0}
+	for i := range wantOuter {
+		if math.Abs(frame[i]-wantOuter[i]) > 1e-6 {
+			t.Fatalf("outer fallback frame[%d]=%v want %v", i, frame[i], wantOuter[i])
 		}
 	}
 }

@@ -134,8 +134,10 @@ func TestGoodNotesFixtureHighlights(t *testing.T) {
 	for i := range wantColor {
 		assertApprox(t, "text color", col[i], wantColor[i], 1e-6)
 	}
+	// Inner field 32 frame excludes the 10 GN padding on every side
+	// (field 20.1 shifted by +10, field 32.2 inner size 750x609 GN).
 	frame := td["frame"].([]float64)
-	wantFrame := []float64{22.344123146750707, 10.993825045498934, 420.0, 343.09090909090907}
+	wantFrame := []float64{27.798668601296164, 16.448370500044387, 409.09090909090907, 332.18181818181813}
 	for i := range wantFrame {
 		assertApprox(t, "text frame", frame[i], wantFrame[i], 0.01)
 	}
@@ -177,10 +179,15 @@ func TestGoodNotesFixtureTextboxField32(t *testing.T) {
 	if len(frame) != 4 {
 		t.Fatalf("frame=%v", frame)
 	}
-	wantFrame := []float64{33.47348577325994, 56.95859319513494, 525.8181818181818, 69.81818181818181}
+	// Inner text frame measured against goodnotes-textbox.pdf: dark text pixels
+	// start at (39.33, 63.3)pt, outer frame is (33.47, 56.96)pt, and the inner
+	// frame is (38.93, 62.41)pt (10 GN padding removed on every side).
+	wantFrame := []float64{38.9280312278054, 62.41313864968039, 514.9090909090909, 58.90909090909091}
 	for i := range wantFrame {
 		assertApprox(t, "frame", frame[i], wantFrame[i], 0.01)
 	}
+	assertApprox(t, "inner frame x matches PDF text start", frame[0], 38.93, 0.01)
+	assertApprox(t, "inner frame y matches PDF text start", frame[1], 62.41, 0.01)
 	if !strings.Contains(book.Pages[0].Text, wantText) {
 		t.Fatalf("page text missing field32 text: %q", book.Pages[0].Text)
 	}
@@ -269,7 +276,8 @@ func TestGoodNotesFixtureTest2(t *testing.T) {
 		t.Fatalf("attached JPEG asset size=%d want 132627", len(sink.files["assets/"+asset]))
 	}
 
-	// Orange marker is split out of the "サル…" text and covers the full frame.
+	// Orange marker is split out of the "サル…" text and spans the rendered
+	// text width inside the inner frame.
 	orangeData := book.Elements[orangeMarkerIdx].Data.(map[string]any)
 	if orangeData["type"] != "stroke" || orangeData["tool"] != "marker" {
 		t.Fatalf("orange marker data=%+v", orangeData)
@@ -281,12 +289,21 @@ func TestGoodNotesFixtureTest2(t *testing.T) {
 	sally := textByID["1EF87D1E-FA17-4C3A-BAF7-5106C15E6525"]
 	sallyData := sally.Data.(map[string]any)
 	sallyFrame := sallyData["frame"].([]float64)
-	wantSallyFrame := []float64{304.0016867897727, 258.14462002840907, 226.36363636363635, 33.27272727272727}
+	// Test2.pdf measurements: orange band bbox (307.4, 264.0)-(507.8, 285.0)pt,
+	// inner frame (309.45, 263.60)-(524.90, 285.96)pt, outer frame
+	// (304.00, 258.14)-(530.36, 291.42)pt.
+	wantSallyFrame := []float64{309.4562322443182, 263.5991654829545, 215.45454545454544, 22.363636363636363}
 	for i := range wantSallyFrame {
 		assertApprox(t, "sally frame", sallyFrame[i], wantSallyFrame[i], 0.01)
 	}
+	assertApprox(t, "sally inner right matches PDF measurement", sallyFrame[0]+sallyFrame[2], 524.90, 0.02)
+	assertApprox(t, "sally inner bottom matches PDF measurement", sallyFrame[1]+sallyFrame[3], 285.96, 0.02)
 	assertApprox(t, "orange marker start x", orangePts[0][0], sallyFrame[0], 0.01)
-	assertApprox(t, "orange marker end x", orangePts[1][0], sallyFrame[0]+sallyFrame[2], 0.01)
+	// Rendered text width: 7*12 + 9*27 + 3*12 = 363 GN = 198 pt.
+	// GoodNotes band right edge is 507.8pt, while the inner frame ends at 524.9pt.
+	wantOrangeEnd := sallyFrame[0] + 198.0
+	assertApprox(t, "orange marker end x", orangePts[1][0], wantOrangeEnd, 0.01)
+	assertApprox(t, "orange marker end near PDF band right edge", orangePts[1][0], 507.8, 0.5)
 	assertApprox(t, "orange marker y", orangePts[0][1], sallyFrame[1]+sallyFrame[3]/2, 0.01)
 	assertApprox(t, "orange marker second y", orangePts[1][1], orangePts[0][1], 1e-9)
 	assertApprox(t, "orange marker width", orangeData["width"].(float64), sallyData["font_size"].(float64), 1e-6)
@@ -310,7 +327,7 @@ func TestGoodNotesFixtureTest2(t *testing.T) {
 		t.Fatalf("majika text data=%+v", majikaData)
 	}
 	majikaFrame := majikaData["frame"].([]float64)
-	wantMajikaFrame := []float64{350.8665660511363, 332.725341796875, 37.090909090909086, 20.727272727272727}
+	wantMajikaFrame := []float64{356.3211115056818, 338.17988725142044, 26.18181818181818, 9.818181818181817}
 	for i := range wantMajikaFrame {
 		assertApprox(t, "majika frame", majikaFrame[i], wantMajikaFrame[i], 0.01)
 	}

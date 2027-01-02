@@ -152,8 +152,17 @@ func TestGoodNotesField32LimitsAndValidation(t *testing.T) {
 		t.Fatal("infinite font size accepted")
 	}
 
-	// Asymmetric insets: only top/bottom (field 2 and 4) contribute to height.
-	insetWrapper := f32TestWrapper(textField, 120, 100, 100, [4]float32{10, 0, 10, 0})
+	// The text frame is the inner text box: field 20.1 shifted by left/top
+	// insets with field 32.2 inner dimensions, excluding all padding.
+	validFrame := data["frame"].([]float64)
+	assertApprox(t, "inner frame x", validFrame[0], (10.0+10.0)*6.0/11.0, 1e-6)
+	assertApprox(t, "inner frame y", validFrame[1], (10.0+10.0)*6.0/11.0, 1e-6)
+	assertApprox(t, "inner frame width", validFrame[2], 100.0*6.0/11.0, 1e-6)
+	assertApprox(t, "inner frame height", validFrame[3], 100.0*6.0/11.0, 1e-6)
+
+	// Asymmetric insets only shift x/y by left/top; inner width/height stay
+	// field 32.2 values.
+	insetWrapper := f32TestWrapper(textField, 120, 100, 100, [4]float32{10, 5, 10, 0})
 	insetSub, err := parsePBFields(insetWrapper)
 	if err != nil {
 		t.Fatal(err)
@@ -162,7 +171,11 @@ func TestGoodNotesField32LimitsAndValidation(t *testing.T) {
 	if status != gnTextField32OK {
 		t.Fatalf("inset status=%v", status)
 	}
-	assertApprox(t, "asymmetric inset height", insetData["frame"].([]float64)[3], 100.0*6.0/11.0, 0.01)
+	insetFrame := insetData["frame"].([]float64)
+	assertApprox(t, "asymmetric inset x", insetFrame[0], (10.0+10.0)*6.0/11.0, 1e-6)
+	assertApprox(t, "asymmetric inset y", insetFrame[1], (10.0+5.0)*6.0/11.0, 1e-6)
+	assertApprox(t, "asymmetric inset width", insetFrame[2], 100.0*6.0/11.0, 1e-6)
+	assertApprox(t, "asymmetric inset height", insetFrame[3], 100.0*6.0/11.0, 0.01)
 }
 
 func TestDecodeGNTextBlobRejectsMalformedHeaders(t *testing.T) {
@@ -255,7 +268,7 @@ func TestGoodNotesField32TextColorAndPartialMarker(t *testing.T) {
 		f32TestStyledRunRecord("AB", 12, "Hiragino Mincho ProN", red, orange, true, true),
 		f32TestStyledRunRecord("CD", 12, "Hiragino Mincho ProN", red, orange, true, false)...,
 	)
-	text, style, spans, totalRunes, ok := parseGNTextFieldRuns(raw)
+	text, style, spans, runeFontSizes, totalRunes, ok := parseGNTextFieldRuns(raw)
 	if !ok || text != "ABCD" || totalRunes != 4 {
 		t.Fatalf("runs ok=%v text=%q total=%d", ok, text, totalRunes)
 	}
@@ -267,13 +280,14 @@ func TestGoodNotesField32TextColorAndPartialMarker(t *testing.T) {
 	if len(spans) != 1 || spans[0].startRune != 0 || spans[0].endRune != 2 {
 		t.Fatalf("spans=%+v", spans)
 	}
-	markers := buildGNTextMarkers("6A09E06F-FDE9-442F-ABE4-0BAC67EF647A", []float64{10, 20, 100, 20}, 10, spans, totalRunes)
+	fontSize := 12.0 * gnCoordScale
+	markers := buildGNTextMarkers("6A09E06F-FDE9-442F-ABE4-0BAC67EF647A", []float64{10, 20, 100, 20}, text, fontSize, spans, runeFontSizes, totalRunes)
 	if len(markers) != 1 {
 		t.Fatalf("markers=%+v", markers)
 	}
 	pts := markers[0]["points"].([][]float64)
 	assertApprox(t, "partial marker start", pts[0][0], 10, 1e-9)
-	assertApprox(t, "partial marker end", pts[1][0], 60, 1e-9)
+	assertApprox(t, "partial marker end", pts[1][0], 10+2*0.5*fontSize, 1e-9)
 	assertApprox(t, "partial marker y", pts[0][1], 30, 1e-9)
 }
 
@@ -285,20 +299,53 @@ func TestGoodNotesField32MarkerSpanTrimmedText(t *testing.T) {
 		f32TestStyledRunRecord("AB", 12, "Helvetica", black, orange, false, false)...,
 	)
 	raw = append(raw, f32TestStyledRunRecord("CD", 12, "Helvetica", black, orange, false, true)...)
-	text, _, spans, totalRunes, ok := parseGNTextFieldRuns(raw)
+	text, _, spans, runeFontSizes, totalRunes, ok := parseGNTextFieldRuns(raw)
 	if !ok || text != "ABCD" {
 		t.Fatalf("text=%q ok=%v", text, ok)
 	}
 	if len(spans) != 1 || spans[0].startRune != 2 || spans[0].endRune != 4 {
 		t.Fatalf("trimmed spans=%+v total=%d", spans, totalRunes)
 	}
-	markers := buildGNTextMarkers("6A09E06F-FDE9-442F-ABE4-0BAC67EF647A", []float64{10, 20, 100, 20}, 10, spans, totalRunes)
+	fontSize := 12.0 * gnCoordScale
+	markers := buildGNTextMarkers("6A09E06F-FDE9-442F-ABE4-0BAC67EF647A", []float64{10, 20, 100, 20}, text, fontSize, spans, runeFontSizes, totalRunes)
 	if len(markers) != 1 {
 		t.Fatalf("markers=%d want 1: %+v", len(markers), markers)
 	}
 	pts := markers[0]["points"].([][]float64)
-	assertApprox(t, "trimmed marker start", pts[0][0], 60, 0.01)
-	assertApprox(t, "trimmed marker end", pts[1][0], 110, 0.01)
+	assertApprox(t, "trimmed marker start", pts[0][0], 10+2*0.5*fontSize, 0.01)
+	assertApprox(t, "trimmed marker end", pts[1][0], 10+4*0.5*fontSize, 0.01)
+}
+
+func TestGoodNotesField32MarkerUsesTextWidthPerRun(t *testing.T) {
+	orange := [4]float32{1, 0.5, 0, 1}
+	black := [4]float32{0, 0, 0, 1}
+	raw := append(
+		f32TestStyledRunRecord("AB", 12, "Helvetica", black, orange, false, true),
+		f32TestStyledRunRecord("あい", 24, "Hiragino Mincho ProN", black, orange, false, true)...,
+	)
+	text, _, spans, runeFontSizes, totalRunes, ok := parseGNTextFieldRuns(raw)
+	if !ok || text != "ABあい" || totalRunes != 4 {
+		t.Fatalf("text=%q total=%d ok=%v", text, totalRunes, ok)
+	}
+	fontSize := 12.0 * gnCoordScale
+	markers := buildGNTextMarkers("6A09E06F-FDE9-442F-ABE4-0BAC67EF647A", []float64{10, 20, 500, 20}, text, fontSize, spans, runeFontSizes, totalRunes)
+	if len(markers) != 1 {
+		t.Fatalf("markers=%+v", markers)
+	}
+	pts := markers[0]["points"].([][]float64)
+	wantWidth := 2*0.5*(12.0*gnCoordScale) + 2*(24.0*gnCoordScale)
+	assertApprox(t, "full marker start", pts[0][0], 10, 1e-9)
+	assertApprox(t, "full marker end uses text width", pts[1][0], 10+wantWidth, 1e-9)
+
+	// Estimated width longer than the inner frame clamps to the frame edge.
+	rawLong := f32TestStyledRunRecord("ああああ", 24, "Hiragino Mincho ProN", black, orange, false, true)
+	text, _, spans, runeFontSizes, totalRunes, ok = parseGNTextFieldRuns(rawLong)
+	if !ok {
+		t.Fatal("long runs rejected")
+	}
+	markers = buildGNTextMarkers("6A09E06F-FDE9-442F-ABE4-0BAC67EF647A", []float64{10, 20, 30, 20}, text, fontSize, spans, runeFontSizes, totalRunes)
+	pts = markers[0]["points"].([][]float64)
+	assertApprox(t, "clamped marker end", pts[1][0], 40, 1e-9)
 }
 
 func TestGoodNotesField32MarkerCountUsesElementBudget(t *testing.T) {
