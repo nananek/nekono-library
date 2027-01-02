@@ -1053,7 +1053,9 @@ func TestGoodNotesTextStyleFromSyntheticRTF(t *testing.T) {
 	data := parseGNTextElementData(t, "33333333-3333-4333-8333-333333333333", rtf, 10, 24)
 	assertGNTextStyle(t, data, syntheticNoteText, "serif", "left", wantSize, black)
 	frame := data["frame"].([]float64)
-	wantFrame := []float64{120.5 * 6.0 / 11.0, 180.25 * 6.0 / 11.0, 96.0 * 6.0 / 11.0, 32.0 * 6.0 / 11.0}
+	// Field 8 field 3 is already the inner text frame's top-left frame (not
+	// center-based), so use it directly instead of outer field 2.
+	wantFrame := []float64{132.0 * 6.0 / 11.0, 190.0 * 6.0 / 11.0, 72.0 * 6.0 / 11.0, 16.0 * 6.0 / 11.0}
 	for i := range wantFrame {
 		if math.Abs(frame[i]-wantFrame[i]) > 1e-6 {
 			t.Fatalf("text frame=%v want %v", frame, wantFrame)
@@ -1289,6 +1291,104 @@ func TestParseGNFrameFieldPriorityAndCenterFallback(t *testing.T) {
 		if math.Abs(frame[i]-want[i]) > 1e-6 {
 			t.Fatalf("field3 frame[%d]=%v want %v (all=%v)", i, frame[i], want[i], frame)
 		}
+	}
+}
+
+func TestParseGNTextFrameUsesInnerField3WithoutCenterAdjust(t *testing.T) {
+	// Field 2 is the outer padded frame and field 3 is the absolute top-left
+	// inner text frame (as measured in GoodNotes field 8: f3 = f2 + inset,
+	// size minus 2*inset). It must not be center-adjusted.
+	sub := append(
+		pbFieldBytes(2, gnFrameFloat64(120.5, 180.25, 96.0, 32.0)),
+		pbFieldBytes(3, gnFrameFloat64(132.0, 190.0, 72.0, 16.0))...,
+	)
+	subFields, err := parsePBFields(sub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame, ok := parseGNTextFrame(subFields)
+	if !ok || len(frame) != 4 {
+		t.Fatalf("parseGNTextFrame=%v ok=%v", frame, ok)
+	}
+	want := []float64{132.0 * 6.0 / 11.0, 190.0 * 6.0 / 11.0, 72.0 * 6.0 / 11.0, 16.0 * 6.0 / 11.0}
+	for i := range want {
+		if math.Abs(frame[i]-want[i]) > 1e-6 {
+			t.Fatalf("field3 text frame[%d]=%v want %v (all=%v)", i, frame[i], want[i], frame)
+		}
+	}
+
+	onlyOuter := pbFieldBytes(2, gnFrameFloat64(120.5, 180.25, 96.0, 32.0))
+	outerFields, err := parsePBFields(onlyOuter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame, ok = parseGNTextFrame(outerFields)
+	if !ok || len(frame) != 4 {
+		t.Fatalf("outer fallback frame=%v ok=%v", frame, ok)
+	}
+	wantOuter := []float64{120.5 * 6.0 / 11.0, 180.25 * 6.0 / 11.0, 96.0 * 6.0 / 11.0, 32.0 * 6.0 / 11.0}
+	for i := range wantOuter {
+		if math.Abs(frame[i]-wantOuter[i]) > 1e-6 {
+			t.Fatalf("outer fallback frame[%d]=%v want %v", i, frame[i], wantOuter[i])
+		}
+	}
+}
+
+func TestParseGNTextFrameFallsBackOnInvalidField3(t *testing.T) {
+	validOuter := pbFieldBytes(2, gnFrameFloat64(120.5, 180.25, 96.0, 32.0))
+	wantOuter := []float64{120.5 * 6.0 / 11.0, 180.25 * 6.0 / 11.0, 96.0 * 6.0 / 11.0, 32.0 * 6.0 / 11.0}
+	cases := []struct {
+		name   string
+		field3 []byte
+	}{
+		{name: "malformed protobuf", field3: []byte{0xff}},
+		{name: "NaN x", field3: gnFrameFloat64(math.NaN(), 190.0, 72.0, 16.0)},
+		{name: "Inf y", field3: gnFrameFloat64(132.0, math.Inf(1), 72.0, 16.0)},
+		{name: "zero width", field3: gnFrameFloat64(132.0, 190.0, 0, 16.0)},
+		{name: "negative height", field3: gnFrameFloat64(132.0, 190.0, 72.0, -16.0)},
+		{name: "out of range", field3: gnFrameFloat64(1e9, 190.0, 72.0, 16.0)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := append(append([]byte(nil), validOuter...), pbFieldBytes(3, tc.field3)...)
+			subFields, err := parsePBFields(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			frame, ok := parseGNTextFrame(subFields)
+			if !ok || len(frame) != 4 {
+				t.Fatalf("parseGNTextFrame=%v ok=%v want field2 fallback", frame, ok)
+			}
+			for i := range wantOuter {
+				if math.Abs(frame[i]-wantOuter[i]) > 1e-6 {
+					t.Fatalf("fallback frame[%d]=%v want %v (all=%v)", i, frame[i], wantOuter[i], frame)
+				}
+			}
+		})
+	}
+
+	bothInvalid := append(
+		pbFieldBytes(2, gnFrameFloat64(math.NaN(), 180.25, 96.0, 32.0)),
+		pbFieldBytes(3, gnFrameFloat64(132.0, 190.0, 0, 16.0))...,
+	)
+	bothFields, err := parsePBFields(bothInvalid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if frame, ok := parseGNTextFrame(bothFields); ok {
+		t.Fatalf("both invalid frames accepted: %v", frame)
+	}
+
+	// A field 8 element with malformed field 3 still imports via field 2.
+	const elemID = "33333333-3333-4333-8333-333333333333"
+	ver := append(pbFieldBytes(1, []byte(elemID)), pbFieldBytes(2, append(pbFieldVarint(1, 1), pbFieldVarint(2, 55)...))...)
+	payload := pbFieldBytes(1, []byte(elemID))
+	payload = append(payload, validOuter...)
+	payload = append(payload, pbFieldBytes(3, []byte{0xff})...)
+	payload = append(payload, pbFieldBytes(6, []byte(`{\rtf1\ansi X}`))...)
+	elems, _ := parseGNNotes(pbDelimited(ver, pbFieldBytes(8, payload)), 0, func(string) (string, bool) { return "", false })
+	if len(elems) != 1 {
+		t.Fatalf("field 8 with malformed field3 elements=%d want fallback element", len(elems))
 	}
 }
 
