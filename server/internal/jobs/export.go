@@ -374,14 +374,16 @@ func (m *pdfImageManager) embed(data []byte, name string) (*pdfImage, error) {
 }
 
 // jpegPDFColorSpace chooses the PDF color space from the JPEG frame header.
-// Adobe APP14 4-component streams store inverted CMYK samples, so the PDF
-// image needs the complementary Decode array to display the original colors.
+// Adobe APP14 transform=0 4-component streams store inverted CMYK samples and
+// need the complementary Decode array; transform=2 (YCCK) streams already
+// decode to direct CMYK ink values and must not be inverted again.
 func jpegPDFColorSpace(data []byte) (colorSpace string, decode bool, err error) {
 	if len(data) < 2 || data[0] != 0xFF || data[1] != 0xD8 {
 		return "", false, errors.New("invalid jpeg")
 	}
 	components := 0
 	adobe := false
+	var adobeTransform byte
 	i := 2
 	for i+2 <= len(data) {
 		if data[i] != 0xFF {
@@ -391,6 +393,12 @@ func jpegPDFColorSpace(data []byte) (colorSpace string, decode bool, err error) 
 		marker := data[i+1]
 		if marker == 0xFF {
 			i++
+			continue
+		}
+		if marker == 0x00 {
+			// Extraneous FF00 bytes in the header are skipped, matching
+			// Go's image/jpeg decoder and libjpeg marker resynchronization.
+			i += 2
 			continue
 		}
 		if marker == 0xD8 || marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7) {
@@ -411,7 +419,11 @@ func jpegPDFColorSpace(data []byte) (colorSpace string, decode bool, err error) 
 		switch {
 		case marker == 0xEE && len(seg) >= 12 && string(seg[:5]) == "Adobe":
 			adobe = true
+			adobeTransform = seg[11]
 		case marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC:
+			if components != 0 {
+				return "", false, errors.New("multiple jpeg frame headers")
+			}
 			if len(seg) < 6 {
 				return "", false, errors.New("invalid jpeg frame header")
 			}
@@ -425,7 +437,17 @@ func jpegPDFColorSpace(data []byte) (colorSpace string, decode bool, err error) 
 	case 3:
 		return "/DeviceRGB", false, nil
 	case 4:
-		return "/DeviceCMYK", adobe, nil
+		if adobe {
+			switch adobeTransform {
+			case 0:
+				return "/DeviceCMYK", true, nil
+			case 2:
+				return "/DeviceCMYK", false, nil
+			default:
+				return "", false, errors.New("unsupported Adobe APP14 transform")
+			}
+		}
+		return "/DeviceCMYK", false, nil
 	default:
 		return "", false, errors.New("invalid jpeg component count")
 	}

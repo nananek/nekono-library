@@ -216,7 +216,7 @@ MCP の読み取りツールは既存クライアント互換の名前と項目�
 ## 11. PDF 書き出し
 
 - 書き出しは非同期ジョブで、完了後に `exports/<job-id>.pdf` のダウンロード URL を返します。ジョブは保存済みページ画像をページ寸法の PDF ページとして並べ、DB の目次ツリーをしおりとして書き込みます。DB の目次が空ならしおりを除去します。ページ寸法・ページ順・目次・7日後の定期削除は注釈の有無で共通です。
-- 画像背景は PDF から生成する経路を使わず、保存済みのページ画像（JPEG/PNG/WebP）から生成します。JPEG は元データをそのまま埋め込み、SOF の成分数から色空間を決めます（1成分 `/DeviceGray`、3成分 `/DeviceRGB`、4成分 `/DeviceCMYK`）。4成分で Adobe APP14 マーカーがあるストリームは反転 CMYK なので `/Decode [1 0 1 0 1 0 1 0]` を付けます。PNG と WebP は画素寸法を保って損失なしで RGB（透過があれば SMask）へデコードして埋め込みます。旧形式の PDF 背景ページを含む本は `legacy_pdf_background` エラーで失敗します。
+- 画像背景は PDF から生成する経路を使わず、保存済みのページ画像（JPEG/PNG/WebP）から生成します。JPEG は元データをそのまま埋め込み、SOF の成分数から色空間を決めます（1成分 `/DeviceGray`、3成分 `/DeviceRGB`、4成分 `/DeviceCMYK`）。4成分で Adobe APP14 の transform=0（反転 CMYK）のときだけ `/Decode [1 0 1 0 1 0 1 0]` を付け、transform=2（YCCK）は二重反転を避けるため付けません。未知の transform と重複 SOF は拒否し、ヘッダ内の余剰 `0xFF 0x00` はスキップして再同期します。PNG と WebP は画素寸法を保って損失なしで RGB（透過があれば SMask）へデコードして埋め込みます。旧形式の PDF 背景ページを含む本は `legacy_pdf_background` エラーで失敗します。
 - `POST /api/v1/books/{id}/exports` の `annotations` が `true` のとき、ワーカーはページごとに `elements` の現在状態を読み、背景の上へページ順・要素順にベクターで合成します。`false` または省略時は注釈なし PDF を書き出します。Web UI の書き出しは注釈を含める `annotations: true` を送ります。
   - ストローク: ペンは筆圧と傾きに応じた線幅（`width * (0.4 + 0.6 * pressure) * (1 + 0.25 * tilt)`）で二次ベジェを描き、点が1つの場合は円で描きます。マーカーは `color[3]` のα（既定 0.5）と乗算ブレンドで描きます。座標は PDF pt・原点左上・y 下向きを PDF のページ座標へ変換します。
   - テキスト: `frame` 内をクリップし、`align`（left/center/right）に従って折り返して描画します。`font` は `sans`=Noto Sans JP、`serif`=Noto Serif JP、`rounded`=M PLUS Rounded 1c に対応し、`font_size`・`color` を使います。フォントは TrueType を PDF に埋め込み、Identity-H と ToUnicode CMap でコピー・検索可能にします。改行と折り返し幅はビューアの Canvas と同じ規則（改行文字分割、文字単位の幅判定、行送り `1.25 * font_size`）です。
@@ -236,7 +236,7 @@ MCP の読み取りツールは既存クライアント互換の名前と項目�
 
 ## 13. テスト・CI
 
-- Go: `gofmt`、`go vet`、`go test ./...` を実行します。PDF のメタデータ尊重（回転・CropBox・UserUnit・埋め込み画像のネイティブ解像度保持・フォールバック描画）、文字コードと UTF-16 デコード、取り込み後の画像保存と元 PDF 非保存、旧 PDF 背景の 409 とアセット削除、書き出し、注釈、キャッシュ API をユニットテストで確認します。PDF 書き出しではグレースケール・RGB・CMYK（Adobe APP14 の反転を含む）JPEG の色空間・Decode 配列・ラスタライズ色と元 DCT ストリーム保持を確認します。ページ画像のキャンセルと描画枠待ちの中断、キャンセルされた待機要求が描画もキャッシュ書き込みもしないことも確認します。
+- Go: `gofmt`、`go vet`、`go test ./...` を実行します。PDF のメタデータ尊重（回転・CropBox・UserUnit・埋め込み画像のネイティブ解像度保持・フォールバック描画）、文字コードと UTF-16 デコード、取り込み後の画像保存と元 PDF 非保存、旧 PDF 背景の 409 とアセット削除、書き出し、注釈、キャッシュ API をユニットテストで確認します。PDF 書き出しではグレースケール・RGB・CMYK・Adobe APP14 の transform=0（反転 CMYK）と transform=2（YCCK）JPEG の色空間・Decode 配列・ラスタライズ色、背景と注釈の各経路、元 DCT ストリーム保持、余剰 `0xFF 0x00` の再同期と重複 SOF 拒否を確認します。ページ画像のキャンセルと描画枠待ちの中断、キャンセルされた待機要求が描画もキャッシュ書き込みもしないことも確認します。
 - 画像アセット API は認証、PNG/JPEG/WebP の成功、他形式・破損画像・サイズ上限の拒否、SHA-256 保存、配信ヘッダーをテストします。WebP は取り込みと PDF 書き出しの透過保持をテストします。Playwright E2E はファイル選択と貼り付けボタンによる画像追加、テキスト貼り付け、通常の paste イベント、再読み込み後の永続化、画像アセット取得と描画、移動・削除、PDF 書き出し、320px のツールバーを確認します。
 - `.goodnotes` の固定 fixture（`server/internal/importer/testdata/goodnotes-textbox`・`goodnotes-highlights`・`goodnotes-test2` と対応する書き出し PDF）は、ページ数・寸法・背景（PDF 添付の画像化と JPEG 画像要素）・field 7 ストローク・field 8 RTF と field 21/32 テキスト・f3 文字色・f5 マーカー分離を通常のユニットテストで検証します。
 - 注釈付き PDF 書き出しは、合成 `.goodnotes` fixture の取り込み→書き出し→PDF パース／テキスト抽出／ラスタライズまでをテストし、2 ページのページ順・寸法、背景に重なる注釈の位置・色・半透明マーカー・テキスト・画像、書き出しテキスト層を確認します。上下対称のページに上端・下端の文字・ストローク・画像を置き、ページ背景も含めて上下が反転しないこと、合成座標の frame `[60,48,110,24]` の文字がページ上部側に出ることをピクセル位置で確認します。フォントが無い場合に `font_missing` になることと、ストロークのみの書き出しは成功することも確認します。
