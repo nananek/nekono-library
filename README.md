@@ -153,7 +153,7 @@ rsync -a --delete /path/to/tailscale-backup/ deploy/volumes/tailscale/
 
 `db`・`storage`・`tailscale` などの復元が終わったら `docker compose -f deploy/docker-compose.yml up -d` で起動します。
 
-ボリュームのスナップショットから戻す場合は、`app`・`db`・`storage`・`tailscale` を停止し、各ボリュームをスナップショット時点の内容へ戻してから起動します（ファイルシステムごと戻るため xattr も保持されます）。
+ボリュームのスナップショットから戻す場合は、`app`・`db`・`storage`・`tailscale`・`redirect-https` を停止し、各ボリュームをスナップショット時点の内容へ戻してから起動します（ファイルシステムごと戻るため xattr も保持されます）。
 
 **確認**
 
