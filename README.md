@@ -97,12 +97,73 @@ docker compose -f deploy/docker-compose.yml exec app /usr/local/bin/library-serv
 
 永続化対象は次の4つです。
 
-- `deploy/volumes/postgres`: PostgreSQL のデータ。`docker compose -f deploy/docker-compose.yml exec db sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB"'` などで論理バックアップを取るか、停止後にディレクトリをコピーします。
+- `deploy/volumes/postgres`: PostgreSQL のデータ。`docker compose -f deploy/docker-compose.yml exec -T db sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB"' > backup.sql` などで論理バックアップを取るか、停止後にディレクトリをコピーします。
 - `deploy/volumes/versitygw`: VersityGW のオブジェクト。`rsync -aX` や `tar --xattrs` など、ユーザー xattr を保持する方法でコピーします。xattr を失うと ETag や Content-Type が失われます。
 - `deploy/volumes/tailscale`: Tailscale のノード状態。
 - `deploy/secret/`: `*.env` の秘密情報（0600）。DB・ストレージとは別に安全な場所へ保管します。
 
 `app-cache` は再生成できるため対象外です。`run-edge`、`pg-socket`、`storage-socket` も一時ソケット用で対象外です。
+
+### 復元
+
+復元はバックアップ対象ごとに次の手順で行います。ボリュームの所有者や xattr を保つため、必要に応じて `rsync` は root 権限で実行します。各コマンドは終了コードが 0 であることを確認してから次へ進みます。
+
+**PostgreSQL**
+
+`pg_dump` の SQL から戻す場合は、`app` を停止し `db` を起動したまま、空のデータベースを作り直して `psql` に流し込みます。`psql` には `-v ON_ERROR_STOP=1` と `--single-transaction` を付け、途中の SQL エラーで失敗することを終了コードで確認します。
+
+```sh
+docker compose -f deploy/docker-compose.yml stop app
+docker compose -f deploy/docker-compose.yml exec db sh -c 'dropdb -U "$POSTGRES_USER" "$POSTGRES_DB" && createdb -U "$POSTGRES_USER" "$POSTGRES_DB"'
+docker compose -f deploy/docker-compose.yml exec -T db sh -c 'psql -v ON_ERROR_STOP=1 --single-transaction -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < backup.sql
+```
+
+ディレクトリごと差し替える場合は `app` と `db` を停止し、`deploy/volumes/postgres` の所有者・権限を保って入れ替えてから `db` を起動します。
+
+```sh
+docker compose -f deploy/docker-compose.yml stop app db
+rsync -aAX --delete /path/to/postgres-backup/ deploy/volumes/postgres/
+docker compose -f deploy/docker-compose.yml up -d db
+```
+
+**VersityGW**
+
+`app` と `storage` を停止し、`deploy/volumes/versitygw` へユーザー xattr を保ったまま戻します。バックアップ後に増えたファイルを残さないよう `--delete` を付けます。
+
+```sh
+docker compose -f deploy/docker-compose.yml stop app storage
+rsync -aX --delete /path/to/versitygw-backup/ deploy/volumes/versitygw/
+```
+
+**Tailscale と秘密情報**
+
+`deploy/secret/*.env` は 0600 で戻します。
+
+```sh
+install -d -m 700 deploy/secret
+install -m 600 /path/to/secret/*.env deploy/secret/
+```
+
+Tailscale の状態を戻す場合は `tailscale` と `redirect-https` を停止してから `deploy/volumes/tailscale` を差し替えます。状態を戻さず、`deploy/secret/tailscale.env` に `TS_AUTHKEY` を設定して再参加してもかまいません。
+
+```sh
+docker compose -f deploy/docker-compose.yml stop tailscale redirect-https
+rsync -a --delete /path/to/tailscale-backup/ deploy/volumes/tailscale/
+```
+
+`db`・`storage`・`tailscale` などの復元が終わったら `docker compose -f deploy/docker-compose.yml up -d` で起動します。
+
+ボリュームのスナップショットから戻す場合は、`app`・`db`・`storage`・`tailscale`・`redirect-https` を停止し、各ボリュームをスナップショット時点の内容へ戻してから起動します（ファイルシステムごと戻るため xattr も保持されます）。
+
+**確認**
+
+起動後、復元したストレージのオブジェクトで ETag と Content-Type がバックアップ前と同じ値であることを確認します。たとえばファイルの xattr は次のように確認できます。
+
+```sh
+getfattr -d -m '^user\.(etag|content-type)$' deploy/volumes/versitygw/library/assets/<sha256>
+```
+
+復元の自動テストは未整備です。
 
 ## CLI
 
