@@ -289,9 +289,17 @@ func TestGoodNotesFixtureTest2(t *testing.T) {
 	sally := textByID["1EF87D1E-FA17-4C3A-BAF7-5106C15E6525"]
 	sallyData := sally.Data.(map[string]any)
 	sallyFrame := sallyData["frame"].([]float64)
-	// Test2.pdf measurements: orange band bbox (307.4, 264.0)-(507.8, 285.0)pt,
-	// inner frame (309.45, 263.60)-(524.90, 285.96)pt, outer frame
+	// Test2.pdf reference measurements: filled orange band bbox
+	// x=[307.25,508.37], y=[263.60,285.69]pt (height 22.09pt); inner frame
+	// (309.45, 263.60)-(524.90, 285.96)pt; outer frame
 	// (304.00, 258.14)-(530.36, 291.42)pt.
+	const (
+		refBandLeft   = 307.25
+		refBandRight  = 508.37
+		refBandTop    = 263.60
+		refBandBottom = 285.69
+		refBandHeight = 22.09
+	)
 	wantSallyFrame := []float64{309.4562322443182, 263.5991654829545, 215.45454545454544, 22.363636363636363}
 	for i := range wantSallyFrame {
 		assertApprox(t, "sally frame", sallyFrame[i], wantSallyFrame[i], 0.01)
@@ -299,14 +307,36 @@ func TestGoodNotesFixtureTest2(t *testing.T) {
 	assertApprox(t, "sally inner right matches PDF measurement", sallyFrame[0]+sallyFrame[2], 524.90, 0.02)
 	assertApprox(t, "sally inner bottom matches PDF measurement", sallyFrame[1]+sallyFrame[3], 285.96, 0.02)
 	assertApprox(t, "orange marker start x", orangePts[0][0], sallyFrame[0], 0.01)
-	// Rendered text width: 7*12 + 9*27 + 3*12 = 363 GN = 198 pt.
-	// GoodNotes band right edge is 507.8pt, while the inner frame ends at 524.9pt.
-	wantOrangeEnd := sallyFrame[0] + 198.0
-	assertApprox(t, "orange marker end x", orangePts[1][0], wantOrangeEnd, 0.01)
-	assertApprox(t, "orange marker end near PDF band right edge", orangePts[1][0], 507.8, 0.5)
+	// The viewer/PDF export render all characters at the text element's single
+	// font_size (12 GN = 6.545pt), so the marker matches that rendered width.
+	// GoodNotes reference band right endpoint (508.37pt) uses mixed run sizes
+	// (12/27/12 GN); our single-style renderer intentionally ends earlier.
+	fontSize := sallyData["font_size"].(float64)
+	wantRenderedWidth := 0.0
+	for _, r := range sallyData["text"].(string) {
+		wantRenderedWidth += gnTextRuneAdvance(r, fontSize)
+	}
+	wantOrangeEnd := sallyFrame[0] + wantRenderedWidth
+	assertApprox(t, "orange marker end matches rendered text width", orangePts[1][0], wantOrangeEnd, 0.01)
+	if orangePts[1][0] >= sallyFrame[0]+sallyFrame[2] {
+		t.Fatalf("orange marker end=%v not clipped to inner frame right=%v", orangePts[1][0], sallyFrame[0]+sallyFrame[2])
+	}
+	// Marker stroke is drawn with round caps, so its rendered vertical bbox is
+	// center +/- width/2 and should approximate the reference band y bbox.
+	markerWidth := orangeData["width"].(float64)
 	assertApprox(t, "orange marker y", orangePts[0][1], sallyFrame[1]+sallyFrame[3]/2, 0.01)
 	assertApprox(t, "orange marker second y", orangePts[1][1], orangePts[0][1], 1e-9)
-	assertApprox(t, "orange marker width", orangeData["width"].(float64), sallyData["font_size"].(float64), 1e-6)
+	assertApprox(t, "orange marker width matches reference band height", markerWidth, refBandHeight, 1.0)
+	assertApprox(t, "orange marker bbox top matches reference band", orangePts[0][1]-markerWidth/2, refBandTop, 0.05)
+	assertApprox(t, "orange marker bbox bottom matches reference band", orangePts[0][1]+markerWidth/2, refBandBottom, 0.5)
+	assertApprox(t, "orange marker bbox width covers rendered text", orangePts[1][0]+markerWidth/2-(orangePts[0][0]-markerWidth/2), wantRenderedWidth+markerWidth, 0.01)
+	// Reference band starts near the inner frame left (within the marker cap
+	// radius) and ends at the mixed-size GoodNotes band right; assert the
+	// reference values stay documented and distinct from the single-style end.
+	assertApprox(t, "reference band left near inner frame", refBandLeft, sallyFrame[0]-2.2, 0.1)
+	if refBandRight <= wantOrangeEnd {
+		t.Fatalf("reference band right=%v should exceed single-style rendered text end=%v", refBandRight, wantOrangeEnd)
+	}
 	if sallyData["text"] != "サルの自撮りはパブリックドメインらしい" ||
 		sallyData["font"] != "serif" || sallyData["align"] != "left" {
 		t.Fatalf("sally text data=%+v", sallyData)

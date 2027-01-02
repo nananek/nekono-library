@@ -1349,7 +1349,7 @@ func parseGNTextField32Core(elemID string, posData, sizeData, f32Data []byte, f3
 			if !ok {
 				return true
 			}
-			if !isFiniteFloat(v) {
+			if !isFiniteFloat(v) || v < 0 || v > maxGNTextField32GeometryPt {
 				bad = true
 				return false
 			}
@@ -1544,50 +1544,108 @@ func buildGNTextMarkersWithBudget(elemID string, frame []float64, text string, f
 	if len(groups) == 0 {
 		return nil, false
 	}
-	y := frame[1] + frame[3]/2.0
-	width := fontSize
-	if width <= 0 {
-		width = 1
-	}
-	// GoodNotes ends a highlight band at the rendered text width, not at the
-	// text frame width. Estimate advances per rune from the run font size and
-	// clamp the result to the inner frame.
-	runes := []rune(text)
-	useTextWidths := totalRunes > 0 && len(runes) == totalRunes
-	var prefix []float64
-	if useTextWidths {
-		prefix = make([]float64, totalRunes+1)
-		for i, r := range runes {
-			size := fontSize
-			if i < len(runeFontSizes) && runeFontSizes[i] > 0 {
-				size = runeFontSizes[i] * gnCoordScale
+	// The text element stores one font_size and the viewer/PDF export draw all
+	// characters with it. Use that rendered size for the width estimate when
+	// runs have mixed sizes; when every rune shares one size, use that size
+	// (in normal imports it equals the stored dominant style size).
+	effectiveFontSize := fontSize
+	if len(runeFontSizes) == totalRunes && totalRunes > 0 && runeFontSizes[0] > 0 {
+		uniform := true
+		for _, size := range runeFontSizes[1:] {
+			if size != runeFontSizes[0] {
+				uniform = false
+				break
 			}
-			if size <= 0 || !isFiniteFloat(size) {
-				size = 1
-			}
-			prefix[i+1] = prefix[i] + gnTextRuneAdvance(r, size)
+		}
+		if uniform {
+			effectiveFontSize = runeFontSizes[0] * gnCoordScale
 		}
 	}
+	if effectiveFontSize <= 0 || !isFiniteFloat(effectiveFontSize) {
+		effectiveFontSize = fontSize
+	}
+	if effectiveFontSize <= 0 || !isFiniteFloat(effectiveFontSize) {
+		effectiveFontSize = 1
+	}
+
+	runes := []rune(text)
+	useTextWidths := totalRunes > 0 && len(runes) == totalRunes
+	type gnTextRunePos struct {
+		line   int
+		startX float64
+		endX   float64
+	}
+	positions := make([]gnTextRunePos, totalRunes)
+	lineCount := 1
+	if useTextWidths {
+		renderedFontSize := fontSize
+		if renderedFontSize <= 0 || !isFiniteFloat(renderedFontSize) {
+			renderedFontSize = effectiveFontSize
+		}
+		line := 0
+		x := 0.0
+		wrapX := 0.0
+		for i, r := range runes {
+			if r == '\n' {
+				positions[i] = gnTextRunePos{line: line, startX: x, endX: x}
+				line++
+				x = 0
+				wrapX = 0
+				continue
+			}
+			advance := gnTextRuneAdvance(r, effectiveFontSize)
+			wrapAdvance := gnTextRuneAdvance(r, renderedFontSize)
+			if wrapX > 0 && wrapX+wrapAdvance > frame[2] {
+				line++
+				x = 0
+				wrapX = 0
+			}
+			start := x
+			x += advance
+			wrapX += wrapAdvance
+			positions[i] = gnTextRunePos{line: line, startX: start, endX: x}
+		}
+		lineCount = line + 1
+	}
+
+	lineHeight := effectiveFontSize * 1.25
+	width := lineHeight
+	if lineCount == 1 {
+		width = frame[3]
+	}
+	if width > frame[3] {
+		width = frame[3]
+	}
+	if width <= 0 || !isFiniteFloat(width) {
+		width = effectiveFontSize
+	}
+	if width <= 0 || !isFiniteFloat(width) {
+		width = 1
+	}
+	lineY := func(line int) float64 {
+		if lineCount == 1 {
+			return frame[1] + frame[3]/2.0
+		}
+		y := frame[1] + float64(line)*lineHeight + width/2.0
+		minY := frame[1] + width/2.0
+		maxY := frame[1] + frame[3] - width/2.0
+		if maxY < minY {
+			maxY = minY
+		}
+		if y < minY {
+			y = minY
+		}
+		if y > maxY {
+			y = maxY
+		}
+		return y
+	}
+
 	frameLeft := frame[0]
 	frameRight := frame[0] + frame[2]
 	markers := make([]map[string]any, 0, len(groups))
-	for i, group := range groups {
-		start := group.startRune
-		end := group.endRune
-		if start < 0 {
-			start = 0
-		}
-		if end > totalRunes {
-			end = totalRunes
-		}
-		var x1, x2 float64
-		if useTextWidths && end > start {
-			x1 = frameLeft + prefix[start]
-			x2 = frameLeft + prefix[end]
-		} else {
-			x1 = frameLeft + frame[2]*float64(start)/float64(totalRunes)
-			x2 = frameLeft + frame[2]*float64(end)/float64(totalRunes)
-		}
+	markerSeq := 0
+	emit := func(x1, x2, y float64, color [4]float64) bool {
 		if x1 < frameLeft {
 			x1 = frameLeft
 		}
@@ -1601,19 +1659,73 @@ func buildGNTextMarkersWithBudget(elemID string, frame []float64, text string, f
 			x2 = frameRight
 		}
 		if x2 <= x1 || !isFiniteFloat(x1) || !isFiniteFloat(x2) || !isFiniteFloat(y) {
-			continue
+			return true
 		}
 		if budget != nil && !budget.reserveElement() {
-			return markers, true
+			return false
 		}
-		markerID := uuid.NewSHA1(uuid.NameSpaceURL, []byte(elemID+"#marker#"+strconv.Itoa(i))).String()
-		c := group.markerColor
+		markerID := uuid.NewSHA1(uuid.NameSpaceURL, []byte(elemID+"#marker#"+strconv.Itoa(markerSeq))).String()
+		markerSeq++
 		markers = append(markers, map[string]any{
 			"id": markerID, "type": "stroke", "tool": "marker",
-			"color":  []float64{c[0], c[1], c[2], c[3]},
+			"color":  []float64{color[0], color[1], color[2], color[3]},
 			"width":  width,
 			"points": [][]float64{{x1, y, 1.0}, {x2, y, 1.0}},
 		})
+		return true
+	}
+	for _, group := range groups {
+		start := group.startRune
+		end := group.endRune
+		if start < 0 {
+			start = 0
+		}
+		if end > totalRunes {
+			end = totalRunes
+		}
+		if !useTextWidths || end <= start {
+			x1 := frameLeft + frame[2]*float64(start)/float64(totalRunes)
+			x2 := frameLeft + frame[2]*float64(end)/float64(totalRunes)
+			if !emit(x1, x2, lineY(0), group.markerColor) {
+				return markers, true
+			}
+			continue
+		}
+		segStart := -1
+		segLine := -1
+		for i := start; i < end; i++ {
+			if runes[i] == '\n' {
+				if segStart >= 0 {
+					x1 := frameLeft + positions[segStart].startX
+					x2 := frameLeft + positions[i-1].endX
+					if !emit(x1, x2, lineY(segLine), group.markerColor) {
+						return markers, true
+					}
+					segStart = -1
+				}
+				continue
+			}
+			line := positions[i].line
+			if segStart >= 0 && line != segLine {
+				x1 := frameLeft + positions[segStart].startX
+				x2 := frameLeft + positions[i-1].endX
+				if !emit(x1, x2, lineY(segLine), group.markerColor) {
+					return markers, true
+				}
+				segStart = -1
+			}
+			if segStart < 0 {
+				segStart = i
+				segLine = line
+			}
+		}
+		if segStart >= 0 {
+			x1 := frameLeft + positions[segStart].startX
+			x2 := frameLeft + positions[end-1].endX
+			if !emit(x1, x2, lineY(segLine), group.markerColor) {
+				return markers, true
+			}
+		}
 	}
 	if len(markers) == 0 {
 		return nil, false
@@ -2166,13 +2278,25 @@ func parseGNFrame(sub []pbField) ([]float64, bool) {
 // parseGNTextFrame reads the inner text frame of a field 8 text box. Unlike
 // other element kinds, field 8 stores the outer padded frame in field 2 and
 // the absolute top-left inner text frame in field 3 (x/y shifted by insets,
-// width/height shrunk by them); field 3 is not center-based here.
+// width/height shrunk by them); field 3 is not center-based here. A malformed
+// or out-of-range field 3 falls back to field 2.
 func parseGNTextFrame(sub []pbField) ([]float64, bool) {
-	frameField := firstField(sub, 3)
-	if frameField == nil || frameField.Wire != 2 {
-		frameField = firstField(sub, 2)
+	for _, num := range []int{3, 2} {
+		frameField := firstField(sub, num)
+		if frameField == nil || frameField.Wire != 2 {
+			continue
+		}
+		frame, ok := parseGNFrameField(frameField, false)
+		if !ok ||
+			!isValidGNCoordinate(frame[0], maxGNTextField32GeometryPt) ||
+			!isValidGNCoordinate(frame[1], maxGNTextField32GeometryPt) ||
+			!isValidGNExtent(frame[2], maxGNTextField32GeometryPt) ||
+			!isValidGNExtent(frame[3], maxGNTextField32GeometryPt) {
+			continue
+		}
+		return frame, true
 	}
-	return parseGNFrameField(frameField, false)
+	return nil, false
 }
 
 func parseGNFrameField(frameField *pbField, centerBased bool) ([]float64, bool) {
