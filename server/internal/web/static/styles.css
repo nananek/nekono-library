@@ -686,12 +686,14 @@ body.viewer-open {
 }
 .search-highlight {
   position: absolute;
+  z-index: 1;
   box-sizing: border-box;
   border-radius: 2px;
   background: rgba(255, 214, 64, 0.34);
   mix-blend-mode: multiply;
 }
 .search-highlight.current {
+  z-index: 2;
   background: rgba(255, 190, 40, 0.58);
   box-shadow: inset 0 0 0 2px rgba(160, 92, 0, 0.85);
 }

@@ -1017,7 +1017,10 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, _ model.Se
 	q := r.URL.Query()
 	limit := 20
 	if v := q.Get("limit"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 100 {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			if n > 100 {
+				n = 100
+			}
 			limit = n
 		}
 	}
@@ -1049,13 +1052,14 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, _ model.Se
 	var hits []model.Hit
 	total := 0
 	hasMore := false
+	totalTruncated := false
 	if paged, ok := s.searcher.(search.PagedSearcher); ok {
 		result, err := paged.SearchPaged(r.Context(), query)
 		if err != nil {
 			writeInternalError(w, err)
 			return
 		}
-		hits, total, hasMore = result.Hits, result.Total, result.HasMore
+		hits, total, hasMore, totalTruncated = result.Hits, result.Total, result.HasMore, result.TotalTruncated
 	} else {
 		var err error
 		hits, err = s.searcher.Search(r.Context(), query)
@@ -1075,7 +1079,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, _ model.Se
 		hits = []model.Hit{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"hits": hits, "query": q.Get("q"), "total": total,
+		"hits": hits, "query": q.Get("q"), "total": total, "total_truncated": totalTruncated,
 		"limit": limit, "offset": offset, "has_more": hasMore,
 	})
 }

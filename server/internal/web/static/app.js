@@ -4814,6 +4814,7 @@ async function renderViewer(bookId, requestedPage, query = '') {
     const pageW = pageWidthPt > 0 ? pageWidthPt : 595;
     const pageH = pageHeightPt > 0 ? pageHeightPt : 842;
     const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+    const rendered = [];
     for (let i = 0; i < searchResults.length; i++) {
       const hit = searchResults[i];
       if (hit.pageIndex !== mountedPageIndex) continue;
@@ -4821,20 +4822,31 @@ async function renderViewer(bookId, requestedPage, query = '') {
         ? hit.wordBoxes
         : [{ x: 0, y: 0, w: pageW, h: pageH }];
       for (const box of boxes) {
-        const x = clamp(Number(box?.x) || 0, 0, pageW);
-        const y = clamp(Number(box?.y) || 0, 0, pageH);
-        const w = clamp(Number(box?.w) || 0, 0, pageW - x);
-        const h = clamp(Number(box?.h) || 0, 0, pageH - y);
+        const bx = Array.isArray(box) ? Number(box[2]) || 0 : Number(box?.x) || 0;
+        const by = Array.isArray(box) ? Number(box[3]) || 0 : Number(box?.y) || 0;
+        const bw = Array.isArray(box) ? Number(box[4]) || 0 : Number(box?.w) || 0;
+        const bh = Array.isArray(box) ? Number(box[5]) || 0 : Number(box?.h) || 0;
+        const x = clamp(bx, 0, pageW);
+        const y = clamp(by, 0, pageH);
+        const w = clamp(bw, 0, pageW - x);
+        const h = clamp(bh, 0, pageH - y);
         if (w <= 0 || h <= 0) continue;
+        const isCurrent = i === searchActiveIndex;
         const el = document.createElement('div');
-        el.className = `search-highlight${i === searchActiveIndex ? ' current' : ''}`;
+        el.className = `search-highlight${isCurrent ? ' current' : ''}`;
         el.dataset.hitIndex = String(i);
         el.style.left = `${(x / pageW) * 100}%`;
         el.style.top = `${(y / pageH) * 100}%`;
         el.style.width = `${(w / pageW) * 100}%`;
         el.style.height = `${(h / pageH) * 100}%`;
-        searchHighlightLayer.appendChild(el);
+        rendered.push({ el, isCurrent });
       }
+    }
+    for (const item of rendered) {
+      if (!item.isCurrent) searchHighlightLayer.appendChild(item.el);
+    }
+    for (const item of rendered) {
+      if (item.isCurrent) searchHighlightLayer.appendChild(item.el);
     }
   }
 
@@ -4869,7 +4881,10 @@ async function renderViewer(bookId, requestedPage, query = '') {
     updateSearchUi();
     const hit = searchResults[next];
     renderSearchHighlights();
-    if (hit.pageIndex !== mountedPageIndex) {
+    const needsLoad = hit.pageIndex !== mountedPageIndex ||
+      targetPage !== hit.pageIndex ||
+      (loadingTargetPage !== null && loadingTargetPage !== hit.pageIndex);
+    if (needsLoad) {
       await loadViewerPage(hit.pageIndex);
     }
     if (searchOpen && searchActiveIndex === next) renderSearchHighlights();
@@ -5046,6 +5061,7 @@ async function renderViewer(bookId, requestedPage, query = '') {
     }, SEARCH_DEBOUNCE_MS);
   }, { signal: viewerUiSignal });
   viewerSearchInput?.addEventListener('keydown', (ev) => {
+    if (ev.isComposing || ev.keyCode === 229) return;
     if (ev.key === 'Enter') {
       ev.preventDefault();
       void moveSearchHit(ev.shiftKey ? -1 : 1);

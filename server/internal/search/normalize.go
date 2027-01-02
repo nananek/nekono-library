@@ -68,9 +68,17 @@ type Span struct {
 // FindAll returns non-overlapping matches of the normalized query in text as
 // rune ranges in the original text, in source order.
 func FindAll(text, query string) []Span {
+	spans, _ := FindAllLimit(text, query, 0)
+	return spans
+}
+
+// FindAllLimit is FindAll with an optional cap on the number of returned
+// spans. A limit <= 0 means no cap. The boolean reports whether a distinct
+// match was omitted because of the cap.
+func FindAllLimit(text, query string, limit int) ([]Span, bool) {
 	nq := Normalize(query)
 	if nq == "" {
-		return nil
+		return nil, false
 	}
 	nt, offsets := NormalizeWithOffsets(text)
 	origRunes := utf8.RuneCountInString(text)
@@ -85,10 +93,18 @@ func FindAll(text, query string) []Span {
 		rs := utf8.RuneCountInString(nt[:bi])
 		re := rs + utf8.RuneCountInString(nq)
 		os, oe := OriginalRange(offsets, rs, re, origRunes)
-		spans = append(spans, Span{Start: os, End: oe})
 		from = bi + len(nq)
+		// NFKC can expand one source rune into multiple normalized runes; those
+		// matches map back to the same or an overlapping original span.
+		if len(spans) > 0 && os < spans[len(spans)-1].End {
+			continue
+		}
+		if limit > 0 && len(spans) >= limit {
+			return spans, true
+		}
+		spans = append(spans, Span{Start: os, End: oe})
 	}
-	return spans
+	return spans, false
 }
 
 // Locate finds normalized query in text and returns the rune range in the original text.

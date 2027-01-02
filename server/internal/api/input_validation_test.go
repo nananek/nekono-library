@@ -107,6 +107,33 @@ func TestInvalidUUIDQueryAndBodyReturnBadRequest(t *testing.T) {
 	}
 }
 
+func TestSearchLimitClamping(t *testing.T) {
+	e := newTestEnv(t)
+	cookie := e.login(t)
+	for _, tc := range []struct {
+		value string
+		want  int
+	}{
+		{"0", 20},
+		{"abc", 20},
+		{"50", 50},
+		{"101", 100},
+		{"1000", 100},
+	} {
+		rr := e.request(t, "GET", "/api/v1/search?q=hello&limit="+tc.value, nil, cookie)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("limit=%s status=%d body=%s", tc.value, rr.Code, rr.Body.String())
+		}
+		body := decodeBody(t, rr)
+		if got := body["limit"].(float64); got != float64(tc.want) {
+			t.Fatalf("limit=%s response limit=%v want %d", tc.value, got, tc.want)
+		}
+		if e.searcher.got.Limit != tc.want {
+			t.Fatalf("limit=%s searcher Limit=%d want %d", tc.value, e.searcher.got.Limit, tc.want)
+		}
+	}
+}
+
 func TestCreateFolderDuplicateReturnsConflict(t *testing.T) {
 	e := newTestEnv(t)
 	cookie := e.login(t)

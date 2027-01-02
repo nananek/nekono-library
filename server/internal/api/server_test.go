@@ -1667,7 +1667,7 @@ func TestLibraryEndpoints(t *testing.T) {
 	if rr.Code != 200 || len(searchBody["hits"].([]any)) != 1 {
 		t.Fatalf("search status=%d body=%s", rr.Code, rr.Body.String())
 	}
-	if searchBody["total"].(float64) != 1 || searchBody["limit"].(float64) != 7 || searchBody["offset"].(float64) != 3 || searchBody["has_more"] != false {
+	if searchBody["total"].(float64) != 1 || searchBody["total_truncated"] != false || searchBody["limit"].(float64) != 7 || searchBody["offset"].(float64) != 3 || searchBody["has_more"] != false {
 		t.Fatalf("search paging metadata=%v", searchBody)
 	}
 	hit := searchBody["hits"].([]any)[0].(map[string]any)

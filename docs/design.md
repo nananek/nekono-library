@@ -161,8 +161,9 @@ Web/PWA はファイル選択・ドラッグ＆ドロップからメタデータ
 - 既定の検索対象は全書籍の本文で、フォルダ、タグ、書籍 ID で絞り込めます。順位は PGroonga のスコアとページ順を合わせます。
 - 手書き認識の行は `✍` を付けて区別し、`read_page_text` では `handwriting` として分けて返します。
 - OCR テキスト層はページ単位 API と承認付き MCP ツールで修正できます。`pages.text` と `search_text` を更新し、背景画像は変更しません。修正前後は `page_text_revisions` に保存し、任意の版へ戻せます。単語 bbox を渡さない場合は無効化し、ヒット矩形をページ単位にします。
-- ビューア内検索は開いている本だけを対象にし、`GET /api/v1/search` へ `q` と `doc_id`（または互換の `book_id`）を渡します。`limit` は既定20・最大100で、`offset` はページ単位のヒット列に対する0始まりの件数です。`limit` を超える場合は `has_more` が真の間、ビューアが `offset` を進めて取得します。
-- 検索結果の `hits[]` は従来どおりページ単位で、先頭ヒットの `match_offset`・`match_len`・`snippet`・`word_boxes` を維持します。同じページ内の全ヒットは各ヒットの `occurrences[]` に同じ項目で列挙し、`total` は絞り込み条件に一致する全出現数、`has_more` は未取得のページ単位ヒットが残っているかを表します。`doc_id` または `book_id` を指定した検索はページ番号の昇順、同じページ内は本文の出現順に並べ、開いている本の前後移動がページ順に進むようにします。
+- ビューア内検索は開いている本だけを対象にし、`GET /api/v1/search` へ `q` と `doc_id`（または互換の `book_id`）を渡します。`limit` は既定20・最大100で、0以下と数値でない値は既定20、100超は100に丸めます。`offset` はページ単位のヒット列に対する0始まりの件数です。`limit` を超える場合は `has_more` が真の間、ビューアが `offset` を進めて取得します。
+- 検索結果の `hits[]` は従来どおりページ単位で、先頭ヒットの `match_offset`・`match_len`・`snippet`・`word_boxes` を維持します。同じページ内の全ヒットは各ヒットの `occurrences[]` に同じ項目で列挙し、`total` は絞り込み条件に一致する全出現数、`has_more` は未取得のページ単位ヒットが残っているかを表します。`doc_id` または `book_id` を指定した検索はページ番号の昇順、同じページ内は本文の出現順に並べ、開いている本の前後移動がページ順に進むようにします。NFKC で1文字が複数文字へ展開される場合も、元テキスト上で同じ範囲へ戻る出現は1件として数えます。
+- 検索クエリは SQL の `LIMIT`／`OFFSET` で取得ページを限定し、ヒット取得では要求ページ数より1件多く読んで `has_more` を決めます。総件数は最大500ページ・1ページ最大100出現・合計最大10000出現まで数え、上限で打ち切った場合は `total_truncated: true` を返します。`occurrences[]` も1ページ最大100件に制限し、検索トランザクションには5秒の `statement_timeout` と検索全体10秒のタイムアウトを設けます。
 - `word_boxes` はヒット範囲と重なる単語の bbox を PDF pt で返し、単語 bbox を持たないページでは空にします。ビューアは `word_boxes` がある場合はその矩形を、無い場合はページ全体をハイライトします。
 
 ## 8. API と MCP の概要
@@ -176,7 +177,7 @@ REST は `/api/v1` 配下、MCP は `/mcp`（Streamable HTTP）です。エラ�
 | 画像アセット | `POST /books/{id}/assets`、`GET /books/{id}/assets/{sha256}`。認証必須で PNG/JPEG/WebP を最大 20MiB 受け付ける |
 | テキスト | `PATCH /books/{id}/pages/{n}/text`、`GET .../text/revisions`、`POST .../text/restore` |
 | 目次・注釈 | `GET/PUT /books/{id}/outline`、`POST /books/{id}/ops`、`GET /books/{id}/changes?since=` |
-| フォルダ・タグ・検索 | `GET/POST/PATCH/DELETE /folders`、`GET /tags`、`GET /search?q=&doc_id=&limit=&offset=` |
+| フォルダ・タグ・検索 | `GET/POST/PATCH/DELETE /folders`、`GET /tags`、`GET /search?q=&doc_id=&limit=&offset=`（`total_truncated` を返す） |
 | アップロード | `POST /uploads`、`PUT /uploads/{id}?offset=`、`POST /uploads/{id}/complete`、`DELETE /uploads/{id}` |
 | 書き出し・ジョブ | `POST /books/{id}/exports`、`GET /jobs/{id}`、`GET /exports/{id}/file`、`GET /events` |
 | 認証 | `/auth/password/login`、`/auth/passkeys/login/*`、`/auth/passkeys/register/*`、`/auth/me`、`/auth/logout`、`/auth/passkeys`、`/auth/sessions` |
@@ -215,7 +216,7 @@ MCP の読み取りツールは既存クライアント互換の名前と項目�
 - 上限超過時は最終使用日時が古い本×画質から LRU で削除します。上限は設定で変更でき、変更時に即時再評価します。未使用削除は設定日数より古い本を対象にします。
 - ログアウトしてもローカルキャッシュを自動削除しません。全消去はキャッシュタブの手動操作で行います。蔵書削除時はその本の低画質・高画質キャッシュと通知も削除します。
 - アプリは定期的・フォーカス時・オンライン復帰時に `/api/v1/version` を確認し、サーバーの `X-App-Version` と画面のバージョンが不一致なら更新バナーを表示します。ページ画像は長期キャッシュ（`immutable`）で古い `X-App-Version` ヘッダーを保持するため、画像取得の応答はバージョン判定に使いません。JSON API の GET は `cache: 'no-store'` で取得します。同じイベントで Service Worker 登録の `update()` も試し、登録は `updateViaCache: 'none'` で行います。更新バナーのリロードボタンは二重実行を防ぎ、Service Worker 登録を `update()` してから `unregister()` し、`nekono-shell-*` のキャッシュだけを削除してから、現在のハッシュを保った `/?_v=<timestamp>` へ `location.replace()` します。ページキャッシュは削除しません。旧クライアントの `location.reload()` でも、新 Service Worker の install が旧シェルキャッシュを先に削除することで新しいシェルを取得できます。注釈編集中のデータを失わせないよう、`controllerchange` による自動リロードは行わず、更新バナーとリロードボタンで明示的に更新します。
-- オフラインでできるのは、キャッシュ済みページの閲覧、本文選択、目次、注釈の追加・削除、保存済みデータの検索です。できないのは未キャッシュページの閲覧、全書籍検索、取り込み、書き出し、承認、書誌変更です。オンライン復帰時と画面復帰時に未同期の注釈操作を送信し、LWW で統合します。
+- オフラインでできるのは、キャッシュ済みページの閲覧、本文選択、目次、注釈の追加・削除です。ビューア内検索と全書籍検索はオフラインでは使えません。未キャッシュページの閲覧、検索、取り込み、書き出し、承認、書誌変更もできません。オンライン復帰時と画面復帰時に未同期の注釈操作を送信し、LWW で統合します。
 
 ## 11. PDF 書き出し
 

@@ -63,6 +63,30 @@ func TestFindAllReturnsEveryNonOverlappingRange(t *testing.T) {
 	}
 }
 
+func TestFindAllDeduplicatesNFKCExpansionSpans(t *testing.T) {
+	for _, tc := range []struct {
+		text  string
+		query string
+		want  Span
+	}{
+		{"x㏄y", "c", Span{Start: 1, End: 2}},
+		{"A㏄B", "c", Span{Start: 1, End: 2}},
+		{"x㎜y", "m", Span{Start: 1, End: 2}},
+	} {
+		spans := FindAll(tc.text, tc.query)
+		if len(spans) != 1 || spans[0] != tc.want {
+			t.Fatalf("FindAll(%q, %q) = %v; want [%v]", tc.text, tc.query, spans, tc.want)
+		}
+	}
+	if spans := FindAll("mm", "m"); len(spans) != 2 || spans[0] != (Span{0, 1}) || spans[1] != (Span{1, 2}) {
+		t.Fatalf("FindAll(mm, m) = %v", spans)
+	}
+	spans, truncated := FindAllLimit("aaaa", "a", 2)
+	if len(spans) != 2 || !truncated {
+		t.Fatalf("FindAllLimit cap: spans=%v truncated=%v", spans, truncated)
+	}
+}
+
 func TestSnippet(t *testing.T) {
 	text := "あいうえおかきくけこさしすせそ"
 	snip, off := Snippet(text, 5, 7, 4)
