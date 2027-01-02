@@ -67,6 +67,8 @@ Docker Compose v2.30 以降を使ってください。`env_file` の `format: ra
 
    コンテナイメージは既定で `ghcr.io/nananek/nekono-library:latest` を使います。ローカルの `server` をビルドして同じ compose で動かす場合は、先に `docker build -t ghcr.io/nananek/nekono-library:latest server` でイメージを差し替えてください。
 
+   `tailscale`・`redirect-https`・`db`・`storage` の外部イメージは `image:tag@sha256:...` で digest を固定しています。`ghcr.io/nananek/nekono-library:latest` はこのリポジトリ自身がビルドするイメージなので digest 固定の対象外です。
+
 `app`・`db`・`storage` は `network_mode: "none"` で、共有ボリューム上の UDS だけで通信します。外部ネットワークを持つのは `tailscale` と、そのネットワーク名前空間を共有して 80→443 リダイレクトを担う `redirect-https` だけです。`app` は UDS 共有のため `group_add: ["0"]` で補助グループ 0 を保持し、降権後もそのグループを残します。
 
 パスキーを失ったときはホストの CLI でパスキーとセッションを消し、パスワードログインに戻せます。
@@ -179,13 +181,15 @@ library-server                          # HTTP サーバーとジョブワーカ
 
 GitHub Actions で `main` への push と `v*` タグの push 時に `ghcr.io/nananek/nekono-library` へイメージを push します。Pull Request ではビルドのみ行います。Docker ビルドは `ghcr.io/nananek/nekono-library:buildcache` にレイヤーキャッシュを保存し、同一リポジトリの Pull Request が更新したキャッシュを `main` のビルドで読みます。フォークからの Pull Request はキャッシュへの読み書きを行いません。
 
+GitHub Actions の各アクションはコミット SHA で固定し、コメントに元のバージョンタグを残します。`server/Dockerfile`・CI・`deploy/docker-compose.yml`・E2E が参照する外部イメージも digest 付きで固定します。自前ビルドイメージの `ghcr.io/nananek/nekono-library:latest` は digest 固定の対象外です。
+
 ```sh
 docker pull ghcr.io/nananek/nekono-library:latest
 ```
 
 初回 push 後、パッケージは既定で非公開です。公開するにはリポジトリまたはアカウント/Organization の Packages ページで `nekono-library` を開き、Package settings → Danger Zone → Change visibility から `Public` に変更します。
 
-Web フォントの Noto Sans JP・Noto Serif JP・M PLUS Rounded 1c は git にバイナリを置かず、`server/Dockerfile` のビルド時に取得してイメージへ同梱します。Noto と M PLUS Rounded 1c のフォント本体は Google Fonts リポジトリの固定コミット `d50d12f162efc7bde4ce60f64b03949c56c9f317` から取得し、M PLUS Rounded 1c の OFL ライセンスは上流の `coz-m/MPLUS_FONTS` 固定コミット `eb604901d6f04b6f7f2a84b0378c58df84a9dba6` から取得します。イメージ内では `/fonts/NotoSansJP.ttf`、`/fonts/NotoSerifJP.ttf`、`/fonts/MPLUSRounded1c-Regular.ttf`、`/fonts/MPLUSRounded1c-Bold.ttf`、`/fonts/OFL-NotoSansJP.txt`、`/fonts/OFL-NotoSerifJP.txt`、`/fonts/OFL-MPLUSRounded1c.txt` として配信されます。ライセンス全文（各フォントの OFL 1.1 とアプリ本体の AGPL-3.0）は `server/internal/web/static/licenses/` に静的ファイルとして同梱し、設定画面の「ライセンス表記」で確認できます。詳細は `server/internal/web/static/fonts/README.md` を参照してください。
+Web フォントの Noto Sans JP・Noto Serif JP・M PLUS Rounded 1c は git にバイナリを置かず、`server/Dockerfile` のビルド時に取得してイメージへ同梱します。Noto と M PLUS Rounded 1c のフォント本体は Google Fonts リポジトリの固定コミット `d50d12f162efc7bde4ce60f64b03949c56c9f317` から取得し、M PLUS Rounded 1c の OFL ライセンスは上流の `coz-m/MPLUS_FONTS` 固定コミット `eb604901d6f04b6f7f2a84b0378c58df84a9dba6` から取得します。イメージ内では `/fonts/NotoSansJP.ttf`、`/fonts/NotoSerifJP.ttf`、`/fonts/MPLUSRounded1c-Regular.ttf`、`/fonts/MPLUSRounded1c-Bold.ttf`、`/fonts/OFL-NotoSansJP.txt`、`/fonts/OFL-NotoSerifJP.txt`、`/fonts/OFL-MPLUSRounded1c.txt` として配信されます。取得したフォントとライセンスは SHA-256 を検証し、不一致や欠損時は取得処理を失敗させます。ライセンス全文（各フォントの OFL 1.1 とアプリ本体の AGPL-3.0）は `server/internal/web/static/licenses/` に静的ファイルとして同梱し、設定画面の「ライセンス表記」で確認できます。詳細は `server/internal/web/static/fonts/README.md` を参照してください。
 
 ## 注釈同期 API（M2 第1スライス）
 
@@ -233,7 +237,7 @@ bash scripts/fetch-fonts.sh
 CGO_ENABLED=1 go test ./...
 ```
 
-テスト用フォントは Docker ビルドと同じ固定コミットから `server/scripts` の取得スクリプトで `internal/web/static/fonts` に保存します。取得したファイルは Git の対象外です。フォントが無い環境では、ストローク・画像だけの注釈付き書き出しは動作し、テキスト注釈の描画検証テストはスキップされ、実行時にテキスト注釈を書き出そうとすると `font_missing` エラーになります。
+テスト用フォントは Docker ビルドと同じ固定コミットから `server/scripts` の取得スクリプトで `internal/web/static/fonts` に保存し、取得後に SHA-256 を検証します。取得したファイルは Git の対象外です。フォントが無い環境では、ストローク・画像だけの注釈付き書き出しは動作し、テキスト注釈の描画検証テストはスキップされ、実行時にテキスト注釈を書き出そうとすると `font_missing` エラーになります。
 
 リポジトリには動作確認用の小さな固定 fixture（`server/internal/importer/testdata/` の `goodnotes-textbox`・`goodnotes-highlights`・`goodnotes-test2` の `.goodnotes` と書き出し PDF のペア）を同梱し、通常のテストで検証します。
 

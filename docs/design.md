@@ -231,7 +231,8 @@ MCP の読み取りツールは既存クライアント互換の名前と項目�
 - 環境変数は `LIBRARY_USERNAME`、`LIBRARY_PASSWORD_HASH`、`LIBRARY_RP_ID`、`LIBRARY_ORIGIN`、`DATABASE_DSN`、`LISTEN_UDS`、`LIBRARY_CACHE`、`S3_*`、`LIBRARY_STORAGE_BACKEND`（開発用 local）などです。
 - 永続化対象は PostgreSQL ボリューム、VersityGW のストレージボリューム、Tailscale の状態、`deploy/secret/` の秘密情報です。`app-cache` とソケット用ボリュームは再生成可能なのでバックアップしません。
 - CLI は `library-server hash-password`、`library-server auth clear-passkeys`、`library-server`（HTTP サーバーとワーカー起動）を持ちます。
-- コンテナイメージは distroless をベースにし、起動後にキャッシュとソケットディレクトリの所有権を整えて非 root UID へ降権します。Web フォントはビルド時に固定コミットから取得し、ライセンスファイルを同梱します。
+- コンテナイメージは distroless をベースにし、起動後にキャッシュとソケットディレクトリの所有権を整えて非 root UID へ降権します。Web フォントはビルド時に固定コミットから取得して SHA-256 を検証し、ライセンスファイルを同梱します。
+- 配布イメージ（Tailscale・Caddy・PostgreSQL/PGroonga・VersityGW）と Docker ビルドのベースイメージはタグと digest を併記して固定します。`ghcr.io/nananek/nekono-library:latest` は自前ビルドイメージなので固定対象外です。
 - バックアップは `pg_dump` とストレージボリュームの xattr 付きコピーで取ります。復元手順は README に記載し、復元後の ETag と Content-Type の確認は手動で行います（自動テストは未整備です）。
 
 ## 13. テスト・CI
@@ -243,6 +244,7 @@ MCP の読み取りツールは既存クライアント互換の名前と項目�
 - 統合テストは環境変数 `LIBRARY_TEST_DATABASE_DSN` と S3 ソケット設定がある場合に実行し、PostgreSQL + PGroonga + VersityGW を UDS で使って取り込み・検索・書き出し・再起動を確認します。分割アップロードは、非重複オフセットと同一オフセットの並行 PUT、隙間のある complete の拒否、パート SHA-256 不一致と部分修復の拒否、削除・期限切れ回収と PUT/complete の競合、`completing` 状態からの再実行、回収キューの削除再試行を統合テストで固定します。あわせて、期限切れ・取り込み途中で残った `completed` / `importing` アップロードとオブジェクトの回収、取り込み中の行を消さないこと、`.goodnotes` など PDF 以外の取り込みでアップロード全量をメモリへ読まないこと、複数 worker の起動時に処理中の `running` ジョブを再キューしないことも統合テストで固定します。
 - Playwright E2E は Chromium で認証、設定タブ、ライセンス、アップロード、ビューア、注釈、書き出し、キャッシュ（LRU・2タブ整合性・通知進捗・Blob URL 解放）、更新バナー、モバイルレイアウトを確認します。ビューアのページ連打は5回・10回・20回で最終ページの高画質だけを要求し、途中ページの `w=1600` を発行せず、低画質をキャッシュから即時表示することを確認します。取得中の高画質は遷移で中断され、低速回線でもフルスピードでも最終ページが表示されます。CDP で下り 500KB/s・遅延 30ms に制限した場合、`w=1600` の要求が最終ページ分だけであることを確認します。20ページ本では、バックグラウンドの低画質キャッシュが動いている状態で次ボタンを 60ms 間隔で20回押し、低速回線では最終ページの `w=450` と `w=1600` の完了、スピナーが残らないこと、スキップされた低画質要求の中断または同時進行の抑制を確認します。帯域制限なしのフルスピードでは、最終ページ表示までの時間、`w=450` と `w=1600` の同時進行数、`Server-Timing` の `queue` と `render` 時間が上限内に収まることを確認します。スタイラス優先は、ペン入力後の指描画・消去の抑止、手のひらツールとスワイプの維持、マウス描画、設定 OFF での指描画、パレットの間隔と画面内への収まりを確認します。ペン入力直後300ms以内の手のひら切替、ペンダウン中のままのツール切替、window の `pointerup` による解除後の指パンも確認します。パームタッチの stage での `pointerdown`、window での `pointerup`、`pointerup` を取りこぼした場合の blur とツール切替、1本指タッチでのパンとスワイプ、2本指ピンチも確認します。Service Worker を有効にした E2E では、古い `nekono-shell-*` キャッシュと更新バナーがある状態でリロードボタンを押すと旧シェルキャッシュが消えて新しいシェルと登録に切り替わること、`nekono-lowres-pages-v1` が残ること、オンライン時は制御中でも `/app.js` をネットワークから取得し、オフライン時はシェルキャッシュへフォールバックすることを確認します。旧 Service Worker と旧シェルのクライアントが本を読んでいる間に新バージョンへ切り替わり、ページめくりで更新バナーが表示されたあと、リロードで新しいシェルへ移り、キャッシュ済み画像の古い `X-App-Version` ヘッダーでバナーが再表示されないことを確認します。新しいシェルでのリロードでは `_v` クエリとリーダーのハッシュが維持されることも確認します。疎通ベンチマークは API RTT 10回、1MiB ペイロード3回の計測と中央値・最小・最大の表示、参考のページ画像取得を確認します。
 - モバイルは 320px・360px・390px と Pixel 10a 相当（412×915 CSS px、DPR 2.625、`isMobile`/`hasTouch`、Android 16 Chrome の UA、縦横）で、一覧・各設定タブ・ビューア・通知パネル・モーダル・コンテクストメニューの横はみ出しと操作可能領域を検査します。タッチのパン・ピンチ・スワイプと長押しコンテクストメニューも確認します。
+- GitHub Actions の各アクションはコミット SHA で固定し、コメントに元のバージョンタグを残します。CI・E2E・Dockerfile が参照する外部イメージも digest で固定します。
 - GitHub Actions は Go テスト、PGroonga + VersityGW 統合テスト、Playwright E2E、サーバーイメージのビルドを実行します。Playwright E2E は `--shard=X/3`（`1/3`〜`3/3`）の 3 シャードを matrix で並列実行し、各シャードが独立した PostgreSQL/PGroonga・VersityGW・アプリを起動します。サーバーイメージは GHCR の `buildcache` タグにレイヤーキャッシュを保存し、同一リポジトリの Pull Request と `main` のビルド間で共有します。フォークからの Pull Request はキャッシュを使いません。E2E は `~/.cache/ms-playwright` を `e2e/package-lock.json` のハッシュでキャッシュします。
 
 ## 14. マイルストーン

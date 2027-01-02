@@ -19,6 +19,15 @@ curl -fsSL --retry 3 --retry-delay 2 "${base}/ofl/notoserifjp/OFL.txt" -o "$OUT/
 curl -fsSL --retry 3 --retry-delay 2 "${base}/ofl/mplusrounded1c/MPLUSRounded1c-Regular.ttf" -o "$OUT/MPLUSRounded1c-Regular.ttf"
 curl -fsSL --retry 3 --retry-delay 2 "${base}/ofl/mplusrounded1c/MPLUSRounded1c-Bold.ttf" -o "$OUT/MPLUSRounded1c-Bold.ttf"
 curl -fsSL --retry 3 --retry-delay 2 "${mplus_base}/OFL.txt" -o "$OUT/OFL-MPLUSRounded1c.txt"
+printf '%s  %s\n' \
+  'c2f3b4d463500a2ddcd3849cded1fceeb9fd6d1c32e6cbecd568453ba50fc68f' "$OUT/NotoSansJP.ttf" \
+  '2fd527ba12b6a44ec30d796d633360da0aeba6c5d4af1304ce12bb4dc15a7dfc' "$OUT/NotoSerifJP.ttf" \
+  '1c05c68c34f9708415aada51f17e1b0092d2cea709bf4a94cd38114f9e73d7d9' "$OUT/OFL-NotoSansJP.txt" \
+  '5e0da210fb04058a8c0087985d2d456b931c2579811a49655721d3cf0c36b6d6' "$OUT/OFL-NotoSerifJP.txt" \
+  'fd003ca21668b7f1ab5665accd1a785587b75e18b8edff65c663fa6facefd882' "$OUT/MPLUSRounded1c-Regular.ttf" \
+  'c698330e24aadd0da80cab1f321eee9c052d41b66ef84e7e5379e81fb084a890' "$OUT/MPLUSRounded1c-Bold.ttf" \
+  '04971e3fcee60b247395150d93b3616f6a0b092572332c96187b472976553abc' "$OUT/OFL-MPLUSRounded1c.txt" \
+  | sha256sum -c -
 test -s "$OUT/NotoSansJP.ttf"
 test -s "$OUT/NotoSerifJP.ttf"
 test -s "$OUT/MPLUSRounded1c-Regular.ttf"
