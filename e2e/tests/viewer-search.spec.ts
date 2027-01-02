@@ -157,6 +157,21 @@ test.describe('viewer search without service worker', () => {
       expect(ratios!.w).toBeLessThan(0.95);
       expect(ratios!.h).toBeLessThan(0.25);
 
+      // Highlight stacking is isolated below the annotation canvases.
+      const stacking = await page.evaluate(() => {
+        const layer = document.getElementById('search-highlights')!;
+        const canvas = document.getElementById('annot-committed')!;
+        const style = getComputedStyle(layer);
+        return {
+          isolation: style.isolation,
+          zIndex: style.zIndex,
+          layerBeforeCanvas: !!(layer.compareDocumentPosition(canvas) & Node.DOCUMENT_POSITION_FOLLOWING),
+        };
+      });
+      expect(stacking.isolation).toBe('isolate');
+      expect(stacking.zIndex).toBe('0');
+      expect(stacking.layerBeforeCanvas).toBe(true);
+
       // Zoom and viewport resize keep the same word-box proportions.
       const beforeZoom = await page.locator('.search-highlight.current').boundingBox();
       await page.click('#zoom-in-btn');
@@ -284,6 +299,47 @@ test.describe('viewer search without service worker', () => {
         expect(layout.right, `${width}px bar right`).toBeLessThanOrEqual(layout.vw + 1);
         await page.keyboard.press('Escape');
         await expect(searchBar).toBeHidden();
+      }
+
+      // Truncated totals are rendered with a plus suffix even when the API returns fewer occurrences.
+      const truncatedRoute = (route: import('@playwright/test').Route) => route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          query: '上限',
+          hits: [{
+            book_id: bookId,
+            book_title: title,
+            page: 1,
+            text: '上限テスト',
+            snippet: '上限テスト',
+            match_offset: 0,
+            match_len: 2,
+            viewer_url: `#/doc/${bookId}/1`,
+            occurrences: [
+              { match_offset: 0, match_len: 2, snippet: '上限テスト' },
+              { match_offset: 2, match_len: 2, snippet: '上限テスト' },
+            ],
+          }],
+          total: 100,
+          total_truncated: true,
+          limit: 100,
+          offset: 0,
+          has_more: false,
+        }),
+      });
+      await page.route('**/api/v1/search**', truncatedRoute);
+      try {
+        await openSearch(page);
+        await input.fill('上限');
+        await expect(count).toHaveText('100+ 件');
+        await expect(count).toHaveAttribute('data-truncated', 'true');
+        await page.keyboard.press('Enter');
+        await expect(count).toHaveText('1 / 100+ 件');
+        await page.keyboard.press('Escape');
+        await expect(searchBar).toBeHidden();
+      } finally {
+        await page.unroute('**/api/v1/search**', truncatedRoute);
       }
     } finally {
       await page.unroute('**/api/v1/search**').catch(() => {});

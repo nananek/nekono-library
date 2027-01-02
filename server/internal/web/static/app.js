@@ -4781,10 +4781,17 @@ async function renderViewer(bookId, requestedPage, query = '') {
   let searchQuery = '';
   let searchSearchedQuery = '';
   let searchRunPromise = null;
+  let searchTotal = 0;
+  let searchTotalTruncated = false;
 
   function updateSearchUi() {
     if (!viewerSearchCount || !viewerSearchPrev || !viewerSearchNext) return;
     viewerSearchCount.classList.toggle('error', !!searchError);
+    viewerSearchCount.dataset.truncated = searchTotalTruncated ? 'true' : 'false';
+    viewerSearchCount.title = searchTotalTruncated ? '検索結果は上限で打ち切られています' : '';
+    const totalText = searchTotalTruncated
+      ? `${Math.max(searchTotal, searchResults.length)}+`
+      : String(searchResults.length);
     if (searchError) {
       viewerSearchCount.textContent = searchError;
     } else if (searchLoading) {
@@ -4794,9 +4801,9 @@ async function renderViewer(bookId, requestedPage, query = '') {
     } else if (!searchResults.length) {
       viewerSearchCount.textContent = '0 件';
     } else if (searchActiveIndex >= 0) {
-      viewerSearchCount.textContent = `${searchActiveIndex + 1} / ${searchResults.length} 件`;
+      viewerSearchCount.textContent = `${searchActiveIndex + 1} / ${totalText} 件`;
     } else {
-      viewerSearchCount.textContent = `${searchResults.length} 件`;
+      viewerSearchCount.textContent = `${totalText} 件`;
     }
     const navDisabled = searchLoading || !searchResults.length;
     viewerSearchPrev.disabled = navDisabled;
@@ -4907,6 +4914,8 @@ async function renderViewer(bookId, requestedPage, query = '') {
     searchActiveIndex = -1;
     searchError = '';
     searchSearchedQuery = '';
+    searchTotal = 0;
+    searchTotalTruncated = false;
     clearSearchHighlights();
     if (!query) {
       searchLoading = false;
@@ -4922,6 +4931,8 @@ async function renderViewer(bookId, requestedPage, query = '') {
       try {
         const all = [];
         let offset = 0;
+        let reportedTotal = 0;
+        let totalTruncated = false;
         for (let guard = 0; guard < 100; guard++) {
           const sp = new URLSearchParams();
           sp.set('q', query);
@@ -4930,6 +4941,10 @@ async function renderViewer(bookId, requestedPage, query = '') {
           sp.set('offset', String(offset));
           const data = await api(`/api/v1/search?${sp.toString()}`, { signal: ac.signal });
           if (seq !== searchSeq || !searchOpen) return false;
+          if (typeof data?.total === 'number' && Number.isFinite(data.total)) {
+            reportedTotal = Math.max(reportedTotal, data.total);
+          }
+          if (data?.total_truncated === true) totalTruncated = true;
           const hits = Array.isArray(data?.hits) ? data.hits : [];
           for (const h of hits) {
             const pageNumber = Number(h?.page) > 0 ? Math.trunc(Number(h.page)) : 1;
@@ -4956,6 +4971,8 @@ async function renderViewer(bookId, requestedPage, query = '') {
         searchResults = all;
         searchActiveIndex = -1;
         searchSearchedQuery = query;
+        searchTotal = reportedTotal;
+        searchTotalTruncated = totalTruncated;
         searchLoading = false;
         if (searchAbort === ac) searchAbort = null;
         updateSearchUi();
@@ -5020,6 +5037,8 @@ async function renderViewer(bookId, requestedPage, query = '') {
     searchSearchedQuery = '';
     searchError = '';
     searchLoading = false;
+    searchTotal = 0;
+    searchTotalTruncated = false;
     if (viewerSearchInput) viewerSearchInput.value = '';
     viewerSearchBar?.classList.add('hidden');
     viewerSearchBtn?.classList.remove('active');

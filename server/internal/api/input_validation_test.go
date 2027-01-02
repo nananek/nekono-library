@@ -107,6 +107,39 @@ func TestInvalidUUIDQueryAndBodyReturnBadRequest(t *testing.T) {
 	}
 }
 
+func TestSearchResponseReportsTruncatedTotal(t *testing.T) {
+	e := newTestEnv(t)
+	cookie := e.login(t)
+	bookID := uuid.NewString()
+	e.searcher.result = &search.Result{
+		Hits: []model.Hit{{
+			BookID:      bookID,
+			BookTitle:   "Book",
+			Page:        1,
+			Text:        "aaaa",
+			Snippet:     "a",
+			MatchOffset: 0,
+			MatchLen:    1,
+			ViewerURL:   model.ViewerURL(bookID, 1),
+			Occurrences: []model.Occurrence{{MatchOffset: 0, MatchLen: 1, Snippet: "a"}},
+		}},
+		Total:          100,
+		TotalTruncated: true,
+	}
+	rr := e.request(t, "GET", "/api/v1/search?q=a&doc_id="+bookID, nil, cookie)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	body := decodeBody(t, rr)
+	if body["total"].(float64) != 100 || body["total_truncated"] != true {
+		t.Fatalf("truncation metadata=%v", body)
+	}
+	hits := body["hits"].([]any)
+	if len(hits) != 1 {
+		t.Fatalf("hits=%v", hits)
+	}
+}
+
 func TestSearchLimitClamping(t *testing.T) {
 	e := newTestEnv(t)
 	cookie := e.login(t)

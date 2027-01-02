@@ -3,6 +3,7 @@ package search_test
 import (
 	"context"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -73,5 +74,24 @@ func TestIntegrationSearchNFKCExpansionMapping(t *testing.T) {
 	occ := res.Hits[0].Occurrences[0]
 	if occ.MatchOffset != 0 || occ.MatchLen != 3 || len(occ.WordBoxes) != 1 {
 		t.Fatalf("occurrence=%+v", occ)
+	}
+
+	truncatedID, _, err := store.PersistImportedBook(ctx, db.ImportBookInput{Filename: "truncated.pdf"}, &importer.ParsedBook{
+		Title: "Truncated", SourceKind: "images",
+		Pages: []importer.ParsedPage{{
+			Idx: 0, WidthPt: 100, HeightPt: 200,
+			BgRef: map[string]any{"kind": "image", "object_key": "assets/truncated"},
+			Text:  strings.Repeat("term", 101),
+		}},
+	}, "sha-truncated-occ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	truncated, err := search.NewPG(store.Pool()).SearchPaged(ctx, search.Query{Query: "term", BookID: truncatedID, Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if truncated.Total != 100 || !truncated.TotalTruncated || len(truncated.Hits) != 1 || len(truncated.Hits[0].Occurrences) != 100 {
+		t.Fatalf("truncated result total=%d truncated=%v hits=%d", truncated.Total, truncated.TotalTruncated, len(truncated.Hits))
 	}
 }

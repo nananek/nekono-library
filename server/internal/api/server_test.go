@@ -1223,8 +1223,9 @@ func (f *fakeStore) ListPages(_ context.Context, bookID string) ([]model.Page, e
 }
 
 type fakeSearcher struct {
-	got  search.Query
-	hits []model.Hit
+	got    search.Query
+	hits   []model.Hit
+	result *search.Result
 }
 
 func (f *fakeSearcher) Search(_ context.Context, q search.Query) ([]model.Hit, error) {
@@ -1234,6 +1235,9 @@ func (f *fakeSearcher) Search(_ context.Context, q search.Query) ([]model.Hit, e
 
 func (f *fakeSearcher) SearchPaged(_ context.Context, q search.Query) (search.Result, error) {
 	f.got = q
+	if f.result != nil {
+		return *f.result, nil
+	}
 	return search.Result{Hits: f.hits, Total: len(f.hits)}, nil
 }
 

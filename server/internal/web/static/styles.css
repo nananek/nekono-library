@@ -681,6 +681,8 @@ body.viewer-open {
 .search-highlights {
   position: absolute;
   inset: 0;
+  z-index: 0;
+  isolation: isolate;
   overflow: hidden;
   pointer-events: none;
 }
