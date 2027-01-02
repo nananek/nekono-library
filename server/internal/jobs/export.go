@@ -5,6 +5,7 @@ import (
 	"compress/zlib"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -307,9 +308,17 @@ func (m *pdfImageManager) embed(data []byte, name string) (*pdfImage, error) {
 		if format != "jpeg" {
 			return nil, errors.New("invalid jpeg")
 		}
+		colorSpace, decode, err := jpegPDFColorSpace(data)
+		if err != nil {
+			return nil, err
+		}
+		extra := ""
+		if decode {
+			extra = " /Decode [1 0 1 0 1 0 1 0]"
+		}
 		num := m.b.allocStream(data, fmt.Sprintf(
-			"/Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode",
-			cfg.Width, cfg.Height))
+			"/Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace %s /BitsPerComponent 8 /Filter /DCTDecode%s",
+			cfg.Width, cfg.Height, colorSpace, extra))
 		return &pdfImage{name: name, objNum: num}, nil
 	}
 	wantFormat := "png"
@@ -362,6 +371,86 @@ func (m *pdfImageManager) embed(data []byte, name string) (*pdfImage, error) {
 		return nil, err
 	}
 	return &pdfImage{name: name, objNum: num}, nil
+}
+
+// jpegPDFColorSpace chooses the PDF color space from the JPEG frame header.
+// Adobe APP14 transform=0 4-component streams store inverted CMYK samples and
+// need the complementary Decode array; transform=2 (YCCK) streams already
+// decode to direct CMYK ink values and must not be inverted again.
+func jpegPDFColorSpace(data []byte) (colorSpace string, decode bool, err error) {
+	if len(data) < 2 || data[0] != 0xFF || data[1] != 0xD8 {
+		return "", false, errors.New("invalid jpeg")
+	}
+	components := 0
+	adobe := false
+	var adobeTransform byte
+	i := 2
+	for i+2 <= len(data) {
+		if data[i] != 0xFF {
+			i++
+			continue
+		}
+		marker := data[i+1]
+		if marker == 0xFF {
+			i++
+			continue
+		}
+		if marker == 0x00 {
+			// Extraneous FF00 bytes in the header are skipped, matching
+			// Go's image/jpeg decoder and libjpeg marker resynchronization.
+			i += 2
+			continue
+		}
+		if marker == 0xD8 || marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7) {
+			i += 2
+			continue
+		}
+		if marker == 0xD9 || marker == 0xDA {
+			break
+		}
+		if i+4 > len(data) {
+			break
+		}
+		segLen := int(binary.BigEndian.Uint16(data[i+2 : i+4]))
+		if segLen < 2 || i+2+segLen > len(data) {
+			break
+		}
+		seg := data[i+4 : i+2+segLen]
+		switch {
+		case marker == 0xEE && len(seg) >= 12 && string(seg[:5]) == "Adobe":
+			adobe = true
+			adobeTransform = seg[11]
+		case marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC:
+			if components != 0 {
+				return "", false, errors.New("multiple jpeg frame headers")
+			}
+			if len(seg) < 6 {
+				return "", false, errors.New("invalid jpeg frame header")
+			}
+			components = int(seg[5])
+		}
+		i += 2 + segLen
+	}
+	switch components {
+	case 1:
+		return "/DeviceGray", false, nil
+	case 3:
+		return "/DeviceRGB", false, nil
+	case 4:
+		if adobe {
+			switch adobeTransform {
+			case 0:
+				return "/DeviceCMYK", true, nil
+			case 2:
+				return "/DeviceCMYK", false, nil
+			default:
+				return "", false, errors.New("unsupported Adobe APP14 transform")
+			}
+		}
+		return "/DeviceCMYK", false, nil
+	default:
+		return "", false, errors.New("invalid jpeg component count")
+	}
 }
 
 func detectImageType(data []byte) string {
