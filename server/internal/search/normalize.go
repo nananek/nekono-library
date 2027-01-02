@@ -3,6 +3,7 @@ package search
 import (
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"golang.org/x/text/unicode/norm"
 )
@@ -57,6 +58,37 @@ func OriginalRange(offsets []int, start, end int, origLen int) (int, int) {
 		oe = origLen
 	}
 	return os, oe
+}
+
+type Span struct {
+	Start int
+	End   int
+}
+
+// FindAll returns non-overlapping matches of the normalized query in text as
+// rune ranges in the original text, in source order.
+func FindAll(text, query string) []Span {
+	nq := Normalize(query)
+	if nq == "" {
+		return nil
+	}
+	nt, offsets := NormalizeWithOffsets(text)
+	origRunes := utf8.RuneCountInString(text)
+	var spans []Span
+	from := 0
+	for from <= len(nt) {
+		rel := strings.Index(nt[from:], nq)
+		if rel < 0 {
+			break
+		}
+		bi := from + rel
+		rs := utf8.RuneCountInString(nt[:bi])
+		re := rs + utf8.RuneCountInString(nq)
+		os, oe := OriginalRange(offsets, rs, re, origRunes)
+		spans = append(spans, Span{Start: os, End: oe})
+		from = bi + len(nq)
+	}
+	return spans
 }
 
 // Locate finds normalized query in text and returns the rune range in the original text.

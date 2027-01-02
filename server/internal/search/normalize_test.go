@@ -42,6 +42,27 @@ func TestNormalizeDropsNULWithoutShiftingOffsets(t *testing.T) {
 	}
 }
 
+func TestFindAllReturnsEveryNonOverlappingRange(t *testing.T) {
+	text := "国 会 中 心 と 国会中心"
+	spans := FindAll(text, "国会中心")
+	if len(spans) != 2 {
+		t.Fatalf("spans=%v", spans)
+	}
+	runes := []rune(text)
+	if got := string(runes[spans[0].Start:spans[0].End]); got != "国 会 中 心" {
+		t.Fatalf("first=%q spans=%v", got, spans)
+	}
+	if got := string(runes[spans[1].Start:spans[1].End]); got != "国会中心" {
+		t.Fatalf("second=%q spans=%v", got, spans)
+	}
+	if spans[0].Start != 0 || spans[0].End != 7 || spans[1].Start != 10 || spans[1].End != 14 {
+		t.Fatalf("spans=%v", spans)
+	}
+	if got := FindAll(text, " "); len(got) != 0 {
+		t.Fatalf("whitespace query spans=%v", got)
+	}
+}
+
 func TestSnippet(t *testing.T) {
 	text := "あいうえおかきくけこさしすせそ"
 	snip, off := Snippet(text, 5, 7, 4)
