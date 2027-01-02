@@ -186,18 +186,26 @@ func PageIndexFromNumberForStorage(number PageNumber) (PageIndex, bool) {
 	return PageIndexFromNumber(number), true
 }
 
+type Occurrence struct {
+	MatchOffset int    `json:"match_offset"`
+	MatchLen    int    `json:"match_len"`
+	Snippet     string `json:"snippet"`
+	WordBoxes   []Word `json:"word_boxes,omitempty"`
+}
+
 type Hit struct {
-	BookID      string     `json:"book_id"`
-	BookTitle   string     `json:"book_title"`
-	Page        PageNumber `json:"page"`
-	Text        string     `json:"text"`
-	Snippet     string     `json:"snippet"`
-	MatchOffset int        `json:"match_offset"`
-	MatchLen    int        `json:"match_len"`
-	ViewerURL   string     `json:"viewer_url"`
-	Score       float64    `json:"score"`
-	WordBoxes   []Word     `json:"word_boxes,omitempty"`
-	FolderID    *string    `json:"folder_id,omitempty"`
+	BookID      string       `json:"book_id"`
+	BookTitle   string       `json:"book_title"`
+	Page        PageNumber   `json:"page"`
+	Text        string       `json:"text"`
+	Snippet     string       `json:"snippet"`
+	MatchOffset int          `json:"match_offset"`
+	MatchLen    int          `json:"match_len"`
+	ViewerURL   string       `json:"viewer_url"`
+	Score       float64      `json:"score"`
+	WordBoxes   []Word       `json:"word_boxes,omitempty"`
+	Occurrences []Occurrence `json:"occurrences,omitempty"`
+	FolderID    *string      `json:"folder_id,omitempty"`
 }
 
 func ViewerURL(bookID string, page PageNumber) string {

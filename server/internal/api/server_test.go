@@ -1223,13 +1223,22 @@ func (f *fakeStore) ListPages(_ context.Context, bookID string) ([]model.Page, e
 }
 
 type fakeSearcher struct {
-	got  search.Query
-	hits []model.Hit
+	got    search.Query
+	hits   []model.Hit
+	result *search.Result
 }
 
 func (f *fakeSearcher) Search(_ context.Context, q search.Query) ([]model.Hit, error) {
 	f.got = q
 	return f.hits, nil
+}
+
+func (f *fakeSearcher) SearchPaged(_ context.Context, q search.Query) (search.Result, error) {
+	f.got = q
+	if f.result != nil {
+		return *f.result, nil
+	}
+	return search.Result{Hits: f.hits, Total: len(f.hits)}, nil
 }
 
 type testEnv struct {
@@ -1657,16 +1666,19 @@ func TestLibraryEndpoints(t *testing.T) {
 	}
 	// Search.
 	e.searcher.hits = []model.Hit{{BookID: bookID, BookTitle: "Book", Page: 1, Text: "hello", Snippet: "hello", MatchOffset: 0, MatchLen: 5, ViewerURL: model.ViewerURL(bookID, 1)}}
-	rr = e.request(t, "GET", "/api/v1/search?q=hello&folder="+folder1+"&tag=tag1&doc_id="+bookID+"&limit=7", nil, cookie)
+	rr = e.request(t, "GET", "/api/v1/search?q=hello&folder="+folder1+"&tag=tag1&doc_id="+bookID+"&limit=7&offset=3", nil, cookie)
 	searchBody := decodeBody(t, rr)
 	if rr.Code != 200 || len(searchBody["hits"].([]any)) != 1 {
 		t.Fatalf("search status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	if searchBody["total"].(float64) != 1 || searchBody["total_truncated"] != false || searchBody["limit"].(float64) != 7 || searchBody["offset"].(float64) != 3 || searchBody["has_more"] != false {
+		t.Fatalf("search paging metadata=%v", searchBody)
 	}
 	hit := searchBody["hits"].([]any)[0].(map[string]any)
 	if hit["page"].(float64) != 1 || hit["viewer_url"] != "#/doc/"+bookID+"/1" {
 		t.Fatalf("search hit page/viewer_url=%v", hit)
 	}
-	if e.searcher.got.Query != "hello" || e.searcher.got.Folder != folder1 || e.searcher.got.Tag != "tag1" || e.searcher.got.BookID != bookID || e.searcher.got.Limit != 7 {
+	if e.searcher.got.Query != "hello" || e.searcher.got.Folder != folder1 || e.searcher.got.Tag != "tag1" || e.searcher.got.BookID != bookID || e.searcher.got.Limit != 7 || e.searcher.got.Offset != 3 {
 		t.Fatalf("search query=%+v", e.searcher.got)
 	}
 	// Delete book.

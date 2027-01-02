@@ -442,6 +442,23 @@ body.viewer-open {
   min-width: 0; min-height: 0; height: 100%; max-width: 100%;
   display: flex; flex-direction: column; gap: 8px; align-items: center; overflow: hidden;
 }
+.viewer-search-bar {
+  flex: 0 0 auto; max-width: 100%; min-width: 0;
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 2px 4px;
+  padding: 3px 4px; background: var(--surface); border: 1px solid var(--line); border-radius: 10px;
+}
+.viewer-search-bar input[type="search"] {
+  flex: 1 1 120px; width: auto; min-width: 0; max-width: 220px;
+  padding: 5px 8px; font-size: 14px;
+}
+.viewer-search-count {
+  flex: 0 1 auto; min-width: 0; max-width: 100%;
+  font-size: 12px; color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums;
+}
+.viewer-search-count.error { color: var(--danger); white-space: normal; }
+.viewer-search-bar .icon-button { width: 32px; height: 32px; border-radius: 8px; }
+.viewer-search-bar .icon-button svg { width: 18px; height: 18px; }
+.viewer-search-bar .icon-button:disabled { opacity: 0.32; }
 .viewer-toolrow {
   width: 100%; max-width: 100%; min-width: 0; flex: 0 0 auto;
   display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-start; gap: 3px 4px;
@@ -526,6 +543,10 @@ body.viewer-open {
     gap: 8px;
   }
   .viewer-toolrow { gap: 4px; }
+  .viewer-search-bar { gap: 2px; padding: 3px; border-radius: 8px; }
+  .viewer-search-bar input[type="search"] { flex-basis: 110px; padding: 4px 6px; font-size: 13px; }
+  .viewer-search-count { font-size: 11px; }
+  .viewer-search-bar .icon-button { width: 30px; height: 30px; }
   .annot-toolbar { padding: 4px; gap: 3px 4px; border-radius: 8px; }
   .viewer-pagebar { gap: 2px 3px; padding: 2px 4px; border-radius: 12px; }
   .viewer-pagebar .icon-button { width: 32px; height: 32px; }
@@ -656,6 +677,27 @@ body.viewer-open {
   height: 100%;
   touch-action: none;
   mix-blend-mode: multiply;
+}
+.search-highlights {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  isolation: isolate;
+  overflow: hidden;
+  pointer-events: none;
+}
+.search-highlight {
+  position: absolute;
+  z-index: 1;
+  box-sizing: border-box;
+  border-radius: 2px;
+  background: rgba(255, 214, 64, 0.34);
+  mix-blend-mode: multiply;
+}
+.search-highlight.current {
+  z-index: 2;
+  background: rgba(255, 190, 40, 0.58);
+  box-shadow: inset 0 0 0 2px rgba(160, 92, 0, 0.85);
 }
 .page-canvas-wrap.tool-hand #annot-drawing,
 .page-canvas-wrap.panning #annot-drawing { touch-action: none; }
