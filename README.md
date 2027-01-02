@@ -104,6 +104,20 @@ docker compose -f deploy/docker-compose.yml exec app /usr/local/bin/library-serv
 
 `app-cache` は再生成できるため対象外です。`run-edge`、`pg-socket`、`storage-socket` も一時ソケット用で対象外です。
 
+### 復元
+
+復元は `app` と `storage` を停止した状態で行います。PostgreSQL は `pg_dump` の SQL を空のデータベースへ `psql` で流し込むか、停止中に `deploy/volumes/postgres` をディレクトリごと入れ替えます。VersityGW は `deploy/volumes/versitygw` へ `rsync -aX` や `tar --xattrs` でユーザー xattr を保ったまま戻します。
+
+```sh
+docker compose -f deploy/docker-compose.yml stop app storage
+docker compose -f deploy/docker-compose.yml exec db sh -c 'dropdb -U "$POSTGRES_USER" "$POSTGRES_DB" && createdb -U "$POSTGRES_USER" "$POSTGRES_DB"'
+docker compose -f deploy/docker-compose.yml exec -T db sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < backup.sql
+rsync -aX /path/to/versitygw-backup/ deploy/volumes/versitygw/
+docker compose -f deploy/docker-compose.yml up -d
+```
+
+起動後、対象ファイルを `getfattr -d -m -` で確認して ETag と Content-Type の xattr が残っていること、または S3 API の `HeadObject` で `ETag` と `Content-Type` がバックアップ前と一致することを確認します。復元の自動テストは未整備です。
+
 ## CLI
 
 ```sh
