@@ -5,10 +5,22 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/nananek/nekono-library/server/internal/model"
+)
+
+const (
+	defaultSearchLimit       = 20
+	maxSearchLimit           = 100
+	maxTotalScanPages        = 500
+	maxOccurrencesPerPage    = 100
+	maxTotalOccurrences      = 10000
+	searchQueryTimeout       = 10 * time.Second
+	searchStatementTimeoutMS = 5000
 )
 
 type Query struct {
@@ -20,8 +32,22 @@ type Query struct {
 	Offset int
 }
 
+type Result struct {
+	Hits           []model.Hit
+	Total          int
+	HasMore        bool
+	TotalTruncated bool
+}
+
 type Searcher interface {
 	Search(ctx context.Context, q Query) ([]model.Hit, error)
+}
+
+// PagedSearcher additionally reports the total number of matching occurrences
+// and whether more page-level hits remain. Total is capped; TotalTruncated is
+// true when the cap was reached.
+type PagedSearcher interface {
+	SearchPaged(ctx context.Context, q Query) (Result, error)
 }
 
 type PG struct {
@@ -31,16 +57,36 @@ type PG struct {
 func NewPG(pool *pgxpool.Pool) *PG { return &PG{pool: pool} }
 
 func (p *PG) Search(ctx context.Context, q Query) ([]model.Hit, error) {
+	res, err := p.SearchPaged(ctx, q)
+	return res.Hits, err
+}
+
+func (p *PG) SearchPaged(ctx context.Context, q Query) (Result, error) {
 	nq := Normalize(q.Query)
 	if nq == "" {
-		return []model.Hit{}, nil
+		return Result{Hits: []model.Hit{}}, nil
 	}
 	if q.Limit <= 0 {
-		q.Limit = 20
+		q.Limit = defaultSearchLimit
 	}
-	if q.Limit > 100 {
-		q.Limit = 100
+	if q.Limit > maxSearchLimit {
+		q.Limit = maxSearchLimit
 	}
+	if q.Offset < 0 {
+		q.Offset = 0
+	}
+	ctx, cancel := context.WithTimeout(ctx, searchQueryTimeout)
+	defer cancel()
+
+	tx, err := p.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return Result{}, err
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, fmt.Sprintf(`SET LOCAL statement_timeout = %d`, searchStatementTimeoutMS)); err != nil {
+		return Result{}, err
+	}
+
 	args := []any{"%" + EscapeLike(nq) + "%"}
 	var conds []string
 	conds = append(conds, `b.deleted_at IS NULL`, `p.search_text LIKE $1 ESCAPE '\'`)
@@ -61,60 +107,162 @@ func (p *PG) Search(ctx context.Context, q Query) ([]model.Hit, error) {
 			SELECT 1 FROM book_tags bt JOIN tags t ON t.id = bt.tag_id
 			WHERE bt.book_id = b.id AND t.name = $%d)`, n))
 	}
+	orderExpr := `pgroonga_score(p.tableoid, p.ctid) DESC, p.idx ASC, b.id ASC`
 	if q.BookID != "" {
 		args = append(args, q.BookID)
 		n := len(args)
 		conds = append(conds, fmt.Sprintf(`b.id = $%d`, n))
+		orderExpr = `p.idx ASC, b.id ASC`
 	}
-	args = append(args, q.Offset, q.Limit)
-	offN := len(args) - 1
-	limN := len(args)
+	where := strings.Join(conds, " AND ")
+
+	result, err := func() (Result, error) {
+		total, truncated, err := p.countTotal(ctx, tx, q.Query, where, orderExpr, args)
+		if err != nil {
+			return Result{}, err
+		}
+		hits, hasMore, err := p.searchHits(ctx, tx, q, where, orderExpr, args)
+		if err != nil {
+			return Result{}, err
+		}
+		return Result{Hits: hits, Total: total, HasMore: hasMore, TotalTruncated: truncated}, nil
+	}()
+	if err != nil {
+		return Result{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Result{}, err
+	}
+	return result, nil
+}
+
+// countTotal scans at most maxTotalScanPages matching texts with a hard SQL
+// LIMIT and counts unique occurrences up to maxTotalOccurrences. This keeps
+// total bounded even for very common queries.
+func (p *PG) countTotal(ctx context.Context, tx pgx.Tx, query, where, orderExpr string, args []any) (int, bool, error) {
+	totalArgs := append([]any{}, args...)
+	totalArgs = append(totalArgs, maxTotalScanPages+1)
+	limitArg := len(totalArgs)
+	sql := fmt.Sprintf(`
+		SELECT p.text
+		FROM pages p
+		JOIN books b ON b.id = p.book_id
+		WHERE %s
+		ORDER BY %s
+		LIMIT $%d`, where, orderExpr, limitArg)
+	rows, err := tx.Query(ctx, sql, totalArgs...)
+	if err != nil {
+		return 0, false, err
+	}
+	defer rows.Close()
+	total := 0
+	truncated := false
+	scanned := 0
+	for rows.Next() {
+		if scanned >= maxTotalScanPages {
+			truncated = true
+			break
+		}
+		var text string
+		if err := rows.Scan(&text); err != nil {
+			return 0, false, err
+		}
+		scanned++
+		spans, occTruncated := FindAllLimit(text, query, maxOccurrencesPerPage)
+		if occTruncated {
+			truncated = true
+		}
+		if len(spans) == 0 {
+			spans = []Span{{Start: 0, End: 0}}
+		}
+		if total+len(spans) > maxTotalOccurrences {
+			total = maxTotalOccurrences
+			truncated = true
+			break
+		}
+		total += len(spans)
+	}
+	if err := rows.Err(); err != nil {
+		return 0, false, err
+	}
+	return total, truncated, nil
+}
+
+func (p *PG) searchHits(ctx context.Context, tx pgx.Tx, q Query, where, orderExpr string, args []any) ([]model.Hit, bool, error) {
+	windowArgs := append([]any{}, args...)
+	windowArgs = append(windowArgs, q.Limit+1, q.Offset)
+	limitArg := len(windowArgs) - 1
+	offsetArg := len(windowArgs)
 	sql := fmt.Sprintf(`
 		SELECT b.id, b.title, p.idx, p.text, p.words,
 		       pgroonga_score(p.tableoid, p.ctid) AS score
 		FROM pages p
 		JOIN books b ON b.id = p.book_id
 		WHERE %s
-		ORDER BY score DESC, p.idx ASC, b.id ASC
-		OFFSET $%d LIMIT $%d`, strings.Join(conds, " AND "), offN, limN)
-	rows, err := p.pool.Query(ctx, sql, args...)
+		ORDER BY %s
+		LIMIT $%d OFFSET $%d`, where, orderExpr, limitArg, offsetArg)
+	rows, err := tx.Query(ctx, sql, windowArgs...)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer rows.Close()
-	var hits []model.Hit
+	hits := []model.Hit{}
+	hasMore := false
 	for rows.Next() {
-		var h model.Hit
+		if len(hits) >= q.Limit {
+			hasMore = true
+			break
+		}
+		var bookID, bookTitle, text string
 		var pageIdx int
-		var text string
 		var wordsJSON []byte
-		if err := rows.Scan(&h.BookID, &h.BookTitle, &pageIdx, &text, &wordsJSON, &h.Score); err != nil {
-			return nil, err
+		var score float64
+		if err := rows.Scan(&bookID, &bookTitle, &pageIdx, &text, &wordsJSON, &score); err != nil {
+			return nil, false, err
 		}
-		h.Page = model.PageNumberFromIndex(model.PageIndex(pageIdx))
-		_, s, e, ok := Locate(text, q.Query)
-		if !ok {
-			// The normalized query may match a different substring than Locate if NFKC
-			// expanded inside the match. Fall back to the start.
-			s, e = 0, 0
+		spans, _ := FindAllLimit(text, q.Query, maxOccurrencesPerPage)
+		if len(spans) == 0 {
+			spans = []Span{{Start: 0, End: 0}}
 		}
-		h.Text = text
-		h.MatchOffset = s
-		h.MatchLen = e - s
-		h.Snippet, _ = Snippet(text, s, e, 60)
-		h.ViewerURL = model.ViewerURL(h.BookID, h.Page)
 		var words []model.Word
 		if len(wordsJSON) > 0 {
 			_ = json.Unmarshal(wordsJSON, &words)
 		}
-		for _, w := range words {
-			if w.Off < e && w.Off+w.Len > s {
-				h.WordBoxes = append(h.WordBoxes, w)
+		occurrences := make([]model.Occurrence, 0, len(spans))
+		for _, sp := range spans {
+			snip, _ := Snippet(text, sp.Start, sp.End, 60)
+			occ := model.Occurrence{
+				MatchOffset: sp.Start,
+				MatchLen:    sp.End - sp.Start,
+				Snippet:     snip,
 			}
+			for _, w := range words {
+				if w.Off < sp.End && w.Off+w.Len > sp.Start {
+					occ.WordBoxes = append(occ.WordBoxes, w)
+				}
+			}
+			occurrences = append(occurrences, occ)
 		}
-		hits = append(hits, h)
+		page := model.PageNumberFromIndex(model.PageIndex(pageIdx))
+		hits = append(hits, model.Hit{
+			BookID:      bookID,
+			BookTitle:   bookTitle,
+			Page:        page,
+			Text:        text,
+			Snippet:     occurrences[0].Snippet,
+			MatchOffset: occurrences[0].MatchOffset,
+			MatchLen:    occurrences[0].MatchLen,
+			ViewerURL:   model.ViewerURL(bookID, page),
+			Score:       score,
+			WordBoxes:   occurrences[0].WordBoxes,
+			Occurrences: occurrences,
+		})
 	}
-	return hits, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	return hits, hasMore, nil
 }
 
 var _ Searcher = (*PG)(nil)
+var _ PagedSearcher = (*PG)(nil)

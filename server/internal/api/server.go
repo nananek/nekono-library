@@ -1017,8 +1017,17 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, _ model.Se
 	q := r.URL.Query()
 	limit := 20
 	if v := q.Get("limit"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 100 {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			if n > 100 {
+				n = 100
+			}
 			limit = n
+		}
+	}
+	offset := 0
+	if v := q.Get("offset"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			offset = n
 		}
 	}
 	folder, ok := parseOptionalUUID(q.Get("folder"))
@@ -1037,17 +1046,42 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, _ model.Se
 		writeError(w, http.StatusBadRequest, "invalid_request", bookIDParam+" must be a UUID")
 		return
 	}
-	hits, err := s.searcher.Search(r.Context(), search.Query{
-		Query: q.Get("q"), Folder: folder, Tag: q.Get("tag"), BookID: bookID, Limit: limit,
-	})
-	if err != nil {
-		writeInternalError(w, err)
-		return
+	query := search.Query{
+		Query: q.Get("q"), Folder: folder, Tag: q.Get("tag"), BookID: bookID, Limit: limit, Offset: offset,
+	}
+	var hits []model.Hit
+	total := 0
+	hasMore := false
+	totalTruncated := false
+	if paged, ok := s.searcher.(search.PagedSearcher); ok {
+		result, err := paged.SearchPaged(r.Context(), query)
+		if err != nil {
+			writeInternalError(w, err)
+			return
+		}
+		hits, total, hasMore, totalTruncated = result.Hits, result.Total, result.HasMore, result.TotalTruncated
+	} else {
+		var err error
+		hits, err = s.searcher.Search(r.Context(), query)
+		if err != nil {
+			writeInternalError(w, err)
+			return
+		}
+		for _, h := range hits {
+			if len(h.Occurrences) > 0 {
+				total += len(h.Occurrences)
+			} else {
+				total++
+			}
+		}
 	}
 	if hits == nil {
 		hits = []model.Hit{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"hits": hits, "query": q.Get("q")})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"hits": hits, "query": q.Get("q"), "total": total, "total_truncated": totalTruncated,
+		"limit": limit, "offset": offset, "has_more": hasMore,
+	})
 }
 
 // ---- uploads ----

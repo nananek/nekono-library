@@ -561,7 +561,10 @@ function viewerTopbarHtml(bookId, book, openBooks) {
           <ul class="open-books-list">${items || '<li class="muted open-books-empty">開いている本はありません</li>'}</ul>
         </div>
       </div>
-      <div class="topbar-actions">${notificationButtonHtml()}</div>
+      <div class="topbar-actions">
+        <button type="button" id="viewer-search-btn" class="icon-button" aria-label="この本を検索" title="この本を検索" aria-expanded="false" aria-controls="viewer-search-bar">${ICON.search}</button>
+        ${notificationButtonHtml()}
+      </div>
     </header>`;
 }
 function bindTopbar() {
@@ -2106,6 +2109,8 @@ Object.assign(ICON, (() => {
     minus: wrap('<path d="M5 12h14"/>'),
     fit: wrap('<path d="M4 9V4h5"/><path d="M20 9V4h-5"/><path d="M4 15v5h5"/><path d="M20 15v5h-5"/>'),
     bell: wrap('<path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/>'),
+    search: wrap('<circle cx="11" cy="11" r="6"/><path d="M20 20l-4.2-4.2"/>'),
+    close: wrap('<path d="M6 6l12 12"/><path d="M18 6L6 18"/>'),
   };
 })());
 
@@ -3941,6 +3946,7 @@ async function renderViewer(bookId, requestedPage, query = '') {
   const viewerBlobUrls = new Set();
   let currentPage = page;
   let targetPage = page;
+  let mountedPageIndex = page;
   let readDirection = 1;
   root.innerHTML = `
     ${viewerTopbarHtml(book.id || bookId, book, openBooks)}
@@ -3954,6 +3960,13 @@ async function renderViewer(bookId, requestedPage, query = '') {
         </div>
       </aside>
       <main class="viewer-main">
+        <div class="viewer-search-bar hidden" id="viewer-search-bar" role="search" aria-label="この本を検索">
+          <input id="viewer-search-input" type="search" placeholder="この本を検索" aria-label="この本を検索" autocomplete="off" spellcheck="false">
+          <span class="viewer-search-count" id="viewer-search-count" role="status" aria-live="polite"></span>
+          <button type="button" id="viewer-search-prev" class="icon-button viewer-search-nav" aria-label="前のヒット" title="前のヒット（Shift+Enter）" disabled>${ICON.chevronLeft}</button>
+          <button type="button" id="viewer-search-next" class="icon-button viewer-search-nav" aria-label="次のヒット" title="次のヒット（Enter）" disabled>${ICON.chevronRight}</button>
+          <button type="button" id="viewer-search-close" class="icon-button viewer-search-close" aria-label="検索を閉じる" title="検索を閉じる（Esc）">${ICON.close}</button>
+        </div>
         <div class="viewer-toolrow" id="viewer-toolrow">
           <div class="annot-toolbar" id="annot-toolbar" role="toolbar" aria-label="注釈ツール">
             <div class="annot-tool-group annot-tools" role="group" aria-label="ツール">
@@ -4021,6 +4034,7 @@ async function renderViewer(bookId, requestedPage, query = '') {
             <div class="page-stage-inner">
             <div class="page-canvas-wrap" id="page-canvas-wrap">
               <img id="page-image" data-high-src="${escapeHtml(highResImgUrl)}" alt="ページ ${escapeHtml(pageNumberFromIndex(page))}" decoding="async" fetchpriority="high">
+              <div id="search-highlights" class="search-highlights" aria-hidden="true"></div>
               <canvas id="annot-committed" class="annot-canvas" aria-hidden="true"></canvas>
               <canvas id="annot-drawing" class="annot-canvas" aria-label="注釈キャンバス"></canvas>
               <div id="text-selection-box" class="text-selection-box hidden">
@@ -4628,10 +4642,12 @@ async function renderViewer(bookId, requestedPage, query = '') {
   }
   const mountPage = (idx, data, usedCache, preload = {}) => {
     currentPageData = data;
+    mountedPageIndex = idx;
     const elements = data.elements || [];
     pageWidthPt = Number(data?.width_pt) > 0 ? Number(data.width_pt) : 595;
     pageHeightPt = Number(data?.height_pt) > 0 ? Number(data.height_pt) : 842;
     applyLayout();
+    renderSearchHighlights();
     if (stage) {
       stage.scrollLeft = 0;
       stage.scrollTop = 0;
@@ -4744,6 +4760,354 @@ async function renderViewer(bookId, requestedPage, query = '') {
     }
     await loadViewerPage(bounded);
   };
+
+  const viewerSearchBtn = document.getElementById('viewer-search-btn');
+  const viewerSearchBar = document.getElementById('viewer-search-bar');
+  const viewerSearchInput = document.getElementById('viewer-search-input');
+  const viewerSearchCount = document.getElementById('viewer-search-count');
+  const viewerSearchPrev = document.getElementById('viewer-search-prev');
+  const viewerSearchNext = document.getElementById('viewer-search-next');
+  const viewerSearchClose = document.getElementById('viewer-search-close');
+  const searchHighlightLayer = document.getElementById('search-highlights');
+  const SEARCH_DEBOUNCE_MS = 250;
+  let searchOpen = false;
+  let searchTimer = 0;
+  let searchAbort = null;
+  let searchSeq = 0;
+  let searchLoading = false;
+  let searchError = '';
+  let searchResults = [];
+  let searchActiveIndex = -1;
+  let searchQuery = '';
+  let searchSearchedQuery = '';
+  let searchRunPromise = null;
+  let searchTotal = 0;
+  let searchTotalTruncated = false;
+
+  function updateSearchUi() {
+    if (!viewerSearchCount || !viewerSearchPrev || !viewerSearchNext) return;
+    viewerSearchCount.classList.toggle('error', !!searchError);
+    viewerSearchCount.dataset.truncated = searchTotalTruncated ? 'true' : 'false';
+    viewerSearchCount.title = searchTotalTruncated ? '検索結果は上限で打ち切られています' : '';
+    const totalText = searchTotalTruncated
+      ? `${Math.max(searchTotal, searchResults.length)}+`
+      : String(searchResults.length);
+    if (searchError) {
+      viewerSearchCount.textContent = searchError;
+    } else if (searchLoading) {
+      viewerSearchCount.textContent = '検索中…';
+    } else if (!searchOpen || !searchSearchedQuery) {
+      viewerSearchCount.textContent = '';
+    } else if (!searchResults.length) {
+      viewerSearchCount.textContent = '0 件';
+    } else if (searchActiveIndex >= 0) {
+      viewerSearchCount.textContent = `${searchActiveIndex + 1} / ${totalText} 件`;
+    } else {
+      viewerSearchCount.textContent = `${totalText} 件`;
+    }
+    const navDisabled = searchLoading || !searchResults.length;
+    viewerSearchPrev.disabled = navDisabled;
+    viewerSearchNext.disabled = navDisabled;
+  }
+
+  function clearSearchHighlights() {
+    searchHighlightLayer?.replaceChildren();
+  }
+
+  function renderSearchHighlights() {
+    if (!searchHighlightLayer) return;
+    searchHighlightLayer.replaceChildren();
+    if (!searchOpen || !searchResults.length) return;
+    const pageW = pageWidthPt > 0 ? pageWidthPt : 595;
+    const pageH = pageHeightPt > 0 ? pageHeightPt : 842;
+    const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+    const rendered = [];
+    for (let i = 0; i < searchResults.length; i++) {
+      const hit = searchResults[i];
+      if (hit.pageIndex !== mountedPageIndex) continue;
+      const boxes = hit.wordBoxes?.length
+        ? hit.wordBoxes
+        : [{ x: 0, y: 0, w: pageW, h: pageH }];
+      for (const box of boxes) {
+        const bx = Array.isArray(box) ? Number(box[2]) || 0 : Number(box?.x) || 0;
+        const by = Array.isArray(box) ? Number(box[3]) || 0 : Number(box?.y) || 0;
+        const bw = Array.isArray(box) ? Number(box[4]) || 0 : Number(box?.w) || 0;
+        const bh = Array.isArray(box) ? Number(box[5]) || 0 : Number(box?.h) || 0;
+        const x = clamp(bx, 0, pageW);
+        const y = clamp(by, 0, pageH);
+        const w = clamp(bw, 0, pageW - x);
+        const h = clamp(bh, 0, pageH - y);
+        if (w <= 0 || h <= 0) continue;
+        const isCurrent = i === searchActiveIndex;
+        const el = document.createElement('div');
+        el.className = `search-highlight${isCurrent ? ' current' : ''}`;
+        el.dataset.hitIndex = String(i);
+        el.style.left = `${(x / pageW) * 100}%`;
+        el.style.top = `${(y / pageH) * 100}%`;
+        el.style.width = `${(w / pageW) * 100}%`;
+        el.style.height = `${(h / pageH) * 100}%`;
+        rendered.push({ el, isCurrent });
+      }
+    }
+    for (const item of rendered) {
+      if (!item.isCurrent) searchHighlightLayer.appendChild(item.el);
+    }
+    for (const item of rendered) {
+      if (item.isCurrent) searchHighlightLayer.appendChild(item.el);
+    }
+  }
+
+  function searchErrorMessage(err) {
+    if (err?.status === 401 || err?.status === 403 || err?.code === 'unauthenticated') {
+      return 'ログインし直してください';
+    }
+    if (navigator.onLine === false || err?.name === 'TypeError') {
+      return 'オフラインのため検索できません';
+    }
+    return '検索できませんでした';
+  }
+
+  function cancelSearchRequest() {
+    searchSeq++;
+    if (searchTimer) {
+      clearTimeout(searchTimer);
+      searchTimer = 0;
+    }
+    if (searchAbort) {
+      searchAbort.abort();
+      searchAbort = null;
+    }
+    searchRunPromise = null;
+  }
+
+  async function selectSearchHit(index) {
+    if (!searchOpen || !searchResults.length) return;
+    const n = searchResults.length;
+    const next = ((Math.trunc(index) % n) + n) % n;
+    searchActiveIndex = next;
+    updateSearchUi();
+    const hit = searchResults[next];
+    renderSearchHighlights();
+    const needsLoad = hit.pageIndex !== mountedPageIndex ||
+      targetPage !== hit.pageIndex ||
+      (loadingTargetPage !== null && loadingTargetPage !== hit.pageIndex);
+    if (needsLoad) {
+      await loadViewerPage(hit.pageIndex);
+    }
+    if (searchOpen && searchActiveIndex === next) renderSearchHighlights();
+  }
+
+  async function runViewerSearch(rawQuery, { navigate = false, direction = 'next' } = {}) {
+    if (!searchOpen) return false;
+    const query = String(rawQuery || '').trim();
+    if (searchTimer) {
+      clearTimeout(searchTimer);
+      searchTimer = 0;
+    }
+    if (searchAbort) {
+      searchAbort.abort();
+      searchAbort = null;
+    }
+    const seq = ++searchSeq;
+    searchQuery = query;
+    searchResults = [];
+    searchActiveIndex = -1;
+    searchError = '';
+    searchSearchedQuery = '';
+    searchTotal = 0;
+    searchTotalTruncated = false;
+    clearSearchHighlights();
+    if (!query) {
+      searchLoading = false;
+      searchRunPromise = null;
+      updateSearchUi();
+      return false;
+    }
+    searchLoading = true;
+    updateSearchUi();
+    const ac = new AbortController();
+    searchAbort = ac;
+    const run = (async () => {
+      try {
+        const all = [];
+        let offset = 0;
+        let reportedTotal = 0;
+        let totalTruncated = false;
+        for (let guard = 0; guard < 100; guard++) {
+          const sp = new URLSearchParams();
+          sp.set('q', query);
+          sp.set('doc_id', bookId);
+          sp.set('limit', '100');
+          sp.set('offset', String(offset));
+          const data = await api(`/api/v1/search?${sp.toString()}`, { signal: ac.signal });
+          if (seq !== searchSeq || !searchOpen) return false;
+          if (typeof data?.total === 'number' && Number.isFinite(data.total)) {
+            reportedTotal = Math.max(reportedTotal, data.total);
+          }
+          if (data?.total_truncated === true) totalTruncated = true;
+          const hits = Array.isArray(data?.hits) ? data.hits : [];
+          for (const h of hits) {
+            const pageNumber = Number(h?.page) > 0 ? Math.trunc(Number(h.page)) : 1;
+            const pageIndex = Math.max(0, pageNumber - 1);
+            const occurrences = Array.isArray(h?.occurrences) && h.occurrences.length
+              ? h.occurrences
+              : [{ match_offset: h?.match_offset, match_len: h?.match_len, snippet: h?.snippet, word_boxes: h?.word_boxes }];
+            for (const occ of occurrences) {
+              all.push({
+                pageIndex,
+                pageNumber,
+                matchOffset: Number(occ?.match_offset) || 0,
+                matchLen: Number(occ?.match_len) || 0,
+                snippet: String(occ?.snippet || ''),
+                wordBoxes: Array.isArray(occ?.word_boxes) ? occ.word_boxes : [],
+              });
+            }
+          }
+          if (!data?.has_more || !hits.length) break;
+          offset += hits.length;
+        }
+        if (seq !== searchSeq || !searchOpen) return false;
+        all.sort((a, b) => a.pageIndex - b.pageIndex || a.matchOffset - b.matchOffset);
+        searchResults = all;
+        searchActiveIndex = -1;
+        searchSearchedQuery = query;
+        searchTotal = reportedTotal;
+        searchTotalTruncated = totalTruncated;
+        searchLoading = false;
+        if (searchAbort === ac) searchAbort = null;
+        updateSearchUi();
+        renderSearchHighlights();
+        if (navigate && all.length) {
+          await selectSearchHit(direction === 'prev' ? all.length - 1 : 0);
+          return true;
+        }
+        return all.length > 0;
+      } catch (e) {
+        if (seq !== searchSeq || !searchOpen) return false;
+        if (e?.name === 'AbortError') return false;
+        searchLoading = false;
+        if (searchAbort === ac) searchAbort = null;
+        searchError = searchErrorMessage(e);
+        updateSearchUi();
+        return false;
+      } finally {
+        if (searchRunPromise === run) searchRunPromise = null;
+      }
+    })();
+    searchRunPromise = run;
+    return run;
+  }
+
+  async function moveSearchHit(direction) {
+    if (!searchOpen) return;
+    const inputQuery = (viewerSearchInput?.value || '').trim();
+    if (searchLoading && inputQuery === searchQuery && searchRunPromise) {
+      await searchRunPromise.catch(() => false);
+      if (!searchOpen) return;
+    }
+    if (inputQuery !== searchSearchedQuery) {
+      await runViewerSearch(inputQuery, { navigate: true, direction: direction < 0 ? 'prev' : 'next' });
+      return;
+    }
+    if (!searchResults.length) return;
+    if (searchActiveIndex < 0) {
+      await selectSearchHit(direction < 0 ? searchResults.length - 1 : 0);
+      return;
+    }
+    await selectSearchHit(searchActiveIndex + direction);
+  }
+
+  function openSearch() {
+    if (!viewerSearchBar || !viewerSearchInput) return;
+    searchOpen = true;
+    viewerSearchBar.classList.remove('hidden');
+    viewerSearchBtn?.classList.add('active');
+    viewerSearchBtn?.setAttribute('aria-expanded', 'true');
+    updateSearchUi();
+    viewerSearchInput.focus();
+    viewerSearchInput.select();
+  }
+
+  function closeSearch({ focusButton = false } = {}) {
+    searchOpen = false;
+    cancelSearchRequest();
+    searchResults = [];
+    searchActiveIndex = -1;
+    searchQuery = '';
+    searchSearchedQuery = '';
+    searchError = '';
+    searchLoading = false;
+    searchTotal = 0;
+    searchTotalTruncated = false;
+    if (viewerSearchInput) viewerSearchInput.value = '';
+    viewerSearchBar?.classList.add('hidden');
+    viewerSearchBtn?.classList.remove('active');
+    viewerSearchBtn?.setAttribute('aria-expanded', 'false');
+    clearSearchHighlights();
+    updateSearchUi();
+    if (focusButton) viewerSearchBtn?.focus();
+  }
+
+  viewerSearchBtn?.addEventListener('click', () => {
+    if (!searchOpen) openSearch();
+    else {
+      viewerSearchInput?.focus();
+      viewerSearchInput?.select();
+    }
+  }, { signal: viewerUiSignal });
+  viewerSearchClose?.addEventListener('click', () => closeSearch({ focusButton: true }), { signal: viewerUiSignal });
+  viewerSearchPrev?.addEventListener('click', (ev) => {
+    if (!acceptInputEvent(ev)) return;
+    void moveSearchHit(-1);
+  }, { signal: viewerUiSignal });
+  viewerSearchNext?.addEventListener('click', (ev) => {
+    if (!acceptInputEvent(ev)) return;
+    void moveSearchHit(1);
+  }, { signal: viewerUiSignal });
+  viewerSearchInput?.addEventListener('input', () => {
+    if (searchTimer) {
+      clearTimeout(searchTimer);
+      searchTimer = 0;
+    }
+    const query = (viewerSearchInput.value || '').trim();
+    if (!query) {
+      void runViewerSearch('');
+      return;
+    }
+    searchTimer = window.setTimeout(() => {
+      searchTimer = 0;
+      void runViewerSearch(query);
+    }, SEARCH_DEBOUNCE_MS);
+  }, { signal: viewerUiSignal });
+  viewerSearchInput?.addEventListener('keydown', (ev) => {
+    if (ev.isComposing || ev.keyCode === 229) return;
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      void moveSearchHit(ev.shiftKey ? -1 : 1);
+    } else if (ev.key === 'Escape') {
+      ev.preventDefault();
+      ev.stopPropagation();
+      closeSearch({ focusButton: true });
+    }
+  }, { signal: viewerUiSignal });
+  document.addEventListener('keydown', (ev) => {
+    if (!searchOpen || ev.key !== 'Escape') return;
+    if (isEditableTarget(document.activeElement)) return;
+    ev.preventDefault();
+    closeSearch({ focusButton: true });
+  }, { signal: viewerUiSignal });
+  viewerUiSignal.addEventListener('abort', () => {
+    if (searchTimer) {
+      clearTimeout(searchTimer);
+      searchTimer = 0;
+    }
+    if (searchAbort) {
+      searchAbort.abort();
+      searchAbort = null;
+    }
+    clearSearchHighlights();
+  });
+
   viewerShell = { bookId, page, query: viewerQuery, updatePage: updateViewerPage, tool: 'hand' };
   mountPage(page, currentPageData, false);
   requestAnimationFrame(() => {
